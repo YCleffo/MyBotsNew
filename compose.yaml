@@ -1,0 +1,77 @@
+name: mybots
+
+x-app-environment: &app-environment
+  APP_ENV: ${APP_ENV:-development}
+  APP_LOG_LEVEL: ${APP_LOG_LEVEL:-INFO}
+  APP_RUN_FOREVER: ${APP_RUN_FOREVER:-true}
+  POSTGRES_DB: ${POSTGRES_DB:-mybots}
+  POSTGRES_USER: ${POSTGRES_USER:-mybots_app}
+  POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Copy .env.example to .env and set POSTGRES_PASSWORD}
+  POSTGRES_HOST: postgres
+  POSTGRES_PORT: 5432
+  MEDIA_ROOT: ${MEDIA_ROOT:-/data/media}
+  MEDIA_TEMP_ROOT: ${MEDIA_TEMP_ROOT:-/data/tmp}
+  MEDIA_FFMPEG_BIN: ${MEDIA_FFMPEG_BIN:-ffmpeg}
+  MEDIA_FFPROBE_BIN: ${MEDIA_FFPROBE_BIN:-ffprobe}
+  MEDIA_REQUIRE_GPU: ${MEDIA_REQUIRE_GPU:-false}
+  MEDIA_PREFERRED_VIDEO_BACKEND: ${MEDIA_PREFERRED_VIDEO_BACKEND:-auto}
+  JOBS_WORKER_ID: ${JOBS_WORKER_ID:-mybots-local}
+  JOBS_POLL_INTERVAL_SECONDS: ${JOBS_POLL_INTERVAL_SECONDS:-0.5}
+  JOBS_LEASE_SECONDS: ${JOBS_LEASE_SECONDS:-90}
+  JOBS_HEARTBEAT_SECONDS: ${JOBS_HEARTBEAT_SECONDS:-20}
+  JOBS_MAX_CONCURRENCY: ${JOBS_MAX_CONCURRENCY:-4}
+  JOBS_PER_USER_CONCURRENCY: ${JOBS_PER_USER_CONCURRENCY:-2}
+  TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+  TELEGRAM_BOT_API_BASE_URL: ${TELEGRAM_BOT_API_BASE_URL:-http://host.docker.internal:8081}
+  TELEGRAM_BOT_API_LOCAL_MODE: ${TELEGRAM_BOT_API_LOCAL_MODE:-true}
+  TELEGRAM_POLL_TIMEOUT_SECONDS: ${TELEGRAM_POLL_TIMEOUT_SECONDS:-50}
+  TELEGRAM_REQUEST_TIMEOUT_SECONDS: ${TELEGRAM_REQUEST_TIMEOUT_SECONDS:-120}
+
+services:
+  postgres:
+    image: postgres:18
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-mybots}
+      POSTGRES_USER: ${POSTGRES_USER:-mybots_app}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Copy .env.example to .env and set POSTGRES_PASSWORD}
+    ports:
+      - "${POSTGRES_PUBLISH_PORT:-5432}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-mybots_app} -d ${POSTGRES_DB:-mybots}"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+      start_period: 5s
+
+  migrate:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    environment: *app-environment
+    command: ["alembic", "upgrade", "head"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  mybots-app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    environment: *app-environment
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - ./data:/data
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+
+volumes:
+  postgres_data:

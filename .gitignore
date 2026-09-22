@@ -1,0 +1,36 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.pyright/
+.venv/
+
+# Secrets / local config
+.env
+.env.*
+!.env.example
+
+# Runtime data
+data/
+logs/
+runtime/
+storage/
+tmp/
+*.log
+
+# Media / auth material
+cookies*.txt
+*.session
+*.session-journal
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Build
+build/
+dist/
