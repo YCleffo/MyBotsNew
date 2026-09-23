@@ -2,10 +2,11 @@ from __future__ import annotations
 
 import logging
 import sys
-from typing import Any
+from typing import Any, cast
 from urllib.parse import urlsplit, urlunsplit
 
 import structlog
+from structlog.types import EventDict
 
 REDACTED_KEYS = frozenset(
     {
@@ -49,7 +50,7 @@ def sanitize_url(url: str) -> str:
         return "[sanitized_url]"
 
 
-def _redact_value(key: str, val: Any) -> Any:
+def _redact_value(key: str, val: object) -> object:
     key_lower = key.lower().replace("-", "_")
     if (
         key_lower in REDACTED_KEYS
@@ -58,9 +59,11 @@ def _redact_value(key: str, val: Any) -> Any:
         return "[REDACTED]"
 
     if isinstance(val, dict):
-        return {k: _redact_value(str(k), v) for k, v in val.items()}
+        d_val = cast(dict[object, object], val)
+        return {str(k): _redact_value(str(k), v) for k, v in d_val.items()}
     if isinstance(val, (list, tuple)):
-        return [_redact_value(key, item) for item in val]
+        items = cast(list[object] | tuple[object, ...], val)
+        return [_redact_value(key, item) for item in items]
     if isinstance(val, str) and ("url" in key_lower or val.startswith(("http://", "https://"))):
         return sanitize_url(val)
 
@@ -68,8 +71,8 @@ def _redact_value(key: str, val: Any) -> Any:
 
 
 def redact_sensitive_data(
-    _logger: Any, _method_name: str, event_dict: dict[str, Any]
-) -> dict[str, Any]:
+    _logger: Any, _method_name: str, event_dict: EventDict
+) -> EventDict:
     """Structlog processor that masks secrets and sanitizes URLs in log event dicts."""
     for key, value in list(event_dict.items()):
         event_dict[key] = _redact_value(key, value)

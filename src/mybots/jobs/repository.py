@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from typing import Any, Protocol
 from uuid import UUID
 
@@ -42,7 +42,7 @@ class JobRepository(Protocol):
         session: AsyncSession,
         worker_id: str,
         lease_seconds: int,
-        allowed_job_types: Sequence[str] | None = None,
+        allowed_job_types: Collection[str] | None = None,
         resource_classes: Sequence[JobResourceClass] | None = None,
         per_user_concurrency: int = 2,
         queue_name: str | None = None,

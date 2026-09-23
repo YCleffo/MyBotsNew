@@ -11,7 +11,7 @@ import hmac
 import json
 import urllib.parse
 from datetime import UTC, datetime
-from typing import Any
+from typing import cast
 
 import structlog
 
@@ -122,30 +122,35 @@ def validate_telegram_webapp_init_data(
         raise InvalidInitDataError("Missing 'user' parameter in initData.")
 
     try:
-        user_raw: dict[str, Any] = json.loads(user_json)
+        user_raw: object = json.loads(user_json)
     except Exception as exc:
         raise InvalidInitDataError(f"Malformed JSON in 'user' parameter: {exc}") from exc
 
-    if not isinstance(user_raw, dict) or "id" not in user_raw or "first_name" not in user_raw:
+    if not isinstance(user_raw, dict):
         raise InvalidInitDataError("User object missing required 'id' or 'first_name' field.")
 
-    if user_raw.get("is_bot") is True:
+    raw_dict = cast(dict[str, object], user_raw)
+    if "id" not in raw_dict or "first_name" not in raw_dict:
+        raise InvalidInitDataError("User object missing required 'id' or 'first_name' field.")
+
+    if raw_dict.get("is_bot") is True:
         raise InvalidInitDataError("Bot accounts cannot authenticate via Telegram Mini App.")
 
+    raw_id = raw_dict["id"]
     try:
-        telegram_user_id = int(user_raw["id"])
+        telegram_user_id = int(str(raw_id))
     except (ValueError, TypeError) as exc:
-        raise InvalidInitDataError(f"Invalid user ID in initData: {user_raw.get('id')!r}") from exc
+        raise InvalidInitDataError(f"Invalid user ID in initData: {raw_id!r}") from exc
 
     webapp_user = TelegramWebAppUser(
         id=telegram_user_id,
-        first_name=str(user_raw["first_name"]),
-        last_name=str(user_raw["last_name"]) if user_raw.get("last_name") is not None else None,
-        username=str(user_raw["username"]) if user_raw.get("username") is not None else None,
-        language_code=str(user_raw["language_code"]) if user_raw.get("language_code") is not None else None,
-        is_premium=bool(user_raw["is_premium"]) if "is_premium" in user_raw else None,
-        allows_write_to_pm=bool(user_raw["allows_write_to_pm"]) if "allows_write_to_pm" in user_raw else None,
-        photo_url=str(user_raw["photo_url"]) if user_raw.get("photo_url") is not None else None,
+        first_name=str(raw_dict["first_name"]),
+        last_name=str(raw_dict["last_name"]) if raw_dict.get("last_name") is not None else None,
+        username=str(raw_dict["username"]) if raw_dict.get("username") is not None else None,
+        language_code=str(raw_dict["language_code"]) if raw_dict.get("language_code") is not None else None,
+        is_premium=bool(raw_dict["is_premium"]) if "is_premium" in raw_dict else None,
+        allows_write_to_pm=bool(raw_dict["allows_write_to_pm"]) if "allows_write_to_pm" in raw_dict else None,
+        photo_url=str(raw_dict["photo_url"]) if raw_dict.get("photo_url") is not None else None,
     )
 
     # 9. Compute stable SHA-256 hash of raw initData for replay detection

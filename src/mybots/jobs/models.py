@@ -123,6 +123,10 @@ class JobExecutionContext:
     def cancelled(self) -> bool:
         return self._cancel_event.is_set()
 
+    @property
+    def is_cancelled(self) -> bool:
+        return self._cancel_event.is_set()
+
     def signal_cancel(self) -> None:
         self._cancel_event.set()
 

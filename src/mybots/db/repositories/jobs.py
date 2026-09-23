@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import uuid
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -193,7 +193,7 @@ class JobRepositoryImpl:
         session: AsyncSession,
         worker_id: str,
         lease_seconds: int,
-        allowed_job_types: Sequence[str] | None = None,
+        allowed_job_types: Collection[str] | None = None,
         resource_classes: Sequence[JobResourceClass] | None = None,
         per_user_concurrency: int = 2,
         queue_name: str | None = None,
@@ -246,7 +246,7 @@ class JobRepositoryImpl:
             if candidate.owner_user_id is not None:
                 # E17: Coordinate owner claim using PostgreSQL advisory lock on owner_user_id
                 bind = session.bind
-                if bind is not None and bind.dialect.name == "postgresql":
+                if bind.dialect.name == "postgresql":
                     await session.execute(
                         text("SELECT pg_advisory_xact_lock(hashtext('job_owner:' || :owner_id))"),
                         {"owner_id": str(candidate.owner_user_id)},
