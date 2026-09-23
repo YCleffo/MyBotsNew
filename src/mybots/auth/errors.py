@@ -12,7 +12,9 @@ class AuthError(MyBotsError):
 class InvalidInitDataError(AuthError):
     """Raised when Telegram WebApp initData has an invalid signature, malformed query, or missing hash."""
 
-    def __init__(self, detail: str = "Invalid Telegram WebApp initData signature or format.") -> None:
+    def __init__(
+        self, detail: str = "Invalid Telegram WebApp initData signature or format."
+    ) -> None:
         super().__init__(detail, code="invalid_init_data")
 
 

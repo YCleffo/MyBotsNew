@@ -19,14 +19,12 @@ UPGRADE_STATEMENTS = [
     "ALTER TABLE downloads.requests ADD COLUMN IF NOT EXISTS cancelled_item_count integer NOT NULL DEFAULT 0",
     "ALTER TABLE downloads.requests ADD COLUMN IF NOT EXISTS origin_kind varchar(32)",
     "ALTER TABLE downloads.requests ADD COLUMN IF NOT EXISTS origin_request_key varchar(160)",
-
     # 2. Add transport-neutral unique partial index on origin key
     (
         "CREATE UNIQUE INDEX IF NOT EXISTS uq_download_requests_origin_key "
         "ON downloads.requests (origin_kind, origin_request_key) "
         "WHERE origin_request_key IS NOT NULL"
     ),
-
     # 3. High-value DB CHECK constraints
     # downloads.requests
     "ALTER TABLE downloads.requests ADD CONSTRAINT chk_download_requests_item_count CHECK (item_count >= 0)",
@@ -36,10 +34,8 @@ UPGRADE_STATEMENTS = [
     "ALTER TABLE downloads.requests ADD CONSTRAINT chk_download_requests_completed_le_total CHECK (completed_item_count <= item_count)",
     "ALTER TABLE downloads.requests ADD CONSTRAINT chk_download_requests_failed_le_total CHECK (failed_item_count <= item_count)",
     "ALTER TABLE downloads.requests ADD CONSTRAINT chk_download_requests_cancelled_le_total CHECK (cancelled_item_count <= item_count)",
-
     # downloads.request_items
     "ALTER TABLE downloads.request_items ADD CONSTRAINT chk_download_request_items_position CHECK (position > 0)",
-
     # jobs.jobs
     "ALTER TABLE jobs.jobs ADD CONSTRAINT chk_jobs_attempt_count CHECK (attempt_count >= 0)",
     "ALTER TABLE jobs.jobs ADD CONSTRAINT chk_jobs_max_attempts CHECK (max_attempts >= 1)",
@@ -61,10 +57,8 @@ DOWNGRADE_STATEMENTS = [
     "ALTER TABLE downloads.requests DROP CONSTRAINT IF EXISTS chk_download_requests_failed_count",
     "ALTER TABLE downloads.requests DROP CONSTRAINT IF EXISTS chk_download_requests_completed_count",
     "ALTER TABLE downloads.requests DROP CONSTRAINT IF EXISTS chk_download_requests_item_count",
-
     # Drop index
     "DROP INDEX IF EXISTS downloads.uq_download_requests_origin_key",
-
     # Drop columns
     "ALTER TABLE downloads.requests DROP COLUMN IF EXISTS origin_request_key",
     "ALTER TABLE downloads.requests DROP COLUMN IF EXISTS origin_kind",

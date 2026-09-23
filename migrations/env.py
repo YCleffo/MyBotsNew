@@ -44,9 +44,7 @@ def do_run_migrations(connection) -> None:  # type intentionally owned by Alembi
         )
     )
     connection.execute(
-        sa_text(
-            "ALTER TABLE alembic_version ALTER COLUMN version_num TYPE varchar(128)"
-        )
+        sa_text("ALTER TABLE alembic_version ALTER COLUMN version_num TYPE varchar(128)")
     )
     context.configure(connection=connection, target_metadata=target_metadata, compare_type=True)
     with context.begin_transaction():

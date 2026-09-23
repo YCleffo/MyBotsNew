@@ -57,7 +57,9 @@ def validate_telegram_webapp_init_data(
 
     # 1. Parse query string preserving raw parameters
     try:
-        parsed_pairs = urllib.parse.parse_qsl(raw_init_data, keep_blank_values=True, strict_parsing=True)
+        parsed_pairs = urllib.parse.parse_qsl(
+            raw_init_data, keep_blank_values=True, strict_parsing=True
+        )
     except Exception as exc:
         raise InvalidInitDataError(f"Malformed query string: {exc}") from exc
 
@@ -147,9 +149,13 @@ def validate_telegram_webapp_init_data(
         first_name=str(raw_dict["first_name"]),
         last_name=str(raw_dict["last_name"]) if raw_dict.get("last_name") is not None else None,
         username=str(raw_dict["username"]) if raw_dict.get("username") is not None else None,
-        language_code=str(raw_dict["language_code"]) if raw_dict.get("language_code") is not None else None,
+        language_code=str(raw_dict["language_code"])
+        if raw_dict.get("language_code") is not None
+        else None,
         is_premium=bool(raw_dict["is_premium"]) if "is_premium" in raw_dict else None,
-        allows_write_to_pm=bool(raw_dict["allows_write_to_pm"]) if "allows_write_to_pm" in raw_dict else None,
+        allows_write_to_pm=bool(raw_dict["allows_write_to_pm"])
+        if "allows_write_to_pm" in raw_dict
+        else None,
         photo_url=str(raw_dict["photo_url"]) if raw_dict.get("photo_url") is not None else None,
     )
 

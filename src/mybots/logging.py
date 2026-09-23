@@ -52,9 +52,8 @@ def sanitize_url(url: str) -> str:
 
 def _redact_value(key: str, val: object) -> object:
     key_lower = key.lower().replace("-", "_")
-    if (
-        key_lower in REDACTED_KEYS
-        or any(key_lower.endswith(suffix) for suffix in ("_token", "_secret", "_password", "_hash"))
+    if key_lower in REDACTED_KEYS or any(
+        key_lower.endswith(suffix) for suffix in ("_token", "_secret", "_password", "_hash")
     ):
         return "[REDACTED]"
 
@@ -70,9 +69,7 @@ def _redact_value(key: str, val: object) -> object:
     return val
 
 
-def redact_sensitive_data(
-    _logger: Any, _method_name: str, event_dict: EventDict
-) -> EventDict:
+def redact_sensitive_data(_logger: Any, _method_name: str, event_dict: EventDict) -> EventDict:
     """Structlog processor that masks secrets and sanitizes URLs in log event dicts."""
     for key, value in list(event_dict.items()):
         event_dict[key] = _redact_value(key, value)

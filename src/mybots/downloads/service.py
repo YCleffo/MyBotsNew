@@ -232,10 +232,7 @@ class DownloadRequestService:
             active_statuses = ["pending", "retry_wait", "leased", "running"]
             stmt = (
                 select(JobRow.id)
-                .where(
-                    (JobRow.request_id == request_id)
-                    | (JobRow.request_item_id.in_(item_ids))
-                )
+                .where((JobRow.request_id == request_id) | (JobRow.request_item_id.in_(item_ids)))
                 .where(JobRow.status.in_(active_statuses))
             )
             job_ids = (await session.execute(stmt)).scalars().all()

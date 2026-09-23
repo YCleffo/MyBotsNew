@@ -100,9 +100,11 @@ class TelegramWebAppAuthService:
             language_code=validated.user.language_code,
             is_bot=False,
         )
-        user, _identity, is_new_user = await self._provisioning.get_or_create_from_telegram_identity(
-            session, identity_input
-        )
+        (
+            user,
+            _identity,
+            is_new_user,
+        ) = await self._provisioning.get_or_create_from_telegram_identity(session, identity_input)
 
         # 4. Check if user is active / not blocked
         try:
@@ -174,7 +176,9 @@ class TelegramWebAppAuthService:
         try:
             await self._access_service.get_access_context(session, webapp_session.user_id)
         except (UserBlockedError, UserNotFoundError) as exc:
-            raise UserBlockedAuthError(f"User {webapp_session.user_id} is blocked or inactive.") from exc
+            raise UserBlockedAuthError(
+                f"User {webapp_session.user_id} is blocked or inactive."
+            ) from exc
 
         user = await self._user_repo.get_by_id(session, webapp_session.user_id)
         if user is None:

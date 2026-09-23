@@ -33,10 +33,8 @@ UPGRADE_STATEMENTS = [
     WHERE r.code = 'admin' AND p.code = 'admin.roles.manage'
     ON CONFLICT (role_id, permission_id) DO NOTHING
     """,
-
     # 2. Create schema auth
     "CREATE SCHEMA IF NOT EXISTS auth",
-
     # 3. Create table auth.webapp_sessions
     """
     CREATE TABLE IF NOT EXISTS auth.webapp_sessions (
@@ -52,7 +50,6 @@ UPGRADE_STATEMENTS = [
         revoked_at timestamptz
     )
     """,
-
     # 4. Indexes for auth.webapp_sessions
     "CREATE UNIQUE INDEX IF NOT EXISTS uq_auth_webapp_sessions_token_hash ON auth.webapp_sessions (token_hash)",
     "CREATE UNIQUE INDEX IF NOT EXISTS uq_auth_webapp_sessions_init_data_hash ON auth.webapp_sessions (init_data_hash)",

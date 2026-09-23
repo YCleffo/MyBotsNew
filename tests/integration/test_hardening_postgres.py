@@ -140,7 +140,9 @@ async def test_concurrent_telegram_provisioning_race(
     async def provision_worker():
         async with session_factory() as session:
             async with session.begin():
-                user, identity, is_new = await service.get_or_create_from_telegram_identity(session, inp)
+                user, identity, is_new = await service.get_or_create_from_telegram_identity(
+                    session, inp
+                )
                 return user.id, identity.id, is_new
 
     # Run simultaneously
@@ -162,15 +164,17 @@ async def test_concurrent_telegram_provisioning_race(
         assert users_count == 1
 
         idents_count = await session.scalar(
-            select(func.count()).select_from(TelegramIdentityRow).where(TelegramIdentityRow.telegram_user_id == tg_id)
+            select(func.count())
+            .select_from(TelegramIdentityRow)
+            .where(TelegramIdentityRow.telegram_user_id == tg_id)
         )
         assert idents_count == 1
 
         roles = (
-            await session.execute(
-                select(UserRoleRow).where(UserRoleRow.user_id == user_id1)
-            )
-        ).scalars().all()
+            (await session.execute(select(UserRoleRow).where(UserRoleRow.user_id == user_id1)))
+            .scalars()
+            .all()
+        )
         assert len(roles) >= 1
 
         settings = await session.get(UserSettingsRow, user_id1)
@@ -219,10 +223,10 @@ async def test_role_regrant_updates_timestamps(
     # 3. Verify role row was updated cleanly (not duplicated, new expiry persisted)
     async with session_factory() as session:
         rows = (
-            await session.execute(
-                select(UserRoleRow).where(UserRoleRow.user_id == user.id)
-            )
-        ).scalars().all()
+            (await session.execute(select(UserRoleRow).where(UserRoleRow.user_id == user.id)))
+            .scalars()
+            .all()
+        )
         assert len(rows) == 1
         assert rows[0].expires_at is not None
         assert rows[0].expires_at > datetime.now(tz=UTC)
@@ -386,7 +390,11 @@ async def test_downloads_aggregate_counter_coherence(
         async with session.begin():
             await dl_service.transition_item_status(session, item2_id, DownloadItemStatus.RUNNING)
             await dl_service.transition_item_status(
-                session, item2_id, DownloadItemStatus.FAILED, error_code="err_test", error_message="msg"
+                session,
+                item2_id,
+                DownloadItemStatus.FAILED,
+                error_code="err_test",
+                error_message="msg",
             )
 
     async with session_factory() as session:
@@ -669,9 +677,7 @@ async def test_webapp_auth_lifecycle_and_replay_defense(
     # 6. Blocked user account cannot authenticate
     async with session_factory() as session:
         async with session.begin():
-            await session.execute(
-                select(UserRow).where(UserRow.id == user_id)
-            )
+            await session.execute(select(UserRow).where(UserRow.id == user_id))
             user_row = await session.get(UserRow, user_id)
             assert user_row is not None
             user_row.status = UserStatus.BLOCKED.value

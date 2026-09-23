@@ -56,7 +56,9 @@ class TelegramSettings(_Settings):
     def validate_bot_api_url(self) -> TelegramSettings:
         parts = urlsplit(self.bot_api_base_url)
         if parts.scheme not in ("http", "https"):
-            raise ValueError(f"TELEGRAM_BOT_API_BASE_URL must use http or https scheme, got {parts.scheme!r}")
+            raise ValueError(
+                f"TELEGRAM_BOT_API_BASE_URL must use http or https scheme, got {parts.scheme!r}"
+            )
         if parts.username or parts.password:
             raise ValueError("TELEGRAM_BOT_API_BASE_URL must not contain userinfo/credentials")
         if not parts.netloc:
@@ -129,7 +131,9 @@ class WebAppSettings(_Settings):
         if self.public_url:
             parts = urlsplit(self.public_url)
             if parts.scheme not in ("http", "https"):
-                raise ValueError(f"WEBAPP_PUBLIC_URL must use http or https scheme, got {parts.scheme!r}")
+                raise ValueError(
+                    f"WEBAPP_PUBLIC_URL must use http or https scheme, got {parts.scheme!r}"
+                )
             if parts.username or parts.password:
                 raise ValueError("WEBAPP_PUBLIC_URL must not contain user credentials")
 
@@ -138,7 +142,9 @@ class WebAppSettings(_Settings):
                 raise ValueError("WEBAPP_PUBLIC_ORIGIN cannot be wildcard '*'")
             orig_parts = urlsplit(self.public_origin)
             if orig_parts.scheme not in ("http", "https"):
-                raise ValueError(f"WEBAPP_PUBLIC_ORIGIN must use http or https scheme, got {orig_parts.scheme!r}")
+                raise ValueError(
+                    f"WEBAPP_PUBLIC_ORIGIN must use http or https scheme, got {orig_parts.scheme!r}"
+                )
             if orig_parts.username or orig_parts.password:
                 raise ValueError("WEBAPP_PUBLIC_ORIGIN must not contain user credentials")
             if orig_parts.path and orig_parts.path != "":
@@ -179,12 +185,20 @@ class AppSettings:
     def _validate_cross_field_invariants(self) -> None:
         if self.runtime.env == "production":
             if self.postgres.password.get_secret_value() == "mybots_dev_change_me":
-                raise ValueError("Default development PostgreSQL password cannot be used in production.")
+                raise ValueError(
+                    "Default development PostgreSQL password cannot be used in production."
+                )
             if self.webapp.enabled:
                 if not self.webapp.public_url or not self.webapp.public_url.startswith("https://"):
-                    raise ValueError("WEBAPP_PUBLIC_URL must be an HTTPS URL in production when WebApp is enabled.")
-                if not self.webapp.public_origin or not self.webapp.public_origin.startswith("https://"):
-                    raise ValueError("WEBAPP_PUBLIC_ORIGIN must be HTTPS in production when WebApp is enabled.")
+                    raise ValueError(
+                        "WEBAPP_PUBLIC_URL must be an HTTPS URL in production when WebApp is enabled."
+                    )
+                if not self.webapp.public_origin or not self.webapp.public_origin.startswith(
+                    "https://"
+                ):
+                    raise ValueError(
+                        "WEBAPP_PUBLIC_ORIGIN must be HTTPS in production when WebApp is enabled."
+                    )
 
 
 @lru_cache(maxsize=1)

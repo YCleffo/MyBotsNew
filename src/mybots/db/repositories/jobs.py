@@ -252,13 +252,16 @@ class JobRepositoryImpl:
                         {"owner_id": str(candidate.owner_user_id)},
                     )
 
-                active_for_user = await session.scalar(
-                    select(func.count())
-                    .select_from(JobRow)
-                    .where(JobRow.owner_user_id == candidate.owner_user_id)
-                    .where(JobRow.status == JobStatus.RUNNING.value)
-                    .where(JobRow.lease_until > now)
-                ) or 0
+                active_for_user = (
+                    await session.scalar(
+                        select(func.count())
+                        .select_from(JobRow)
+                        .where(JobRow.owner_user_id == candidate.owner_user_id)
+                        .where(JobRow.status == JobStatus.RUNNING.value)
+                        .where(JobRow.lease_until > now)
+                    )
+                    or 0
+                )
 
                 if active_for_user >= per_user_concurrency:
                     # E16: Saturated owner -> skip to next candidate so other users aren't starved!

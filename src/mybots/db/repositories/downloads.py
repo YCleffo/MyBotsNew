@@ -141,25 +141,22 @@ class DownloadRepositoryImpl:
                 return agg.request, agg.items, False
 
         # 3. Attempt insert
-        insert_stmt = (
-            pg_insert(DownloadRequestRow)
-            .values(
-                id=request.id,
-                user_id=request.user_id,
-                chat_id=request.chat_id,
-                telegram_update_id=request.telegram_update_id,
-                telegram_message_id=request.telegram_message_id,
-                origin_kind=request.origin_kind,
-                origin_request_key=request.origin_request_key,
-                correlation_id=request.correlation_id or f"req_{request.id}",
-                status=request.status.value,
-                raw_input=request.raw_input,
-                item_count=len(items),
-                completed_item_count=0,
-                failed_item_count=0,
-                cancelled_item_count=0,
-                created_at=request.created_at,
-            )
+        insert_stmt = pg_insert(DownloadRequestRow).values(
+            id=request.id,
+            user_id=request.user_id,
+            chat_id=request.chat_id,
+            telegram_update_id=request.telegram_update_id,
+            telegram_message_id=request.telegram_message_id,
+            origin_kind=request.origin_kind,
+            origin_request_key=request.origin_request_key,
+            correlation_id=request.correlation_id or f"req_{request.id}",
+            status=request.status.value,
+            raw_input=request.raw_input,
+            item_count=len(items),
+            completed_item_count=0,
+            failed_item_count=0,
+            cancelled_item_count=0,
+            created_at=request.created_at,
         )
 
         if request.origin_request_key:
@@ -247,24 +244,33 @@ class DownloadRepositoryImpl:
         )
 
         # Count item terminal totals
-        completed = await session.scalar(
-            select(func.count())
-            .select_from(DownloadRequestItemRow)
-            .where(DownloadRequestItemRow.request_id == request_id)
-            .where(DownloadRequestItemRow.status == DownloadItemStatus.COMPLETED.value)
-        ) or 0
-        failed = await session.scalar(
-            select(func.count())
-            .select_from(DownloadRequestItemRow)
-            .where(DownloadRequestItemRow.request_id == request_id)
-            .where(DownloadRequestItemRow.status == DownloadItemStatus.FAILED.value)
-        ) or 0
-        cancelled = await session.scalar(
-            select(func.count())
-            .select_from(DownloadRequestItemRow)
-            .where(DownloadRequestItemRow.request_id == request_id)
-            .where(DownloadRequestItemRow.status == DownloadItemStatus.CANCELLED.value)
-        ) or 0
+        completed = (
+            await session.scalar(
+                select(func.count())
+                .select_from(DownloadRequestItemRow)
+                .where(DownloadRequestItemRow.request_id == request_id)
+                .where(DownloadRequestItemRow.status == DownloadItemStatus.COMPLETED.value)
+            )
+            or 0
+        )
+        failed = (
+            await session.scalar(
+                select(func.count())
+                .select_from(DownloadRequestItemRow)
+                .where(DownloadRequestItemRow.request_id == request_id)
+                .where(DownloadRequestItemRow.status == DownloadItemStatus.FAILED.value)
+            )
+            or 0
+        )
+        cancelled = (
+            await session.scalar(
+                select(func.count())
+                .select_from(DownloadRequestItemRow)
+                .where(DownloadRequestItemRow.request_id == request_id)
+                .where(DownloadRequestItemRow.status == DownloadItemStatus.CANCELLED.value)
+            )
+            or 0
+        )
 
         # Update request status to cancelled if not already terminal
         await session.execute(
@@ -324,24 +330,33 @@ class DownloadRepositoryImpl:
         request_id: uuid.UUID,
         status: DownloadRequestStatus,
     ) -> None:
-        completed = await session.scalar(
-            select(func.count())
-            .select_from(DownloadRequestItemRow)
-            .where(DownloadRequestItemRow.request_id == request_id)
-            .where(DownloadRequestItemRow.status == DownloadItemStatus.COMPLETED.value)
-        ) or 0
-        failed = await session.scalar(
-            select(func.count())
-            .select_from(DownloadRequestItemRow)
-            .where(DownloadRequestItemRow.request_id == request_id)
-            .where(DownloadRequestItemRow.status == DownloadItemStatus.FAILED.value)
-        ) or 0
-        cancelled = await session.scalar(
-            select(func.count())
-            .select_from(DownloadRequestItemRow)
-            .where(DownloadRequestItemRow.request_id == request_id)
-            .where(DownloadRequestItemRow.status == DownloadItemStatus.CANCELLED.value)
-        ) or 0
+        completed = (
+            await session.scalar(
+                select(func.count())
+                .select_from(DownloadRequestItemRow)
+                .where(DownloadRequestItemRow.request_id == request_id)
+                .where(DownloadRequestItemRow.status == DownloadItemStatus.COMPLETED.value)
+            )
+            or 0
+        )
+        failed = (
+            await session.scalar(
+                select(func.count())
+                .select_from(DownloadRequestItemRow)
+                .where(DownloadRequestItemRow.request_id == request_id)
+                .where(DownloadRequestItemRow.status == DownloadItemStatus.FAILED.value)
+            )
+            or 0
+        )
+        cancelled = (
+            await session.scalar(
+                select(func.count())
+                .select_from(DownloadRequestItemRow)
+                .where(DownloadRequestItemRow.request_id == request_id)
+                .where(DownloadRequestItemRow.status == DownloadItemStatus.CANCELLED.value)
+            )
+            or 0
+        )
 
         values: dict[str, Any] = {
             "status": status.value,
