@@ -53,6 +53,8 @@ typeCheckingMode = "strict"
 include = ["src"]
 exclude = ["migrations"]
 reportMissingTypeStubs = false
+venvPath = "."
+venv = ".venv"
 
 [tool.pytest.ini_options]
 addopts = "-ra"

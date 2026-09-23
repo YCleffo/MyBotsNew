@@ -1,3 +1,5 @@
+"""Bootstrap and runtime wiring for MyBots."""
+
 from __future__ import annotations
 
 import asyncio
@@ -5,12 +7,27 @@ import signal
 from dataclasses import dataclass
 
 import structlog
-from sqlalchemy.ext.asyncio import AsyncEngine
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
+from mybots.access.service import AccessService
 from mybots.config import AppSettings, load_settings
 from mybots.db.engine import create_engine
-from mybots.db.health import check_database, require_expected_schema
+from mybots.db.health import (
+    EXPECTED_ALEMBIC_REVISION,
+    check_database,
+    require_expected_schema,
+)
+from mybots.db.repositories.access import AccessRepositoryImpl
+from mybots.db.repositories.downloads import DownloadRepositoryImpl
+from mybots.db.repositories.jobs import JobRepositoryImpl
+from mybots.db.repositories.sources import SourceRepositoryImpl
+from mybots.downloads.service import DownloadRequestService
+from mybots.jobs.handlers import JobHandlerRegistry
+from mybots.jobs.scheduler import JobScheduler
+from mybots.jobs.service import JobService
+from mybots.jobs.worker import JobWorker
 from mybots.logging import configure_logging
+from mybots.sources.registry import SourceRegistry
 
 log = structlog.get_logger(__name__)
 
@@ -19,6 +36,13 @@ log = structlog.get_logger(__name__)
 class Runtime:
     settings: AppSettings
     engine: AsyncEngine
+    session_factory: async_sessionmaker[AsyncSession]
+    source_registry: SourceRegistry
+    access_service: AccessService
+    download_service: DownloadRequestService
+    job_service: JobService
+    job_scheduler: JobScheduler
+    job_worker: JobWorker
 
     @classmethod
     async def create(cls) -> Runtime:
@@ -27,10 +51,74 @@ class Runtime:
         engine = create_engine(settings.postgres)
         await check_database(engine)
         await require_expected_schema(engine)
-        log.info("runtime_ready", postgres="ready", schema="0001_greenfield")
-        return cls(settings=settings, engine=engine)
+
+        session_factory = async_sessionmaker(engine, expire_on_commit=False)
+
+        # Repositories
+        access_repo = AccessRepositoryImpl()
+        source_repo = SourceRepositoryImpl()
+        job_repo = JobRepositoryImpl()
+        download_repo = DownloadRepositoryImpl()
+
+        # Registries
+        source_registry = SourceRegistry()
+        source_registry.freeze()
+
+        job_handler_registry = JobHandlerRegistry()
+        job_handler_registry.freeze()
+
+        # Services
+        access_service = AccessService(repository=access_repo)
+        job_service = JobService(repository=job_repo)
+        download_service = DownloadRequestService(
+            repository=download_repo,
+            source_registry=source_registry,
+            source_repository=source_repo,
+            job_service=job_service,
+            max_items_per_request=settings.downloads.max_items_per_request,
+        )
+
+        # Background worker and scheduler
+        job_scheduler = JobScheduler(
+            session_factory=session_factory,
+            job_service=job_service,
+        )
+        job_worker = JobWorker(
+            session_factory=session_factory,
+            repository=job_repo,
+            handler_registry=job_handler_registry,
+            worker_id=settings.jobs.worker_id,
+            max_concurrency=settings.jobs.max_concurrency,
+            lease_seconds=settings.jobs.lease_seconds,
+            heartbeat_seconds=settings.jobs.heartbeat_seconds,
+            poll_interval_seconds=settings.jobs.poll_interval_seconds,
+            per_user_concurrency=settings.jobs.per_user_concurrency,
+        )
+
+        await job_scheduler.start()
+        await job_worker.start()
+
+        log.info(
+            "runtime_ready",
+            postgres="ready",
+            schema=EXPECTED_ALEMBIC_REVISION,
+            worker=settings.jobs.worker_id,
+        )
+        return cls(
+            settings=settings,
+            engine=engine,
+            session_factory=session_factory,
+            source_registry=source_registry,
+            access_service=access_service,
+            download_service=download_service,
+            job_service=job_service,
+            job_scheduler=job_scheduler,
+            job_worker=job_worker,
+        )
 
     async def close(self) -> None:
+        await self.job_worker.stop()
+        await self.job_scheduler.stop()
         await self.engine.dispose()
         log.info("runtime_closed")
 

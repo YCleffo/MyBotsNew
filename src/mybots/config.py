@@ -74,6 +74,12 @@ class JobsSettings(_Settings):
     per_user_concurrency: int = Field(default=2, ge=1, le=32)
 
 
+class DownloadsSettings(_Settings):
+    model_config = SettingsConfigDict(env_prefix="DOWNLOADS_", env_file=".env", extra="ignore")
+
+    max_items_per_request: int = Field(default=10, ge=1, le=100)
+
+
 class AppSettings:
     def __init__(self) -> None:
         self.runtime = RuntimeSettings()
@@ -81,6 +87,7 @@ class AppSettings:
         self.telegram = TelegramSettings()
         self.media = MediaSettings()
         self.jobs = JobsSettings()
+        self.downloads = DownloadsSettings()
 
 
 @lru_cache(maxsize=1)

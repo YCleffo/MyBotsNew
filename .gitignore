@@ -7,6 +7,12 @@ __pycache__/
 .pyright/
 .venv/
 
+# Test coverage
+.coverage
+.coverage.*
+htmlcov/
+coverage.xml
+
 # Secrets / local config
 .env
 .env.*
@@ -34,3 +40,11 @@ Thumbs.db
 # Build
 build/
 dist/
+
+# Archives / local handoff bundles
+*.zip
+*.7z
+*.rar
+*.tar
+*.tar.gz
+*.tgz
