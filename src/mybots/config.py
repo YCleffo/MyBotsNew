@@ -3,8 +3,9 @@ from __future__ import annotations
 from functools import lru_cache
 from pathlib import Path
 from typing import Literal
+from urllib.parse import urlsplit
 
-from pydantic import Field, SecretStr
+from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -51,6 +52,17 @@ class TelegramSettings(_Settings):
     poll_timeout_seconds: int = Field(default=50, ge=1, le=600)
     request_timeout_seconds: int = Field(default=120, ge=1, le=3600)
 
+    @model_validator(mode="after")
+    def validate_bot_api_url(self) -> TelegramSettings:
+        parts = urlsplit(self.bot_api_base_url)
+        if parts.scheme not in ("http", "https"):
+            raise ValueError(f"TELEGRAM_BOT_API_BASE_URL must use http or https scheme, got {parts.scheme!r}")
+        if parts.username or parts.password:
+            raise ValueError("TELEGRAM_BOT_API_BASE_URL must not contain userinfo/credentials")
+        if not parts.netloc:
+            raise ValueError("TELEGRAM_BOT_API_BASE_URL must have a valid host")
+        return self
+
 
 class MediaSettings(_Settings):
     model_config = SettingsConfigDict(env_prefix="MEDIA_", env_file=".env", extra="ignore")
@@ -66,28 +78,113 @@ class MediaSettings(_Settings):
 class JobsSettings(_Settings):
     model_config = SettingsConfigDict(env_prefix="JOBS_", env_file=".env", extra="ignore")
 
-    worker_id: str = "mybots-local"
+    worker_id: str = Field(default="mybots-local", max_length=128)
     poll_interval_seconds: float = Field(default=0.5, gt=0, le=60)
     lease_seconds: int = Field(default=90, ge=10, le=3600)
     heartbeat_seconds: int = Field(default=20, ge=1, le=600)
     max_concurrency: int = Field(default=4, ge=1, le=128)
     per_user_concurrency: int = Field(default=2, ge=1, le=32)
 
+    @model_validator(mode="after")
+    def validate_concurrency_and_lease(self) -> JobsSettings:
+        if self.heartbeat_seconds >= self.lease_seconds:
+            raise ValueError(
+                f"heartbeat_seconds ({self.heartbeat_seconds}) must be strictly less than lease_seconds ({self.lease_seconds})"
+            )
+        if self.heartbeat_seconds > (self.lease_seconds // 2):
+            raise ValueError(
+                f"heartbeat_seconds ({self.heartbeat_seconds}) must not exceed half of lease_seconds ({self.lease_seconds})"
+            )
+        if self.per_user_concurrency > self.max_concurrency:
+            raise ValueError(
+                f"per_user_concurrency ({self.per_user_concurrency}) cannot exceed max_concurrency ({self.max_concurrency})"
+            )
+        return self
+
 
 class DownloadsSettings(_Settings):
     model_config = SettingsConfigDict(env_prefix="DOWNLOADS_", env_file=".env", extra="ignore")
 
     max_items_per_request: int = Field(default=10, ge=1, le=100)
+    max_raw_input_length: int = Field(default=4096, ge=1, le=65536)
+    max_url_length: int = Field(default=2048, ge=1, le=8192)
+
+
+class WebAppSettings(_Settings):
+    model_config = SettingsConfigDict(env_prefix="WEBAPP_", env_file=".env", extra="ignore")
+
+    enabled: bool = False
+    public_url: str | None = None
+    public_origin: str | None = None
+    init_data_max_age_seconds: int = Field(default=86400, gt=0)
+    init_data_future_skew_seconds: int = Field(default=30, ge=0)
+    session_ttl_seconds: int = Field(default=86400, gt=0)
+    cookie_name: str = "mybots_session"
+    secure_cookies: bool = True
+    cookie_samesite: str = "lax"
+    init_data_max_bytes: int = Field(default=4096, ge=128, le=65536)
+
+    @model_validator(mode="after")
+    def validate_urls_and_origins(self) -> WebAppSettings:
+        if self.public_url:
+            parts = urlsplit(self.public_url)
+            if parts.scheme not in ("http", "https"):
+                raise ValueError(f"WEBAPP_PUBLIC_URL must use http or https scheme, got {parts.scheme!r}")
+            if parts.username or parts.password:
+                raise ValueError("WEBAPP_PUBLIC_URL must not contain user credentials")
+
+        if self.public_origin:
+            if self.public_origin == "*":
+                raise ValueError("WEBAPP_PUBLIC_ORIGIN cannot be wildcard '*'")
+            orig_parts = urlsplit(self.public_origin)
+            if orig_parts.scheme not in ("http", "https"):
+                raise ValueError(f"WEBAPP_PUBLIC_ORIGIN must use http or https scheme, got {orig_parts.scheme!r}")
+            if orig_parts.username or orig_parts.password:
+                raise ValueError("WEBAPP_PUBLIC_ORIGIN must not contain user credentials")
+            if orig_parts.path and orig_parts.path != "":
+                raise ValueError("WEBAPP_PUBLIC_ORIGIN must be origin only (no path)")
+
+            if self.public_url:
+                url_parts = urlsplit(self.public_url)
+                expected_origin = f"{url_parts.scheme}://{url_parts.netloc}"
+                if self.public_origin.rstrip("/") != expected_origin.rstrip("/"):
+                    raise ValueError(
+                        f"WEBAPP_PUBLIC_ORIGIN ({self.public_origin!r}) does not match origin of WEBAPP_PUBLIC_URL ({expected_origin!r})"
+                    )
+
+        return self
 
 
 class AppSettings:
-    def __init__(self) -> None:
-        self.runtime = RuntimeSettings()
-        self.postgres = PostgresSettings()
-        self.telegram = TelegramSettings()
-        self.media = MediaSettings()
-        self.jobs = JobsSettings()
-        self.downloads = DownloadsSettings()
+    def __init__(
+        self,
+        runtime: RuntimeSettings | None = None,
+        postgres: PostgresSettings | None = None,
+        telegram: TelegramSettings | None = None,
+        media: MediaSettings | None = None,
+        jobs: JobsSettings | None = None,
+        downloads: DownloadsSettings | None = None,
+        webapp: WebAppSettings | None = None,
+    ) -> None:
+        self.runtime = runtime or RuntimeSettings()
+        self.postgres = postgres or PostgresSettings()
+        self.telegram = telegram or TelegramSettings()
+        self.media = media or MediaSettings()
+        self.jobs = jobs or JobsSettings()
+        self.downloads = downloads or DownloadsSettings()
+        self.webapp = webapp or WebAppSettings()
+
+        self._validate_cross_field_invariants()
+
+    def _validate_cross_field_invariants(self) -> None:
+        if self.runtime.env == "production":
+            if self.postgres.password.get_secret_value() == "mybots_dev_change_me":
+                raise ValueError("Default development PostgreSQL password cannot be used in production.")
+            if self.webapp.enabled:
+                if not self.webapp.public_url or not self.webapp.public_url.startswith("https://"):
+                    raise ValueError("WEBAPP_PUBLIC_URL must be an HTTPS URL in production when WebApp is enabled.")
+                if not self.webapp.public_origin or not self.webapp.public_origin.startswith("https://"):
+                    raise ValueError("WEBAPP_PUBLIC_ORIGIN must be HTTPS in production when WebApp is enabled.")
 
 
 @lru_cache(maxsize=1)

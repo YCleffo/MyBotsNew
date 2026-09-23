@@ -102,6 +102,13 @@ class JobWorker:
             try:
                 await self._semaphore.acquire()
 
+                # E15: Filter claim by registered job types. If no handlers registered, do not claim.
+                registered_types = self._registry.registered_types
+                if not registered_types:
+                    self._semaphore.release()
+                    await asyncio.sleep(self._poll_interval)
+                    continue
+
                 # Step 1: Claim job inside short transaction
                 claimed: tuple[Job, JobAttempt] | None = None
                 try:
@@ -111,6 +118,7 @@ class JobWorker:
                                 session=session,
                                 worker_id=self._worker_id,
                                 lease_seconds=self._lease_seconds,
+                                allowed_job_types=registered_types,
                                 resource_classes=self._resource_classes,
                                 per_user_concurrency=self._per_user_concurrency,
                             )
@@ -160,14 +168,25 @@ class JobWorker:
 
         heartbeat_stop_event = asyncio.Event()
         heartbeat_task = asyncio.create_task(
-            self._heartbeat_loop(job.id, lease_token, heartbeat_stop_event)
+            self._heartbeat_loop(job.id, lease_token, heartbeat_stop_event, context)
         )
 
         try:
             handler = self._registry.require(job.type)
-            result = await handler.execute(context, job.payload)
+            # E14: Enforce execution timeout if timeout_seconds is set
+            if job.timeout_seconds is not None and job.timeout_seconds > 0:
+                async with asyncio.timeout(job.timeout_seconds):
+                    result = await handler.execute(context, job.payload)
+            else:
+                result = await handler.execute(context, job.payload)
 
-            if result.success:
+            if context.is_cancelled:
+                # E11: Cancellation requested during execution
+                async with self._session_factory() as session:
+                    async with session.begin():
+                        await self._repo.acknowledge_cancel(session, job.id, lease_token)
+                log.info("job_cancelled_acknowledged", job_id=str(job.id))
+            elif result.success:
                 # Record success in short transaction
                 async with self._session_factory() as session:
                     async with session.begin():
@@ -188,11 +207,26 @@ class JobWorker:
                             retry_delay_seconds=retry_delay,
                         )
 
+        except TimeoutError:
+            log.warning("job_timed_out", job_id=str(job.id), timeout=job.timeout_seconds)
+            context.signal_cancel()
+            retry_delay = calculate_retry_delay(attempt.attempt_no)
+            async with self._session_factory() as session:
+                async with session.begin():
+                    await self._repo.fail(
+                        session=session,
+                        job_id=job.id,
+                        lease_token=lease_token,
+                        error_code="job_timeout",
+                        error_message=f"Job execution timed out after {job.timeout_seconds} seconds.",
+                        retry_delay_seconds=retry_delay,
+                    )
+
         except CancelledJobError:
             log.info("job_cancelled_by_handler", job_id=str(job.id))
             async with self._session_factory() as session:
                 async with session.begin():
-                    await self._repo.cancel(session, job.id)
+                    await self._repo.acknowledge_cancel(session, job.id, lease_token)
 
         except RetryableJobError as exc:
             retry_delay = calculate_retry_delay(attempt.attempt_no)
@@ -249,9 +283,14 @@ class JobWorker:
                     pass
 
     async def _heartbeat_loop(
-        self, job_id: uuid.UUID, lease_token: str, stop_event: asyncio.Event
+        self,
+        job_id: uuid.UUID,
+        lease_token: str,
+        stop_event: asyncio.Event,
+        context: JobExecutionContext,
     ) -> None:
         """Background heartbeat keeping the lease alive while job is actively running."""
+        consecutive_failures = 0
         while not stop_event.is_set():
             try:
                 await asyncio.sleep(self._heartbeat_seconds)
@@ -259,16 +298,33 @@ class JobWorker:
                     break
                 async with self._session_factory() as session:
                     async with session.begin():
-                        await self._repo.heartbeat(
+                        cancel_requested = await self._repo.heartbeat(
                             session=session,
                             job_id=job_id,
                             lease_token=lease_token,
                             extension_seconds=self._lease_seconds,
                         )
+                consecutive_failures = 0
+                if cancel_requested:
+                    log.info("heartbeat_detected_cancel_request", job_id=str(job_id))
+                    context.signal_cancel()
             except asyncio.CancelledError:
                 break
             except StaleLeaseError:
+                # E13: Signal cancel to prevent further writing on lost lease
                 log.warning("heartbeat_stale_lease", job_id=str(job_id))
+                context.signal_cancel()
                 break
             except Exception as exc:
-                log.warning("heartbeat_failed", job_id=str(job_id), error=str(exc))
+                consecutive_failures += 1
+                log.warning(
+                    "heartbeat_failed",
+                    job_id=str(job_id),
+                    error=str(exc),
+                    consecutive_failures=consecutive_failures,
+                )
+                if consecutive_failures >= 3:
+                    # E13: Signal cancel after repeated failures
+                    log.error("heartbeat_lost_too_many_failures", job_id=str(job_id))
+                    context.signal_cancel()
+                    break

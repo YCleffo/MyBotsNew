@@ -4,22 +4,8 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
-from mybots.core.errors import MyBotsError
+from mybots.core.errors import InvalidStatusTransitionError
 from mybots.downloads.models import DownloadItemStatus, DownloadRequestStatus
-
-
-class InvalidStatusTransitionError(MyBotsError):
-    """Raised when an illegal status transition is attempted."""
-
-    def __init__(self, entity_type: str, from_status: str, to_status: str) -> None:
-        super().__init__(
-            f"Invalid {entity_type} transition from '{from_status}' to '{to_status}'.",
-            code="invalid_status_transition",
-        )
-        self.entity_type = entity_type
-        self.from_status = from_status
-        self.to_status = to_status
-
 
 # ─── Allowed transitions tables ───────────────────────────────────────────────
 
@@ -154,11 +140,20 @@ def calculate_aggregate_request_status(
         & {DownloadItemStatus.RECEIVED, DownloadItemStatus.NORMALIZED, DownloadItemStatus.QUEUED}
     )
 
+    # If some items are already finished but others are still pending, the request is in progress
+    if (has_completed or has_terminal_failure) and has_pending:
+        return DownloadRequestStatus.RUNNING
+
     if has_completed and has_terminal_failure and not has_pending:
         return DownloadRequestStatus.PARTIALLY_COMPLETED
 
-    # Active pending/queued items
+    # Active pending/queued items (work has not started yet)
     if bool(status_set & {DownloadItemStatus.NORMALIZED, DownloadItemStatus.QUEUED}):
         return DownloadRequestStatus.QUEUED
+
+    if not has_completed and has_terminal_failure and not has_pending:
+        if DownloadItemStatus.FAILED in status_set:
+            return DownloadRequestStatus.FAILED
+        return DownloadRequestStatus.CANCELLED
 
     return DownloadRequestStatus.RECEIVED

@@ -10,6 +10,8 @@ from sqlalchemy import text
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import create_async_engine
 
+from mybots.db.health import EXPECTED_ALEMBIC_REVISION
+
 SRC_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "src"))
 
 
@@ -49,7 +51,7 @@ async def test_migration_bootstraps_expected_schema() -> None:
     try:
         async with engine.connect() as connection:
             revision = await connection.scalar(text("SELECT version_num FROM alembic_version"))
-            assert revision == "0003_jobs_lease_token"
+            assert revision == EXPECTED_ALEMBIC_REVISION
             jobs_table = await connection.scalar(text("SELECT to_regclass('jobs.jobs')"))
             assert jobs_table == "jobs.jobs"
             index_def = await connection.scalar(

@@ -1,0 +1,179 @@
+"""Strict, framework-independent Telegram Mini App / WebApp initData validation.
+
+Implements official Telegram Bot API validation specification:
+https://core.telegram.org/bots/webapps#validating-data-received-via-the-mini-app
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import urllib.parse
+from datetime import UTC, datetime
+from typing import Any
+
+import structlog
+
+from mybots.auth.errors import (
+    ExpiredInitDataError,
+    FutureInitDataError,
+    InvalidInitDataError,
+)
+from mybots.auth.models import (
+    TelegramWebAppInitData,
+    TelegramWebAppUser,
+)
+
+log = structlog.get_logger(__name__)
+
+
+def validate_telegram_webapp_init_data(
+    raw_init_data: str,
+    bot_token: str,
+    max_age_seconds: int = 86400,
+    future_skew_seconds: int = 30,
+) -> TelegramWebAppInitData:
+    """Validate and parse Telegram WebApp raw initData string.
+
+    Args:
+        raw_init_data: The raw query string received from Telegram.WebApp.initData.
+        bot_token: The Telegram bot token used to sign the data.
+        max_age_seconds: Maximum allowed age of auth_date in seconds (default 24h).
+        future_skew_seconds: Maximum allowed clock drift in seconds (default 30s).
+
+    Returns:
+        Validated TelegramWebAppInitData instance.
+
+    Raises:
+        InvalidInitDataError: If signature, format, or hash is invalid.
+        ExpiredInitDataError: If auth_date is older than max_age_seconds.
+        FutureInitDataError: If auth_date is in the future beyond future_skew_seconds.
+    """
+    if not bot_token:
+        raise ValueError("bot_token must not be empty.")
+    if not raw_init_data or not raw_init_data.strip():
+        raise InvalidInitDataError("Empty or blank initData.")
+
+    # 1. Parse query string preserving raw parameters
+    try:
+        parsed_pairs = urllib.parse.parse_qsl(raw_init_data, keep_blank_values=True, strict_parsing=True)
+    except Exception as exc:
+        raise InvalidInitDataError(f"Malformed query string: {exc}") from exc
+
+    if not parsed_pairs:
+        raise InvalidInitDataError("No parameters found in initData.")
+
+    param_dict: dict[str, str] = dict(parsed_pairs)
+
+    # 2. Extract and remove hash
+    received_hash = param_dict.get("hash")
+    if not received_hash:
+        raise InvalidInitDataError("Missing 'hash' parameter in initData.")
+
+    # 3. Build data_check_string from sorted pairs (excluding 'hash')
+    check_pairs = [(k, v) for k, v in parsed_pairs if k != "hash"]
+    # Group by key in sorted order
+    sorted_pairs = sorted(check_pairs, key=lambda x: x[0])
+    data_check_string = "\n".join(f"{k}={v}" for k, v in sorted_pairs)
+
+    # 4. Compute secret key: HMAC_SHA256(b"WebAppData", bot_token)
+    secret_key = hmac.new(
+        key=b"WebAppData",
+        msg=bot_token.encode("utf-8"),
+        digestmod=hashlib.sha256,
+    ).digest()
+
+    # 5. Compute signature: HMAC_SHA256(secret_key, data_check_string)
+    calculated_hash = hmac.new(
+        key=secret_key,
+        msg=data_check_string.encode("utf-8"),
+        digestmod=hashlib.sha256,
+    ).hexdigest()
+
+    # 6. Constant-time signature comparison
+    if not hmac.compare_digest(calculated_hash.lower(), received_hash.lower()):
+        log.warning("webapp_init_data_signature_mismatch")
+        raise InvalidInitDataError("Telegram WebApp initData HMAC-SHA256 signature mismatch.")
+
+    # 7. Validate auth_date timestamp
+    auth_date_raw = param_dict.get("auth_date")
+    if not auth_date_raw:
+        raise InvalidInitDataError("Missing 'auth_date' parameter in initData.")
+
+    try:
+        auth_timestamp = int(auth_date_raw)
+    except ValueError as exc:
+        raise InvalidInitDataError(f"Invalid integer auth_date: {auth_date_raw!r}") from exc
+
+    auth_dt = datetime.fromtimestamp(auth_timestamp, tz=UTC)
+    now = datetime.now(tz=UTC)
+    age_seconds = (now - auth_dt).total_seconds()
+
+    if age_seconds < -future_skew_seconds:
+        raise FutureInitDataError(skew_seconds=-age_seconds, max_skew_seconds=future_skew_seconds)
+
+    if age_seconds > max_age_seconds:
+        raise ExpiredInitDataError(auth_age_seconds=age_seconds, max_age_seconds=max_age_seconds)
+
+    # 8. Parse and validate user object
+    user_json = param_dict.get("user")
+    if not user_json:
+        raise InvalidInitDataError("Missing 'user' parameter in initData.")
+
+    try:
+        user_raw: dict[str, Any] = json.loads(user_json)
+    except Exception as exc:
+        raise InvalidInitDataError(f"Malformed JSON in 'user' parameter: {exc}") from exc
+
+    if not isinstance(user_raw, dict) or "id" not in user_raw or "first_name" not in user_raw:
+        raise InvalidInitDataError("User object missing required 'id' or 'first_name' field.")
+
+    if user_raw.get("is_bot") is True:
+        raise InvalidInitDataError("Bot accounts cannot authenticate via Telegram Mini App.")
+
+    try:
+        telegram_user_id = int(user_raw["id"])
+    except (ValueError, TypeError) as exc:
+        raise InvalidInitDataError(f"Invalid user ID in initData: {user_raw.get('id')!r}") from exc
+
+    webapp_user = TelegramWebAppUser(
+        id=telegram_user_id,
+        first_name=str(user_raw["first_name"]),
+        last_name=str(user_raw["last_name"]) if user_raw.get("last_name") is not None else None,
+        username=str(user_raw["username"]) if user_raw.get("username") is not None else None,
+        language_code=str(user_raw["language_code"]) if user_raw.get("language_code") is not None else None,
+        is_premium=bool(user_raw["is_premium"]) if "is_premium" in user_raw else None,
+        allows_write_to_pm=bool(user_raw["allows_write_to_pm"]) if "allows_write_to_pm" in user_raw else None,
+        photo_url=str(user_raw["photo_url"]) if user_raw.get("photo_url") is not None else None,
+    )
+
+    # 9. Compute stable SHA-256 hash of raw initData for replay detection
+    init_data_hash = hashlib.sha256(raw_init_data.encode("utf-8")).hexdigest()
+
+    # Optional fields
+    can_send_after_val: int | None = None
+    if "can_send_after" in param_dict:
+        try:
+            can_send_after_val = int(param_dict["can_send_after"])
+        except ValueError:
+            pass
+
+    log.info(
+        "webapp_init_data_validated",
+        telegram_user_id=webapp_user.id,
+        auth_date=auth_dt.isoformat(),
+    )
+
+    return TelegramWebAppInitData(
+        raw_init_data=raw_init_data,
+        init_data_hash=init_data_hash,
+        auth_date=auth_dt,
+        hash=received_hash,
+        user=webapp_user,
+        query_id=param_dict.get("query_id"),
+        chat_type=param_dict.get("chat_type"),
+        chat_instance=param_dict.get("chat_instance"),
+        start_param=param_dict.get("start_param"),
+        can_send_after=can_send_after_val,
+    )

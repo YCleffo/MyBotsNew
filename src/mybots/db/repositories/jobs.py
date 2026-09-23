@@ -7,11 +7,12 @@ from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import func, select, update
+from sqlalchemy import func, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
+from mybots.core.errors import IdempotencyConflictError
 from mybots.core.ids import new_id
 from mybots.db.models.jobs import JobAttemptRow, JobDependencyRow, JobRow
 from mybots.jobs.errors import (
@@ -45,7 +46,7 @@ def _job_from_row(row: JobRow) -> Job:
         media_item_id=row.media_item_id,
         parent_job_id=row.parent_job_id,
         payload_version=row.payload_version,
-        payload=row.payload or {},
+        payload=row.payload,
         result=row.result,
         idempotency_key=row.idempotency_key,
         concurrency_key=row.concurrency_key,
@@ -84,8 +85,25 @@ def _attempt_from_row(row: JobAttemptRow) -> JobAttempt:
     )
 
 
+def _check_intent_conflict(existing: Job, requested: Job) -> None:
+    """E19: Enforce that retrying with existing (type, idempotency_key) must have matching intent."""
+    if (
+        existing.resource_class != requested.resource_class
+        or existing.payload_version != requested.payload_version
+        or existing.payload != requested.payload
+        or existing.owner_user_id != requested.owner_user_id
+        or existing.request_id != requested.request_id
+        or existing.request_item_id != requested.request_item_id
+        or existing.media_item_id != requested.media_item_id
+    ):
+        raise IdempotencyConflictError(
+            f"Job {existing.id} with type {requested.type!r} and idempotency_key "
+            f"{requested.idempotency_key!r} already exists with conflicting intent."
+        )
+
+
 class JobRepositoryImpl:
-    """PostgreSQL-backed JobRepository using atomic FOR UPDATE SKIP LOCKED."""
+    """PostgreSQL 18 implementation of ``JobRepository``."""
 
     async def get_job(self, session: AsyncSession, job_id: uuid.UUID) -> Job | None:
         row = await session.get(JobRow, job_id)
@@ -108,13 +126,12 @@ class JobRepositoryImpl:
         depends_on_job_ids: Sequence[uuid.UUID] | None = None,
     ) -> tuple[Job, bool]:
         """Atomically enqueue a job with (type, idempotency_key) conflict handling."""
-        # Reject self-dependency defensively
         if depends_on_job_ids and job.id in depends_on_job_ids:
             raise SelfDependencyError(str(job.id))
 
-        # Check existing
         existing = await self.get_job_by_idempotency_key(session, job.type, job.idempotency_key)
         if existing is not None:
+            _check_intent_conflict(existing, job)
             return existing, False
 
         now = _now()
@@ -153,12 +170,11 @@ class JobRepositoryImpl:
         inserted_id = res.scalar_one_or_none()
 
         if inserted_id is None:
-            # Race condition: duplicate winner
             existing = await self.get_job_by_idempotency_key(session, job.type, job.idempotency_key)
             assert existing is not None
+            _check_intent_conflict(existing, job)
             return existing, False
 
-        # Persist dependencies
         if depends_on_job_ids:
             for dep_id in depends_on_job_ids:
                 session.add(
@@ -177,23 +193,18 @@ class JobRepositoryImpl:
         session: AsyncSession,
         worker_id: str,
         lease_seconds: int,
+        allowed_job_types: Sequence[str] | None = None,
         resource_classes: Sequence[JobResourceClass] | None = None,
         per_user_concurrency: int = 2,
         queue_name: str | None = None,
     ) -> tuple[Job, JobAttempt] | None:
-        """Claim next eligible job using FOR UPDATE SKIP LOCKED.
+        """Atomically claim the next eligible runnable job using capability filtering and anti-starvation."""
+        if allowed_job_types is not None and len(allowed_job_types) == 0:
+            return None
 
-        Ensures:
-          1. status in ('pending', 'retry_wait')
-          2. available_at <= now()
-          3. lease is absent or expired (lease_until is null or < now())
-          4. all dependencies in job_dependencies have succeeded
-          5. per-user active running jobs limit is respected
-          6. sorted by priority ASC, available_at ASC, created_at ASC
-        """
         now = _now()
 
-        # Dependencies subquery: true if ANY dependency is NOT succeeded
+        # Subquery checking unmet dependencies: true if any dependency is not succeeded
         DepJob = aliased(JobRow)
         unmet_dep_subq = (
             select(1)
@@ -211,56 +222,72 @@ class JobRepositoryImpl:
             .where(~unmet_dep_subq.exists())
         )
 
+        if allowed_job_types is not None:
+            query = query.where(JobRow.type.in_(allowed_job_types))
+
         if queue_name is not None:
             query = query.where(JobRow.queue_name == queue_name)
 
         if resource_classes:
             query = query.where(JobRow.resource_class.in_([rc.value for rc in resource_classes]))
 
-        # Ordering: priority (asc: 1 highest), then age
         query = query.order_by(
             JobRow.priority.asc(), JobRow.available_at.asc(), JobRow.created_at.asc()
         )
-        query = query.limit(1).with_for_update(skip_locked=True)
+        # Fetch candidate batch with skip locked so other workers can evaluate other candidates concurrently
+        query = query.limit(20).with_for_update(skip_locked=True)
 
-        res = await session.execute(query)
-        job_row = res.scalar_one_or_none()
-
-        if job_row is None:
+        candidates = (await session.execute(query)).scalars().all()
+        if not candidates:
             return None
 
-        # Check per-user limit if owner is set
-        if job_row.owner_user_id is not None:
-            active_for_user = await session.scalar(
-                select(func.count())
-                .select_from(JobRow)
-                .where(JobRow.owner_user_id == job_row.owner_user_id)
-                .where(JobRow.status == JobStatus.RUNNING.value)
-                .where(JobRow.lease_until > now)
-            )
-            if (active_for_user or 0) >= per_user_concurrency:
-                # User concurrency reached, skip this job
-                return None
+        chosen_job: JobRow | None = None
+        for candidate in candidates:
+            if candidate.owner_user_id is not None:
+                # E17: Coordinate owner claim using PostgreSQL advisory lock on owner_user_id
+                bind = session.bind
+                if bind is not None and bind.dialect.name == "postgresql":
+                    await session.execute(
+                        text("SELECT pg_advisory_xact_lock(hashtext('job_owner:' || :owner_id))"),
+                        {"owner_id": str(candidate.owner_user_id)},
+                    )
 
-        # Atomically transition to RUNNING with lease token
+                active_for_user = await session.scalar(
+                    select(func.count())
+                    .select_from(JobRow)
+                    .where(JobRow.owner_user_id == candidate.owner_user_id)
+                    .where(JobRow.status == JobStatus.RUNNING.value)
+                    .where(JobRow.lease_until > now)
+                ) or 0
+
+                if active_for_user >= per_user_concurrency:
+                    # E16: Saturated owner -> skip to next candidate so other users aren't starved!
+                    continue
+
+            chosen_job = candidate
+            break
+
+        if chosen_job is None:
+            return None
+
         new_token = uuid.uuid4().hex
-        next_attempt_no = job_row.attempt_count + 1
+        next_attempt_no = chosen_job.attempt_count + 1
         lease_until = now + timedelta(seconds=lease_seconds)
 
-        job_row.status = JobStatus.RUNNING.value
-        job_row.lease_owner = worker_id
-        job_row.lease_token = new_token
-        job_row.lease_until = lease_until
-        job_row.heartbeat_at = now
-        job_row.attempt_count = next_attempt_no
-        job_row.updated_at = now
-        if job_row.started_at is None:
-            job_row.started_at = now
+        chosen_job.status = JobStatus.RUNNING.value
+        chosen_job.lease_owner = worker_id
+        chosen_job.lease_token = new_token
+        chosen_job.lease_until = lease_until
+        chosen_job.heartbeat_at = now
+        chosen_job.attempt_count = next_attempt_no
+        chosen_job.updated_at = now
+        if chosen_job.started_at is None:
+            chosen_job.started_at = now
 
         attempt_id = new_id()
         attempt_row = JobAttemptRow(
             id=attempt_id,
-            job_id=job_row.id,
+            job_id=chosen_job.id,
             attempt_no=next_attempt_no,
             worker_id=worker_id,
             status=JobAttemptStatus.RUNNING.value,
@@ -271,7 +298,7 @@ class JobRepositoryImpl:
         session.add(attempt_row)
         await session.flush()
 
-        return _job_from_row(job_row), _attempt_from_row(attempt_row)
+        return _job_from_row(chosen_job), _attempt_from_row(attempt_row)
 
     async def heartbeat(
         self,
@@ -279,8 +306,8 @@ class JobRepositoryImpl:
         job_id: uuid.UUID,
         lease_token: str,
         extension_seconds: int,
-    ) -> None:
-        """Extend lease duration for active job and attempt."""
+    ) -> bool:
+        """Extend lease and return whether cancellation was requested for this job."""
         now = _now()
         new_until = now + timedelta(seconds=extension_seconds)
 
@@ -294,11 +321,13 @@ class JobRepositoryImpl:
                 lease_until=new_until,
                 updated_at=now,
             )
-            .returning(JobRow.id)
+            .returning(JobRow.cancel_requested_at)
         )
-        if res.scalar_one_or_none() is None:
+        row = res.first()
+        if row is None:
             raise StaleLeaseError(str(job_id))
         await session.flush()
+        return row[0] is not None
 
     async def complete(
         self,
@@ -307,9 +336,7 @@ class JobRepositoryImpl:
         lease_token: str,
         result_data: dict[str, Any] | None = None,
     ) -> None:
-        """Atomically mark job succeeded and clear lease fields."""
         now = _now()
-
         res = await session.execute(
             update(JobRow)
             .where(JobRow.id == job_id)
@@ -349,7 +376,6 @@ class JobRepositoryImpl:
         error_message: str,
         retry_delay_seconds: float | None = None,
     ) -> None:
-        """Handle job failure: retry_wait or permanent terminal failure."""
         now = _now()
         job = await session.get(JobRow, job_id)
         if not job or job.lease_token != lease_token or job.status != JobStatus.RUNNING.value:
@@ -357,7 +383,6 @@ class JobRepositoryImpl:
 
         bounded_error = error_message[:2048] if error_message else None
 
-        # Determine if retryable
         can_retry = (
             retry_delay_seconds is not None
             and job.attempt_count < job.max_attempts
@@ -393,23 +418,66 @@ class JobRepositoryImpl:
         )
         await session.flush()
 
-    async def cancel(self, session: AsyncSession, job_id: uuid.UUID) -> Job | None:
-        """Cancel job immediately if pending/retry_wait, or set cancel_requested_at if running."""
+    async def request_cancel(self, session: AsyncSession, job_id: uuid.UUID) -> bool:
+        """E11: Request cancellation. Pending/retry_wait jobs cancel immediately; running get cancel_requested_at."""
         now = _now()
         job_row = await session.get(JobRow, job_id)
         if not job_row:
-            return None
+            return False
 
         if job_row.status in (JobStatus.PENDING.value, JobStatus.RETRY_WAIT.value):
             job_row.status = JobStatus.CANCELLED.value
             job_row.finished_at = now
             job_row.updated_at = now
+            await session.flush()
+            return True
         elif job_row.status == JobStatus.RUNNING.value:
             job_row.cancel_requested_at = now
             job_row.updated_at = now
+            await session.flush()
+            return True
+        return False
 
+    async def acknowledge_cancel(
+        self, session: AsyncSession, job_id: uuid.UUID, lease_token: str
+    ) -> bool:
+        """E11: Acknowledge cancellation of running job by current lease holder."""
+        now = _now()
+        stmt = (
+            update(JobRow)
+            .where(JobRow.id == job_id)
+            .where(JobRow.lease_token == lease_token)
+            .where(JobRow.status == JobStatus.RUNNING.value)
+            .values(
+                status=JobStatus.CANCELLED.value,
+                finished_at=now,
+                lease_owner=None,
+                lease_token=None,
+                lease_until=None,
+                updated_at=now,
+            )
+            .returning(JobRow.id)
+        )
+        res = await session.execute(stmt)
+        if res.scalar_one_or_none() is None:
+            return False
+
+        await session.execute(
+            update(JobAttemptRow)
+            .where(JobAttemptRow.job_id == job_id)
+            .where(JobAttemptRow.lease_token == lease_token)
+            .values(
+                status=JobAttemptStatus.CANCELLED.value,
+                finished_at=now,
+            )
+        )
         await session.flush()
-        return _job_from_row(job_row)
+        return True
+
+    async def cancel(self, session: AsyncSession, job_id: uuid.UUID) -> Job | None:
+        """Compatibility wrapper for request_cancel."""
+        await self.request_cancel(session, job_id)
+        return await self.get_job(session, job_id)
 
     async def reclaim_expired_leases(
         self, session: AsyncSession, queue_name: str | None = None
@@ -428,7 +496,6 @@ class JobRepositoryImpl:
         reclaimed_count = len(expired_jobs)
 
         for job in expired_jobs:
-            # Mark current attempt as lease_lost
             if job.lease_token:
                 await session.execute(
                     update(JobAttemptRow)
@@ -440,8 +507,11 @@ class JobRepositoryImpl:
                     )
                 )
 
-            # Requeue if attempts remain, else fail
-            if job.attempt_count < job.max_attempts and job.cancel_requested_at is None:
+            # E11: If cancellation was requested before lease expired, resolve as CANCELLED!
+            if job.cancel_requested_at is not None:
+                job.status = JobStatus.CANCELLED.value
+                job.finished_at = now
+            elif job.attempt_count < job.max_attempts:
                 job.status = JobStatus.RETRY_WAIT.value
                 job.available_at = now
             else:
@@ -457,3 +527,49 @@ class JobRepositoryImpl:
             await session.flush()
 
         return reclaimed_count
+
+    async def propagate_dependency_failures(self, session: AsyncSession) -> int:
+        """E18: Propagate failure/cancellation of parent jobs to dependent child jobs."""
+        now = _now()
+        ParentJob = aliased(JobRow)
+
+        # 1. Parents that FAILED -> children transition to FAILED with dependency_failed
+        stmt_failed = (
+            select(JobRow)
+            .join(JobDependencyRow, JobDependencyRow.job_id == JobRow.id)
+            .join(ParentJob, ParentJob.id == JobDependencyRow.depends_on_job_id)
+            .where(JobRow.status.in_([JobStatus.PENDING.value, JobStatus.RETRY_WAIT.value]))
+            .where(ParentJob.status == JobStatus.FAILED.value)
+            .with_for_update(skip_locked=True)
+        )
+        failed_children = (await session.execute(stmt_failed)).scalars().all()
+        count = 0
+        for child in failed_children:
+            child.status = JobStatus.FAILED.value
+            child.last_error_code = "dependency_failed"
+            child.last_error_message = "Parent job failed"
+            child.finished_at = now
+            child.updated_at = now
+            count += 1
+
+        # 2. Parents that CANCELLED -> children transition to CANCELLED with dependency_cancelled
+        stmt_cancelled = (
+            select(JobRow)
+            .join(JobDependencyRow, JobDependencyRow.job_id == JobRow.id)
+            .join(ParentJob, ParentJob.id == JobDependencyRow.depends_on_job_id)
+            .where(JobRow.status.in_([JobStatus.PENDING.value, JobStatus.RETRY_WAIT.value]))
+            .where(ParentJob.status == JobStatus.CANCELLED.value)
+            .with_for_update(skip_locked=True)
+        )
+        cancelled_children = (await session.execute(stmt_cancelled)).scalars().all()
+        for child in cancelled_children:
+            child.status = JobStatus.CANCELLED.value
+            child.last_error_code = "dependency_cancelled"
+            child.last_error_message = "Parent job was cancelled"
+            child.finished_at = now
+            child.updated_at = now
+            count += 1
+
+        if count > 0:
+            await session.flush()
+        return count

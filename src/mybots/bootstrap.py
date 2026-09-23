@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import signal
+from contextlib import AsyncExitStack
 from dataclasses import dataclass
 
 import structlog
@@ -43,83 +44,92 @@ class Runtime:
     job_service: JobService
     job_scheduler: JobScheduler
     job_worker: JobWorker
+    _exit_stack: AsyncExitStack
 
     @classmethod
     async def create(cls) -> Runtime:
-        settings = load_settings()
-        configure_logging(settings.runtime.log_level)
-        engine = create_engine(settings.postgres)
-        await check_database(engine)
-        await require_expected_schema(engine)
+        stack = AsyncExitStack()
+        try:
+            settings = load_settings()
+            configure_logging(settings.runtime.log_level)
+            engine = create_engine(settings.postgres)
+            stack.push_async_callback(engine.dispose)
 
-        session_factory = async_sessionmaker(engine, expire_on_commit=False)
+            await check_database(engine)
+            await require_expected_schema(engine)
 
-        # Repositories
-        access_repo = AccessRepositoryImpl()
-        source_repo = SourceRepositoryImpl()
-        job_repo = JobRepositoryImpl()
-        download_repo = DownloadRepositoryImpl()
+            session_factory = async_sessionmaker(engine, expire_on_commit=False)
 
-        # Registries
-        source_registry = SourceRegistry()
-        source_registry.freeze()
+            # Repositories
+            access_repo = AccessRepositoryImpl()
+            source_repo = SourceRepositoryImpl()
+            job_repo = JobRepositoryImpl()
+            download_repo = DownloadRepositoryImpl()
 
-        job_handler_registry = JobHandlerRegistry()
-        job_handler_registry.freeze()
+            # Registries
+            source_registry = SourceRegistry()
+            source_registry.freeze()
 
-        # Services
-        access_service = AccessService(repository=access_repo)
-        job_service = JobService(repository=job_repo)
-        download_service = DownloadRequestService(
-            repository=download_repo,
-            source_registry=source_registry,
-            source_repository=source_repo,
-            job_service=job_service,
-            max_items_per_request=settings.downloads.max_items_per_request,
-        )
+            job_handler_registry = JobHandlerRegistry()
+            job_handler_registry.freeze()
 
-        # Background worker and scheduler
-        job_scheduler = JobScheduler(
-            session_factory=session_factory,
-            job_service=job_service,
-        )
-        job_worker = JobWorker(
-            session_factory=session_factory,
-            repository=job_repo,
-            handler_registry=job_handler_registry,
-            worker_id=settings.jobs.worker_id,
-            max_concurrency=settings.jobs.max_concurrency,
-            lease_seconds=settings.jobs.lease_seconds,
-            heartbeat_seconds=settings.jobs.heartbeat_seconds,
-            poll_interval_seconds=settings.jobs.poll_interval_seconds,
-            per_user_concurrency=settings.jobs.per_user_concurrency,
-        )
+            # Services
+            access_service = AccessService(repository=access_repo)
+            job_service = JobService(repository=job_repo)
+            download_service = DownloadRequestService(
+                repository=download_repo,
+                source_registry=source_registry,
+                source_repository=source_repo,
+                job_service=job_service,
+                max_items_per_request=settings.downloads.max_items_per_request,
+            )
 
-        await job_scheduler.start()
-        await job_worker.start()
+            # Background worker and scheduler
+            job_scheduler = JobScheduler(
+                session_factory=session_factory,
+                job_service=job_service,
+            )
+            await job_scheduler.start()
+            stack.push_async_callback(job_scheduler.stop)
 
-        log.info(
-            "runtime_ready",
-            postgres="ready",
-            schema=EXPECTED_ALEMBIC_REVISION,
-            worker=settings.jobs.worker_id,
-        )
-        return cls(
-            settings=settings,
-            engine=engine,
-            session_factory=session_factory,
-            source_registry=source_registry,
-            access_service=access_service,
-            download_service=download_service,
-            job_service=job_service,
-            job_scheduler=job_scheduler,
-            job_worker=job_worker,
-        )
+            job_worker = JobWorker(
+                session_factory=session_factory,
+                repository=job_repo,
+                handler_registry=job_handler_registry,
+                worker_id=settings.jobs.worker_id,
+                max_concurrency=settings.jobs.max_concurrency,
+                lease_seconds=settings.jobs.lease_seconds,
+                heartbeat_seconds=settings.jobs.heartbeat_seconds,
+                poll_interval_seconds=settings.jobs.poll_interval_seconds,
+                per_user_concurrency=settings.jobs.per_user_concurrency,
+            )
+            await job_worker.start()
+            stack.push_async_callback(job_worker.stop)
+
+            log.info(
+                "runtime_ready",
+                postgres="ready",
+                schema=EXPECTED_ALEMBIC_REVISION,
+                worker=settings.jobs.worker_id,
+            )
+            return cls(
+                settings=settings,
+                engine=engine,
+                session_factory=session_factory,
+                source_registry=source_registry,
+                access_service=access_service,
+                download_service=download_service,
+                job_service=job_service,
+                job_scheduler=job_scheduler,
+                job_worker=job_worker,
+                _exit_stack=stack.pop_all(),
+            )
+        except Exception:
+            await stack.aclose()
+            raise
 
     async def close(self) -> None:
-        await self.job_worker.stop()
-        await self.job_scheduler.stop()
-        await self.engine.dispose()
+        await self._exit_stack.aclose()
         log.info("runtime_closed")
 
 

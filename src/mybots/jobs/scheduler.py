@@ -54,6 +54,7 @@ class JobScheduler:
                 async with self._session_factory() as session:
                     async with session.begin():
                         await self._service.reclaim_expired_leases(session)
+                        await self._service.propagate_dependency_failures(session)
             except asyncio.CancelledError:
                 break
             except Exception as exc:

@@ -2,8 +2,78 @@ from __future__ import annotations
 
 import logging
 import sys
+from typing import Any
+from urllib.parse import urlsplit, urlunsplit
 
 import structlog
+
+REDACTED_KEYS = frozenset(
+    {
+        "token",
+        "bot_token",
+        "authorization",
+        "cookie",
+        "set-cookie",
+        "set_cookie",
+        "api_hash",
+        "password",
+        "secret",
+        "session",
+        "init_data",
+        "initdata",
+        "hash",
+        "access_token",
+        "refresh_token",
+        "csrf_token",
+    }
+)
+
+
+def sanitize_url(url: str) -> str:
+    """Strip user credentials, query string parameters, and fragments from URLs for safe logging."""
+    if not url:
+        return ""
+    try:
+        parts = urlsplit(url)
+        if not parts.scheme and not parts.netloc:
+            # Not a structured URL; don't risk leaking anything that might look like parameters
+            return url.split("?")[0].split("#")[0]
+
+        # Remove username:password from netloc
+        netloc = parts.hostname or ""
+        if parts.port:
+            netloc = f"{netloc}:{parts.port}"
+
+        return urlunsplit((parts.scheme, netloc, parts.path, "", ""))
+    except Exception:
+        return "[sanitized_url]"
+
+
+def _redact_value(key: str, val: Any) -> Any:
+    key_lower = key.lower().replace("-", "_")
+    if (
+        key_lower in REDACTED_KEYS
+        or any(key_lower.endswith(suffix) for suffix in ("_token", "_secret", "_password", "_hash"))
+    ):
+        return "[REDACTED]"
+
+    if isinstance(val, dict):
+        return {k: _redact_value(str(k), v) for k, v in val.items()}
+    if isinstance(val, (list, tuple)):
+        return [_redact_value(key, item) for item in val]
+    if isinstance(val, str) and ("url" in key_lower or val.startswith(("http://", "https://"))):
+        return sanitize_url(val)
+
+    return val
+
+
+def redact_sensitive_data(
+    _logger: Any, _method_name: str, event_dict: dict[str, Any]
+) -> dict[str, Any]:
+    """Structlog processor that masks secrets and sanitizes URLs in log event dicts."""
+    for key, value in list(event_dict.items()):
+        event_dict[key] = _redact_value(key, value)
+    return event_dict
 
 
 def configure_logging(level: str) -> None:
@@ -14,6 +84,7 @@ def configure_logging(level: str) -> None:
             structlog.contextvars.merge_contextvars,
             structlog.processors.add_log_level,
             structlog.processors.TimeStamper(fmt="iso", utc=True),
+            redact_sensitive_data,
             structlog.processors.StackInfoRenderer(),
             structlog.processors.format_exc_info,
             structlog.processors.JSONRenderer(),

@@ -69,13 +69,14 @@ class DownloadRequest:
     telegram_update_id: int | None
     telegram_message_id: int | None
     status: DownloadRequestStatus
-    requested_action: DownloadAction
     raw_input: str
     item_count: int
     completed_count: int
     failed_count: int
     cancelled_count: int
     created_at: datetime
+    origin_kind: str | None = None
+    origin_request_key: str | None = None
     correlation_id: str = ""
     started_at: datetime | None = None
     finished_at: datetime | None = None
@@ -118,6 +119,8 @@ class DownloadRequestCreateInput:
     chat_id: UUID | None = None
     telegram_update_id: int | None = None
     telegram_message_id: int | None = None
+    origin_kind: str | None = "telegram_bot"
+    origin_request_key: str | None = None
     correlation_id: str | None = None
     raw_input: str = ""
     requested_action: DownloadAction = DownloadAction.AUTO

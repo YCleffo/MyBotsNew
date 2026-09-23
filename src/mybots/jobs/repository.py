@@ -34,11 +34,7 @@ class JobRepository(Protocol):
         job: Job,
         depends_on_job_ids: Sequence[UUID] | None = None,
     ) -> tuple[Job, bool]:
-        """Atomically enqueue a job with idempotency.
-
-        Returns (job, created).  If (type, idempotency_key) already exists,
-        returns existing job with ``created=False``.
-        """
+        """Atomically enqueue a job with idempotency."""
         ...
 
     async def claim_next_job(
@@ -46,14 +42,12 @@ class JobRepository(Protocol):
         session: AsyncSession,
         worker_id: str,
         lease_seconds: int,
+        allowed_job_types: Sequence[str] | None = None,
         resource_classes: Sequence[JobResourceClass] | None = None,
         per_user_concurrency: int = 2,
         queue_name: str | None = None,
     ) -> tuple[Job, JobAttempt] | None:
-        """Atomically claim the next eligible runnable job using FOR UPDATE SKIP LOCKED.
-
-        Ensures all dependencies are succeeded and per-user concurrency is respected.
-        """
+        """Atomically claim next eligible job using capability filtering, anti-starvation, and per-user limits."""
         ...
 
     async def heartbeat(
@@ -62,8 +56,8 @@ class JobRepository(Protocol):
         job_id: UUID,
         lease_token: str,
         extension_seconds: int,
-    ) -> None:
-        """Extend the lease of a currently running job.  Raises StaleLeaseError if token is lost."""
+    ) -> bool:
+        """Extend the lease of a currently running job. Returns True if cancellation was requested. Raises StaleLeaseError if token is lost."""
         ...
 
     async def complete(
@@ -73,7 +67,7 @@ class JobRepository(Protocol):
         lease_token: str,
         result_data: dict[str, Any] | None = None,
     ) -> None:
-        """Mark a job as succeeded and record attempt completion.  Raises StaleLeaseError on token mismatch."""
+        """Mark job as succeeded. Raises StaleLeaseError on token mismatch."""
         ...
 
     async def fail(
@@ -88,12 +82,26 @@ class JobRepository(Protocol):
         """Mark attempt failed and transition job to retry_wait or terminal failed."""
         ...
 
+    async def request_cancel(self, session: AsyncSession, job_id: UUID) -> bool:
+        """Request cancellation. Pending/retry_wait jobs cancel immediately; running get cancel_requested_at."""
+        ...
+
+    async def acknowledge_cancel(
+        self, session: AsyncSession, job_id: UUID, lease_token: str
+    ) -> bool:
+        """Acknowledge cancellation of a running job by its lease holder."""
+        ...
+
     async def cancel(self, session: AsyncSession, job_id: UUID) -> Job | None:
-        """Request cancellation.  Pending/retry_wait jobs cancel immediately; running get cancel_requested_at."""
+        """Compatibility method for request_cancel."""
         ...
 
     async def reclaim_expired_leases(
         self, session: AsyncSession, queue_name: str | None = None
     ) -> int:
-        """Find jobs with expired leases, mark attempt lease_lost, and reset job for retry."""
+        """Find jobs with expired leases, mark attempt lease_lost, and reset job for retry or cancel if requested."""
+        ...
+
+    async def propagate_dependency_failures(self, session: AsyncSession) -> int:
+        """Propagate failure/cancellation of parent jobs to dependent child jobs."""
         ...

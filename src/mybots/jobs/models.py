@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import enum
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
 
@@ -85,8 +86,8 @@ class Job:
     finished_at: datetime | None = None
     last_error_code: str | None = None
     last_error_message: str | None = None
-    created_at: datetime = field(default_factory=lambda: datetime.now())
-    updated_at: datetime = field(default_factory=lambda: datetime.now())
+    created_at: datetime = field(default_factory=lambda: datetime.now(tz=UTC))
+    updated_at: datetime = field(default_factory=lambda: datetime.now(tz=UTC))
 
 
 @dataclass(frozen=True, slots=True)
@@ -104,17 +105,32 @@ class JobAttempt:
     metrics: dict[str, Any] = field(default_factory=_empty_dict)
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(slots=True)
 class JobExecutionContext:
     """Context passed to a JobHandler during execution.
 
     Contains no DB sessions or aiogram objects.
+    Provides cooperative cancellation primitive for long-running operations.
     """
 
     job: Job
     attempt_no: int
     worker_id: str
     lease_token: str
+    _cancel_event: asyncio.Event = field(default_factory=asyncio.Event)
+
+    @property
+    def cancelled(self) -> bool:
+        return self._cancel_event.is_set()
+
+    def signal_cancel(self) -> None:
+        self._cancel_event.set()
+
+    def raise_if_cancelled(self) -> None:
+        if self._cancel_event.is_set():
+            from mybots.core.errors import CancelledJobError
+
+            raise CancelledJobError()
 
 
 @dataclass(frozen=True, slots=True)

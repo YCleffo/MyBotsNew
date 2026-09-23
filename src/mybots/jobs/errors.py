@@ -4,8 +4,10 @@ from __future__ import annotations
 
 from mybots.core.errors import (
     CancelledJobError,
+    IdempotencyConflictError,
     InvalidJobPayloadError,
     JobNotFoundError,
+    JobTimeoutError,
     MyBotsError,
     PermanentJobError,
     RetryableJobError,
@@ -17,9 +19,11 @@ __all__ = [
     "CancelledJobError",
     "DependencyBlockedError",
     "DuplicateHandlerError",
+    "IdempotencyConflictError",
     "InvalidJobPayloadError",
     "JobClaimError",
     "JobNotFoundError",
+    "JobTimeoutError",
     "PermanentJobError",
     "RetryableJobError",
     "SelfDependencyError",

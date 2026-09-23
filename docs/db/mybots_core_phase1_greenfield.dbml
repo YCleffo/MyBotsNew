@@ -306,12 +306,16 @@ Table downloads.requests {
   user_id uuid [not null]
   chat_id uuid
   telegram_update_id bigint
+  telegram_message_id bigint
+  origin_kind varchar(32)
+  origin_request_key varchar(160)
   correlation_id varchar(128) [not null]
   status download_request_status [not null, default: 'received']
   raw_input text
   item_count int [not null, default: 0]
   completed_item_count int [not null, default: 0]
   failed_item_count int [not null, default: 0]
+  cancelled_item_count int [not null, default: 0]
   created_at timestamptz [not null, default: `now()`]
   started_at timestamptz
   finished_at timestamptz
@@ -319,12 +323,13 @@ Table downloads.requests {
 
   indexes {
     telegram_update_id [unique, name: 'uq_download_requests_telegram_update']
+    (origin_kind, origin_request_key) [name: 'uq_download_requests_origin_key']
     correlation_id [unique, name: 'uq_download_requests_correlation']
     (user_id, created_at) [name: 'ix_download_requests_user_created']
     (status, created_at) [name: 'ix_download_requests_status_created']
   }
 
-  Note: 'One incoming user request. Unique telegram_update_id provides idempotency for Telegram update replay.'
+  Note: 'One incoming user request. Origin kind and key provide transport-neutral idempotency. telegram_update_id provides backwards-compatible Telegram update replay protection.'
 }
 
 Table downloads.request_items {
@@ -703,3 +708,27 @@ Ref: mirror.events.delivery_id > delivery.deliveries.id [delete: set null]
 Ref: gallery.entries.user_id > core.users.id [delete: cascade]
 Ref: gallery.entries.media_item_id > media.media_items.id [delete: cascade]
 Ref: gallery.entries.request_item_id > downloads.request_items.id [delete: set null]
+
+Table auth.webapp_sessions {
+  id uuid [pk]
+  user_id uuid [not null]
+  token_hash char(64) [unique, not null]
+  init_data_hash char(64) [unique, not null]
+  csrf_token_hash char(64)
+  telegram_auth_date timestamptz [not null]
+  created_at timestamptz [not null, default: `now()`]
+  last_seen_at timestamptz [not null, default: `now()`]
+  expires_at timestamptz [not null]
+  revoked_at timestamptz
+
+  indexes {
+    (user_id, expires_at) [name: 'ix_auth_webapp_sessions_user_expires']
+    expires_at [name: 'ix_auth_webapp_sessions_expires_at']
+    token_hash [unique, name: 'uq_auth_webapp_sessions_token_hash']
+    init_data_hash [unique, name: 'uq_auth_webapp_sessions_init_data_hash']
+  }
+
+  Note: 'Opaque sessions for Telegram Mini App / WebApp. Raw tokens are never persisted.'
+}
+
+Ref: auth.webapp_sessions.user_id > core.users.id [delete: cascade]

@@ -30,6 +30,12 @@ class DownloadRepository(Protocol):
         """Fetch request by Telegram update ID for idempotency check."""
         ...
 
+    async def get_by_origin_key(
+        self, session: AsyncSession, origin_kind: str, origin_request_key: str
+    ) -> DownloadRequest | None:
+        """Fetch request by transport-neutral origin kind and key."""
+        ...
+
     async def get_aggregate(
         self, session: AsyncSession, request_id: UUID
     ) -> DownloadRequestAggregate | None:

@@ -69,6 +69,9 @@ class DownloadRequestRow(Base):
         nullable=True,
     )
     telegram_update_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    telegram_message_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    origin_kind: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    origin_request_key: Mapped[str | None] = mapped_column(String(160), nullable=True)
     correlation_id: Mapped[str] = mapped_column(String(128), nullable=False)
     status: Mapped[str] = mapped_column(
         download_request_status_enum, nullable=False, default="received"
@@ -77,6 +80,7 @@ class DownloadRequestRow(Base):
     item_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     completed_item_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     failed_item_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    cancelled_item_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     created_at: Mapped[datetime] = mapped_column(nullable=False)
     started_at: Mapped[datetime | None] = mapped_column(nullable=True)
     finished_at: Mapped[datetime | None] = mapped_column(nullable=True)

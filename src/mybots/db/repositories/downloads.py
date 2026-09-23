@@ -31,14 +31,15 @@ def _req_from_row(row: DownloadRequestRow) -> DownloadRequest:
         user_id=row.user_id,
         chat_id=row.chat_id,
         telegram_update_id=row.telegram_update_id,
-        telegram_message_id=None,
+        telegram_message_id=row.telegram_message_id,
+        origin_kind=row.origin_kind,
+        origin_request_key=row.origin_request_key,
         status=DownloadRequestStatus(row.status),
-        requested_action=DownloadAction.AUTO,
         raw_input=row.raw_input or "",
         item_count=row.item_count,
         completed_count=row.completed_item_count,
         failed_count=row.failed_item_count,
-        cancelled_count=0,
+        cancelled_count=row.cancelled_item_count,
         created_at=row.created_at,
         correlation_id=row.correlation_id,
         started_at=row.started_at,
@@ -86,6 +87,16 @@ class DownloadRepositoryImpl:
         row = (await session.execute(stmt)).scalar_one_or_none()
         return _req_from_row(row) if row else None
 
+    async def get_by_origin_key(
+        self, session: AsyncSession, origin_kind: str, origin_request_key: str
+    ) -> DownloadRequest | None:
+        stmt = select(DownloadRequestRow).where(
+            DownloadRequestRow.origin_kind == origin_kind,
+            DownloadRequestRow.origin_request_key == origin_request_key,
+        )
+        row = (await session.execute(stmt)).scalar_one_or_none()
+        return _req_from_row(row) if row else None
+
     async def get_aggregate(
         self, session: AsyncSession, request_id: uuid.UUID
     ) -> DownloadRequestAggregate | None:
@@ -110,11 +121,18 @@ class DownloadRepositoryImpl:
         request: DownloadRequest,
         items: list[DownloadRequestItem],
     ) -> tuple[DownloadRequest, list[DownloadRequestItem], bool]:
-        """Atomically insert a download request and its items.
+        """Atomically insert a download request and its items with replay protection."""
+        # 1. Fast path: check origin idempotency if key provided
+        if request.origin_request_key and request.origin_kind:
+            existing = await self.get_by_origin_key(
+                session, request.origin_kind, request.origin_request_key
+            )
+            if existing is not None:
+                agg = await self.get_aggregate(session, existing.id)
+                assert agg is not None
+                return agg.request, agg.items, False
 
-        Uses ON CONFLICT DO NOTHING on ``telegram_update_id`` for idempotency.
-        """
-        # Fast path if telegram_update_id is supplied
+        # 2. Fast path: check telegram_update_id if provided
         if request.telegram_update_id is not None:
             existing = await self.get_by_telegram_update_id(session, request.telegram_update_id)
             if existing is not None:
@@ -122,7 +140,7 @@ class DownloadRepositoryImpl:
                 assert agg is not None
                 return agg.request, agg.items, False
 
-        # Attempt insert with ON CONFLICT DO NOTHING on telegram_update_id
+        # 3. Attempt insert
         insert_stmt = (
             pg_insert(DownloadRequestRow)
             .values(
@@ -130,32 +148,49 @@ class DownloadRepositoryImpl:
                 user_id=request.user_id,
                 chat_id=request.chat_id,
                 telegram_update_id=request.telegram_update_id,
+                telegram_message_id=request.telegram_message_id,
+                origin_kind=request.origin_kind,
+                origin_request_key=request.origin_request_key,
                 correlation_id=request.correlation_id or f"req_{request.id}",
                 status=request.status.value,
                 raw_input=request.raw_input,
                 item_count=len(items),
                 completed_item_count=0,
                 failed_item_count=0,
+                cancelled_item_count=0,
                 created_at=request.created_at,
             )
-            .on_conflict_do_nothing(
-                index_elements=["telegram_update_id"]
-                if request.telegram_update_id is not None
-                else None
-            )
-            .returning(DownloadRequestRow.id)
         )
 
+        if request.origin_request_key:
+            insert_stmt = insert_stmt.on_conflict_do_nothing(
+                index_elements=["origin_kind", "origin_request_key"],
+                index_where=DownloadRequestRow.origin_request_key.is_not(None),
+            )
+        elif request.telegram_update_id is not None:
+            insert_stmt = insert_stmt.on_conflict_do_nothing(
+                index_elements=["telegram_update_id"],
+            )
+
+        insert_stmt = insert_stmt.returning(DownloadRequestRow.id)
         res = await session.execute(insert_stmt)
         inserted_id = res.scalar_one_or_none()
 
-        if inserted_id is None and request.telegram_update_id is not None:
+        if inserted_id is None:
             # Race detected: concurrent insertion won
-            existing = await self.get_by_telegram_update_id(session, request.telegram_update_id)
-            assert existing is not None
-            agg = await self.get_aggregate(session, existing.id)
-            assert agg is not None
-            return agg.request, agg.items, False
+            if request.origin_request_key and request.origin_kind:
+                existing = await self.get_by_origin_key(
+                    session, request.origin_kind, request.origin_request_key
+                )
+            elif request.telegram_update_id is not None:
+                existing = await self.get_by_telegram_update_id(session, request.telegram_update_id)
+            else:
+                existing = None
+
+            if existing is not None:
+                agg = await self.get_aggregate(session, existing.id)
+                assert agg is not None
+                return agg.request, agg.items, False
 
         # Insert items
         if items:
@@ -176,6 +211,8 @@ class DownloadRepositoryImpl:
                         error_code=item.error_code,
                         error_message=item.error_message,
                         created_at=item.created_at,
+                        started_at=item.started_at,
+                        finished_at=item.finished_at,
                     )
                 )
             await session.flush()
@@ -198,13 +235,36 @@ class DownloadRepositoryImpl:
             DownloadItemStatus.CANCELLED.value,
         ]
 
-        # Update non-terminal items to cancelled
+        # Update non-terminal items to cancelled with finished_at set
         await session.execute(
             update(DownloadRequestItemRow)
             .where(DownloadRequestItemRow.request_id == request_id)
             .where(DownloadRequestItemRow.status.not_in(terminal_item_statuses))
-            .values(status=DownloadItemStatus.CANCELLED.value)
+            .values(
+                status=DownloadItemStatus.CANCELLED.value,
+                finished_at=cancelled_at,
+            )
         )
+
+        # Count item terminal totals
+        completed = await session.scalar(
+            select(func.count())
+            .select_from(DownloadRequestItemRow)
+            .where(DownloadRequestItemRow.request_id == request_id)
+            .where(DownloadRequestItemRow.status == DownloadItemStatus.COMPLETED.value)
+        ) or 0
+        failed = await session.scalar(
+            select(func.count())
+            .select_from(DownloadRequestItemRow)
+            .where(DownloadRequestItemRow.request_id == request_id)
+            .where(DownloadRequestItemRow.status == DownloadItemStatus.FAILED.value)
+        ) or 0
+        cancelled = await session.scalar(
+            select(func.count())
+            .select_from(DownloadRequestItemRow)
+            .where(DownloadRequestItemRow.request_id == request_id)
+            .where(DownloadRequestItemRow.status == DownloadItemStatus.CANCELLED.value)
+        ) or 0
 
         # Update request status to cancelled if not already terminal
         await session.execute(
@@ -214,6 +274,10 @@ class DownloadRepositoryImpl:
             .values(
                 status=DownloadRequestStatus.CANCELLED.value,
                 cancelled_at=cancelled_at,
+                finished_at=cancelled_at,
+                completed_item_count=completed,
+                failed_item_count=failed,
+                cancelled_item_count=cancelled,
             )
         )
 
@@ -260,24 +324,30 @@ class DownloadRepositoryImpl:
         request_id: uuid.UUID,
         status: DownloadRequestStatus,
     ) -> None:
-        # Count items in terminal statuses
         completed = await session.scalar(
             select(func.count())
             .select_from(DownloadRequestItemRow)
             .where(DownloadRequestItemRow.request_id == request_id)
             .where(DownloadRequestItemRow.status == DownloadItemStatus.COMPLETED.value)
-        )
+        ) or 0
         failed = await session.scalar(
             select(func.count())
             .select_from(DownloadRequestItemRow)
             .where(DownloadRequestItemRow.request_id == request_id)
             .where(DownloadRequestItemRow.status == DownloadItemStatus.FAILED.value)
-        )
+        ) or 0
+        cancelled = await session.scalar(
+            select(func.count())
+            .select_from(DownloadRequestItemRow)
+            .where(DownloadRequestItemRow.request_id == request_id)
+            .where(DownloadRequestItemRow.status == DownloadItemStatus.CANCELLED.value)
+        ) or 0
 
         values: dict[str, Any] = {
             "status": status.value,
-            "completed_item_count": completed or 0,
-            "failed_item_count": failed or 0,
+            "completed_item_count": completed,
+            "failed_item_count": failed,
+            "cancelled_item_count": cancelled,
         }
         if status == DownloadRequestStatus.RUNNING:
             values["started_at"] = _now()

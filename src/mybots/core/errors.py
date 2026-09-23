@@ -35,6 +35,11 @@ class UserBlockedError(MyBotsError):
         super().__init__("User account is blocked.", code="user_blocked")
 
 
+class InputSizeLimitError(MyBotsError):
+    def __init__(self, detail: str) -> None:
+        super().__init__(detail, code="input_size_limit_exceeded")
+
+
 # ─── Access ────────────────────────────────────────────────────────────────────
 
 
@@ -47,13 +52,22 @@ class AccessDeniedError(MyBotsError):
         self.permission = permission
 
 
+class RoleNotFoundError(MyBotsError):
+    def __init__(self, role_code: str) -> None:
+        super().__init__(
+            f"Role {role_code!r} does not exist.",
+            code="role_not_found",
+        )
+        self.role_code = role_code
+
+
 # ─── Sources ───────────────────────────────────────────────────────────────────
 
 
 class SourceNotSupportedError(MyBotsError):
-    def __init__(self, url: str = "") -> None:
+    def __init__(self, url_info: str = "") -> None:
         super().__init__(
-            f"No source adapter supports this URL.{' ' + url if url else ''}",
+            f"No source adapter supports this URL.{' ' + url_info if url_info else ''}",
             code="source_not_supported",
         )
 
@@ -67,12 +81,12 @@ class SourceRegistryError(MyBotsError):
 
 
 class DuplicateRequestError(MyBotsError):
-    def __init__(self, telegram_update_id: int) -> None:
+    def __init__(self, identifier: str) -> None:
         super().__init__(
-            f"Download request for telegram_update_id={telegram_update_id} already exists.",
+            f"Download request for {identifier} already exists.",
             code="duplicate_request",
         )
-        self.telegram_update_id = telegram_update_id
+        self.identifier = identifier
 
 
 class RequestNotFoundError(MyBotsError):
@@ -84,11 +98,12 @@ class RequestNotFoundError(MyBotsError):
 
 
 class InvalidStatusTransitionError(MyBotsError):
-    def __init__(self, from_status: str, to_status: str) -> None:
+    def __init__(self, entity_type: str, from_status: str, to_status: str) -> None:
         super().__init__(
-            f"Invalid status transition: {from_status!r} → {to_status!r}",
+            f"Invalid {entity_type} transition from '{from_status}' to '{to_status}'.",
             code="invalid_status_transition",
         )
+        self.entity_type = entity_type
         self.from_status = from_status
         self.to_status = to_status
 
@@ -112,6 +127,20 @@ class JobNotFoundError(MyBotsError):
 class InvalidJobPayloadError(MyBotsError):
     def __init__(self, detail: str) -> None:
         super().__init__(detail, code="invalid_job_payload")
+
+
+class IdempotencyConflictError(MyBotsError):
+    def __init__(self, detail: str) -> None:
+        super().__init__(detail, code="idempotency_conflict")
+
+
+class JobTimeoutError(MyBotsError):
+    def __init__(self, timeout_seconds: int) -> None:
+        super().__init__(
+            f"Job execution timed out after {timeout_seconds} seconds.",
+            code="job_timeout",
+        )
+        self.timeout_seconds = timeout_seconds
 
 
 class StaleLeaseError(MyBotsError):

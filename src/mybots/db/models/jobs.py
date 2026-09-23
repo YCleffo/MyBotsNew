@@ -77,6 +77,7 @@ class JobRow(Base):
     )
     media_item_id: Mapped[uuid.UUID | None] = mapped_column(
         PG_UUID(as_uuid=True),
+        ForeignKey("media.media_items.id", ondelete="SET NULL"),
         nullable=True,
     )
     parent_job_id: Mapped[uuid.UUID | None] = mapped_column(

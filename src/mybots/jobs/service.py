@@ -121,9 +121,30 @@ class JobService:
         log.info("job_cancel_requested", job_id=str(job_id), status=job.status.value)
         return job
 
+    async def request_cancel(self, session: AsyncSession, job_id: UUID) -> bool:
+        """Request job cancellation (E11)."""
+        cancelled = await self._repo.request_cancel(session, job_id)
+        log.info("job_cancel_requested", job_id=str(job_id), cancelled=cancelled)
+        return cancelled
+
+    async def acknowledge_cancel(
+        self, session: AsyncSession, job_id: UUID, lease_token: str
+    ) -> bool:
+        """Acknowledge cancellation of running job by current lease holder (E11)."""
+        acked = await self._repo.acknowledge_cancel(session, job_id, lease_token)
+        log.info("job_cancel_acknowledged", job_id=str(job_id), acknowledged=acked)
+        return acked
+
     async def reclaim_expired_leases(self, session: AsyncSession) -> int:
         """Scan and recover stale running jobs whose lease_until has expired."""
         count = await self._repo.reclaim_expired_leases(session)
         if count > 0:
             log.warning("expired_leases_reclaimed", count=count)
+        return count
+
+    async def propagate_dependency_failures(self, session: AsyncSession) -> int:
+        """Scan and propagate failed/cancelled dependencies to blocked child jobs (E18)."""
+        count = await self._repo.propagate_dependency_failures(session)
+        if count > 0:
+            log.info("job_dependencies_propagated", count=count)
         return count

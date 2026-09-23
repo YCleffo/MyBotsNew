@@ -21,6 +21,7 @@ class Base(DeclarativeBase):
     }
 
 
+from mybots.db.models.auth import WebAppSessionRow  # noqa: E402
 from mybots.db.models.core import (  # noqa: E402
     PermissionRow,
     RolePermissionRow,
@@ -40,6 +41,7 @@ from mybots.db.models.jobs import (  # noqa: E402
     JobDependencyRow,
     JobRow,
 )
+from mybots.db.models.media import MediaItemRow  # noqa: E402
 from mybots.db.models.sources import SourceRow  # noqa: E402
 
 __all__ = [
@@ -49,6 +51,7 @@ __all__ = [
     "JobAttemptRow",
     "JobDependencyRow",
     "JobRow",
+    "MediaItemRow",
     "PermissionRow",
     "RolePermissionRow",
     "RoleRow",
@@ -58,4 +61,5 @@ __all__ = [
     "UserRoleRow",
     "UserRow",
     "UserSettingsRow",
+    "WebAppSessionRow",
 ]

@@ -212,21 +212,42 @@ class UserRepository:
             display_name=inp.first_name,
             locale=inp.language_code or "ru",
         )
-        # Create default user_settings row
-        await session.execute(
+        await self.create_default_settings(session, user.id)
+        identity = await self.upsert_telegram_identity(session, user.id, inp)
+        return user, identity, True
+
+    async def create_default_settings(
+        self,
+        session: AsyncSession,
+        user_id: uuid.UUID,
+    ) -> UserSettings:
+        """Create default user settings if not present."""
+        now = _now()
+        stmt = (
             pg_insert(UserSettingsRow)
             .values(
-                user_id=user.id,
+                user_id=user_id,
                 preferred_download_action="auto",
                 preferred_video_quality="best",
                 preferred_audio_quality="best",
                 send_as_document_by_default=False,
-                updated_at=_now(),
+                updated_at=now,
             )
-            .on_conflict_do_nothing()
+            .on_conflict_do_nothing(index_elements=["user_id"])
         )
-        identity = await self.upsert_telegram_identity(session, user.id, inp)
-        return user, identity, True
+        await session.execute(stmt)
+        row = await session.get(UserSettingsRow, user_id)
+        assert row is not None
+        return _settings_from_row(row)
+
+    async def get_settings(
+        self,
+        session: AsyncSession,
+        user_id: uuid.UUID,
+    ) -> UserSettings | None:
+        """Retrieve user settings by user ID."""
+        row = await session.get(UserSettingsRow, user_id)
+        return _settings_from_row(row) if row else None
 
     async def upsert_telegram_chat(
         self,
@@ -273,10 +294,6 @@ class UserRepository:
             first_seen_at=row.first_seen_at,
             last_seen_at=row.last_seen_at,
         )
-
-    async def get_settings(self, session: AsyncSession, user_id: uuid.UUID) -> UserSettings | None:
-        row = await session.get(UserSettingsRow, user_id)
-        return _settings_from_row(row) if row else None
 
     async def update_settings(
         self,

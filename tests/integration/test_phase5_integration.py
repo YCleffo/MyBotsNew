@@ -9,6 +9,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
+from mybots.core.errors import IdempotencyConflictError
 from mybots.core.ids import new_id
 from mybots.db.repositories.jobs import JobRepositoryImpl
 from mybots.jobs.errors import StaleLeaseError
@@ -61,7 +62,18 @@ async def test_job_idempotent_enqueue(
         resource_class=JobResourceClass.CPU,
         status=JobStatus.PENDING,
         idempotency_key=idemp_key,
-        payload={"step": 2},
+        payload={"step": 1},  # Identical intent
+        available_at=now,
+        created_at=now,
+        updated_at=now,
+    )
+    job_conflict = Job(
+        id=new_id(),
+        type="test_idemp",
+        resource_class=JobResourceClass.CPU,
+        status=JobStatus.PENDING,
+        idempotency_key=idemp_key,
+        payload={"step": 999},  # Conflicting intent!
         available_at=now,
         created_at=now,
         updated_at=now,
@@ -78,6 +90,12 @@ async def test_job_idempotent_enqueue(
             res2, created2 = await repo.enqueue(session, job2)
             assert created2 is False
             assert res2.id == job1.id
+
+    # Conflicting intent raises IdempotencyConflictError
+    async with session_factory() as session:
+        async with session.begin():
+            with pytest.raises(IdempotencyConflictError, match="conflicting intent"):
+                await repo.enqueue(session, job_conflict)
 
 
 @pytest.mark.integration

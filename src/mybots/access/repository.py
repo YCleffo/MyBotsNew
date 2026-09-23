@@ -6,6 +6,7 @@ This module defines only the interface and the canonical constant names.
 
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Protocol
 from uuid import UUID
 
@@ -18,6 +19,7 @@ PERM_DOWNLOADS_CREATE = "downloads.create"
 PERM_DOWNLOADS_CANCEL_OWN = "downloads.cancel_own"
 PERM_SOURCES_USE = "sources.use"
 PERM_ADMIN_ACCESS = "admin.access"
+PERM_ADMIN_ROLES_MANAGE = "admin.roles.manage"
 
 # ─── Stable system role codes ─────────────────────────────────────────────────
 ROLE_USER = "user"
@@ -39,8 +41,9 @@ class AccessRepository(Protocol):
         user_id: UUID,
         role_code: str,
         granted_by_user_id: UUID | None = None,
+        expires_at: datetime | None = None,
     ) -> None:
-        """Assign a role to a user.  Idempotent — silently succeeds if already assigned."""
+        """Assign or re-grant a role to a user. Updates granted_at, granted_by, and expires_at."""
         ...
 
     async def remove_role(
