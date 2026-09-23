@@ -19,11 +19,11 @@ coverage.xml
 !.env.example
 
 # Runtime data
-data/
-logs/
-runtime/
-storage/
-tmp/
+/data/
+/logs/
+/runtime/
+/storage/
+/tmp/
 *.log
 
 # Media / auth material

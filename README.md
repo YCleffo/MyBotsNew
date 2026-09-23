@@ -114,7 +114,7 @@ The PostgreSQL integration test runs when `MYBOTS_TEST_DATABASE_URL` is configur
 
 ## Next Codex task
 
-Read `MYBOTS_GREENFIELD_CORE_MASTER_PROMPT.md`, but note that this starter already performs most of Phase 0–2 infrastructure work. Codex should first audit and validate this starter rather than recreating it, then continue with Phase 3 only after the baseline passes lint, migrations, tests, Docker startup and DB constraint verification.
+Read `docs/prompts/MYBOTS_GREENFIELD_CORE_MASTER_PROMPT.md`, but note that this starter already performs most of Phase 0–2 infrastructure work. Codex should first audit and validate this starter rather than recreating it, then continue with Phase 3 only after the baseline passes lint, migrations, tests, Docker startup and DB constraint verification.
 
 ## Windows telegram-bot-api path note
 
