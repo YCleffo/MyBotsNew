@@ -24,7 +24,9 @@ def upgrade() -> None:
             updated_at timestamptz NOT NULL DEFAULT now()
         )"""
     )
-    op.execute("CREATE INDEX IF NOT EXISTS ix_media_collections_source ON media.collections (source_id)")
+    op.execute(
+        "CREATE INDEX IF NOT EXISTS ix_media_collections_source ON media.collections (source_id)"
+    )
     op.execute(
         """CREATE TABLE IF NOT EXISTS media.collection_items (
             collection_id uuid NOT NULL REFERENCES media.collections(id) ON DELETE CASCADE,

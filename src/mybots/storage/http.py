@@ -35,12 +35,7 @@ def _public_ips(hostname: str) -> list[ipaddress.IPv4Address | ipaddress.IPv6Add
             records = socket.getaddrinfo(hostname, None, type=socket.SOCK_STREAM)
         except OSError as exc:
             raise SafeHttpError("DNS resolution failed") from exc
-        return list(
-            {
-                ipaddress.ip_address(row[4][0])
-                for row in records
-            }
-        )
+        return list({ipaddress.ip_address(row[4][0]) for row in records})
 
 
 def validate_url(url: str) -> None:
@@ -88,10 +83,14 @@ class SafeHttpClient:
                     continue
                 if response.status_code >= 400:
                     raise SafeHttpError(f"HTTP status {response.status_code}")
-                content_type = response.headers.get("content-type", "").split(";", 1)[0].lower() or None
+                content_type = (
+                    response.headers.get("content-type", "").split(";", 1)[0].lower() or None
+                )
                 if accepted_types and content_type not in accepted_types:
                     raise SafeHttpError("response content type is not allowed")
                 if len(response.content) > self.max_bytes:
                     raise RemoteAssetTooLargeError("response exceeds configured size limit")
-                return HttpResponse(str(response.url), response.status_code, content_type, response.content)
+                return HttpResponse(
+                    str(response.url), response.status_code, content_type, response.content
+                )
         raise SafeHttpError("redirect limit exceeded")

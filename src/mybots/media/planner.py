@@ -32,9 +32,8 @@ def choose_plan(
 ) -> ProcessingPlan:
     if compose:
         return ProcessingPlan.COMPOSE
-    codecs_match = (
-        (target.video_codec is None or source_video_codec == target.video_codec)
-        and (target.audio_codec is None or source_audio_codec == target.audio_codec)
+    codecs_match = (target.video_codec is None or source_video_codec == target.video_codec) and (
+        target.audio_codec is None or source_audio_codec == target.audio_codec
     )
     if source_container == target.container and codecs_match:
         return ProcessingPlan.PASSTHROUGH

@@ -22,14 +22,20 @@ from mybots.db.repositories.access import AccessRepositoryImpl
 from mybots.db.repositories.downloads import DownloadRepositoryImpl
 from mybots.db.repositories.jobs import JobRepositoryImpl
 from mybots.db.repositories.sources import SourceRepositoryImpl
+from mybots.downloads.handler import DownloadJobHandler
 from mybots.downloads.service import DownloadRequestService
 from mybots.jobs.handlers import JobHandlerRegistry
 from mybots.jobs.scheduler import JobScheduler
 from mybots.jobs.service import JobService
 from mybots.jobs.worker import JobWorker
 from mybots.logging import configure_logging
+from mybots.media.repository import MediaRepository
+from mybots.media.service import MediaService
+from mybots.sources.fetch import FetchBackendRegistry, SafeHttpFetchBackend
 from mybots.sources.generic_web import GenericWebAdapter
 from mybots.sources.registry import SourceRegistry
+from mybots.storage.http import SafeHttpClient
+from mybots.storage.service import StorageService
 
 log = structlog.get_logger(__name__)
 
@@ -40,6 +46,7 @@ class Runtime:
     engine: AsyncEngine
     session_factory: async_sessionmaker[AsyncSession]
     source_registry: SourceRegistry
+    fetch_backend_registry: FetchBackendRegistry
     access_service: AccessService
     download_service: DownloadRequestService
     job_service: JobService
@@ -74,7 +81,26 @@ class Runtime:
             )
             source_registry.freeze()
 
+            fetch_backend_registry = FetchBackendRegistry()
+            fetch_backend_registry.register(
+                SafeHttpFetchBackend(
+                    SafeHttpClient(max_bytes=settings.downloads.generic_web_max_asset_bytes)
+                )
+            )
+            fetch_backend_registry.freeze()
+
             job_handler_registry = JobHandlerRegistry()
+            media_service = MediaService(MediaRepository())
+            job_handler_registry.register(
+                DownloadJobHandler(
+                    session_factory,
+                    download_repo,
+                    source_registry,
+                    source_repo,
+                    media_service,
+                    StorageService(settings.media.root, settings.media.temp_root),
+                )
+            )
             job_handler_registry.freeze()
 
             # Services
@@ -123,6 +149,7 @@ class Runtime:
                 engine=engine,
                 session_factory=session_factory,
                 source_registry=source_registry,
+                fetch_backend_registry=fetch_backend_registry,
                 access_service=access_service,
                 download_service=download_service,
                 job_service=job_service,

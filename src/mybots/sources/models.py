@@ -4,8 +4,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from uuid import UUID
+
+if TYPE_CHECKING:
+    from mybots.sources.fetch import FetchSpec
 
 
 def _empty_dict() -> dict[str, Any]:
@@ -65,6 +68,7 @@ class MediaVariant:
     size_bytes: int | None = None
     language: str | None = None
     kind: str = "video"
+    fetch_spec: FetchSpec | None = None
     metadata: dict[str, Any] = field(default_factory=_empty_dict)
 
 
@@ -74,7 +78,7 @@ class ResolvedItem:
     external_id: str | None
     media_kind: str
     title: str | None = None
-    duration: int | None = None
+    duration_ms: int | None = None
     thumbnail: str | None = None
     variants: list[MediaVariant] = field(default_factory=_empty_variants)
     metadata: dict[str, Any] = field(default_factory=_empty_dict)

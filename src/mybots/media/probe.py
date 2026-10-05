@@ -20,8 +20,10 @@ class MediaProbe:
     async def probe(self, path: Path) -> dict[str, Any]:
         process = await asyncio.create_subprocess_exec(
             self.ffprobe_bin,
-            "-v", "error",
-            "-print_format", "json",
+            "-v",
+            "error",
+            "-print_format",
+            "json",
             "-show_format",
             "-show_streams",
             str(path),
@@ -41,6 +43,6 @@ class MediaProbe:
         if process.returncode != 0:
             raise MediaProbeError(stderr[-4096:].decode(errors="replace"))
         try:
-            return json.loads(stdout[:1024 * 1024])
+            return json.loads(stdout[: 1024 * 1024])
         except (json.JSONDecodeError, UnicodeDecodeError) as exc:
             raise MediaProbeError("ffprobe returned invalid JSON") from exc

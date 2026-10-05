@@ -8,6 +8,7 @@ from typing import Any
 from urllib.parse import urljoin, urlsplit
 
 from mybots.downloads.models import DownloadAction
+from mybots.sources.fetch import FetchSpec
 from mybots.sources.models import (
     DownloadContext,
     MediaVariant,
@@ -88,6 +89,14 @@ class GenericWebAdapter:
     key: str = "generic_web"
     max_items: int = 50
 
+    def _variant(self, url: str, kind: str) -> MediaVariant:
+        return MediaVariant(
+            kind=kind,
+            fetch_spec=FetchSpec(
+                backend_key="safe_http", locator=url, variant_key=f"source-{kind}"
+            ),
+        )
+
     def match(self, url: str) -> bool:
         return urlsplit(url).scheme in {"http", "https"} and bool(urlsplit(url).netloc)
 
@@ -117,7 +126,11 @@ class GenericWebAdapter:
                 context.normalized_url,
                 None,
                 "single",
-                items=[ResolvedItem(1, None, kind, variants=[MediaVariant(kind=kind)])],
+                items=[
+                    ResolvedItem(
+                        1, None, kind, variants=[self._variant(context.normalized_url, kind)]
+                    )
+                ],
             )
         if body is None:
             raise ValueError("HTML body is required for page resolution")
@@ -129,7 +142,11 @@ class GenericWebAdapter:
             candidates = [u for u in candidates if _kind(u) == action]
         items = [
             ResolvedItem(
-                i, None, _kind(url), variants=[MediaVariant(kind=_kind(url))], metadata={"url": url}
+                i,
+                None,
+                _kind(url),
+                variants=[self._variant(url, _kind(url))],
+                metadata={"url": url},
             )
             for i, url in enumerate(candidates, 1)
         ]
