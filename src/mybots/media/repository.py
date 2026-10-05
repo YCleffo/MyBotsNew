@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -193,3 +193,24 @@ class MediaRepository:
                 )
             )
         ).scalar_one()
+
+    async def mark_asset_available(
+        self,
+        session: AsyncSession,
+        asset_id: UUID,
+        *,
+        size_bytes: int,
+        sha256: str,
+        mime_type: str | None,
+    ) -> None:
+        await session.execute(
+            update(MediaAssetRow)
+            .where(MediaAssetRow.id == asset_id)
+            .values(
+                state="available",
+                size_bytes=size_bytes,
+                sha256=sha256,
+                mime_type=mime_type,
+                available_at=now(),
+            )
+        )

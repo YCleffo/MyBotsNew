@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Protocol
 
-from mybots.storage.http import HttpResponse, SafeHttpClient
+from mybots.storage.http import SafeHttpClient, StreamResponse
 
 
 def _empty_headers() -> dict[str, str]:
@@ -30,7 +31,7 @@ class FetchSpec:
 class FetchBackend(Protocol):
     key: str
 
-    async def fetch(self, spec: FetchSpec) -> HttpResponse: ...
+    def stream(self, spec: FetchSpec) -> AbstractAsyncContextManager[StreamResponse]: ...
 
 
 class FetchBackendRegistry:
@@ -62,5 +63,5 @@ class SafeHttpFetchBackend:
     def __init__(self, client: SafeHttpClient) -> None:
         self.client = client
 
-    async def fetch(self, spec: FetchSpec) -> HttpResponse:
-        return await self.client.fetch(spec.locator)
+    def stream(self, spec: FetchSpec) -> AbstractAsyncContextManager[StreamResponse]:
+        return self.client.fetch_stream(spec.locator)

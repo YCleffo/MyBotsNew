@@ -7,9 +7,10 @@ from uuid import UUID
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from mybots.db.models.downloads import DownloadRequestItemRow
-from mybots.downloads.models import DownloadAction, DownloadItemStatus, DownloadRequestStatus
+from mybots.downloads.models import DownloadAction, DownloadItemStatus
 from mybots.jobs.models import JobExecutionContext, JobResult
 from mybots.media.service import MediaService
+from mybots.sources.fetch import FetchBackendRegistry
 from mybots.sources.models import DownloadContext
 from mybots.storage.service import StorageService
 
@@ -20,20 +21,22 @@ class DownloadJobHandler:
     def __init__(
         self,
         session_factory: async_sessionmaker[AsyncSession],
-        downloads: Any,
+        download_service: Any,
         sources: Any,
         source_repository: Any,
         media: MediaService,
         storage: StorageService,
+        fetch_backends: FetchBackendRegistry,
     ) -> None:
         (
             self.sessions,
-            self.downloads,
+            self.download_service,
             self.sources,
             self.source_repository,
             self.media,
             self.storage,
-        ) = session_factory, downloads, sources, source_repository, media, storage
+        ) = session_factory, download_service, sources, source_repository, media, storage
+        self.fetch_backends = fetch_backends
 
     async def execute(self, context: JobExecutionContext, payload: Mapping[str, Any]) -> JobResult:
         context.raise_if_cancelled()
@@ -47,7 +50,7 @@ class DownloadJobHandler:
                         error_code="request_item_not_found",
                         error_message="Request item not found",
                     )
-                await self.downloads.update_item_status(
+                await self.download_service.transition_item_status(
                     session, item_id, DownloadItemStatus.RUNNING
                 )
                 rows = await self.source_repository.list_all(session)
@@ -69,11 +72,8 @@ class DownloadJobHandler:
                     session, resolved, item.id, source.id
                 )
                 if item.action == DownloadAction.METADATA_ONLY.value:
-                    await self.downloads.update_item_status(
+                    await self.download_service.transition_item_status(
                         session, item_id, DownloadItemStatus.COMPLETED
-                    )
-                    await self.downloads.update_request_aggregate_status(
-                        session, item.request_id, DownloadRequestStatus.COMPLETED
                     )
                     return JobResult(
                         True, {"media_items": [str(value) for value in graph.media_item_ids]}
@@ -99,11 +99,20 @@ class DownloadJobHandler:
                     # Backend integration is completed by the runtime fetch service; avoid a hidden URL fallback here.
                     if asset.state == "available":
                         continue
+                    async with self.fetch_backends.require(variant.fetch_spec.backend_key).stream(
+                        variant.fetch_spec
+                    ) as response:
+                        stored = await self.storage.write_async_stream(response.chunks, key)
+                    context.raise_if_cancelled()
+                    await self.media.repository.mark_asset_available(
+                        session,
+                        asset.id,
+                        size_bytes=stored.size_bytes,
+                        sha256=stored.sha256,
+                        mime_type=response.content_type,
+                    )
                 context.raise_if_cancelled()
-                await self.downloads.update_item_status(
+                await self.download_service.transition_item_status(
                     session, item_id, DownloadItemStatus.COMPLETED
-                )
-                await self.downloads.update_request_aggregate_status(
-                    session, item.request_id, DownloadRequestStatus.COMPLETED
                 )
         return JobResult(True, {"request_item_id": str(item_id)})

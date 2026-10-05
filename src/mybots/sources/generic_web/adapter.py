@@ -16,6 +16,7 @@ from mybots.sources.models import (
     ResolvedContent,
     ResolvedItem,
 )
+from mybots.storage.http import SafeHttpClient
 
 _MEDIA = {"image", "video", "audio", "document"}
 
@@ -88,6 +89,8 @@ class _Parser(HTMLParser):
 class GenericWebAdapter:
     key: str = "generic_web"
     max_items: int = 50
+    http_client: SafeHttpClient | None = None
+    max_html_bytes: int = 2 * 1024 * 1024
 
     def _variant(self, url: str, kind: str) -> MediaVariant:
         return MediaVariant(
@@ -114,6 +117,15 @@ class GenericWebAdapter:
         content_type: str | None = None,
         body: bytes | None = None,
     ) -> ResolvedContent:
+        if content_type is None and body is None:
+            if self.http_client is None:
+                raise RuntimeError("GenericWebAdapter requires SafeHttpClient")
+            async with self.http_client.fetch_stream(
+                context.normalized_url, max_bytes=self.max_html_bytes
+            ) as response:
+                content_type = response.content_type
+                if content_type == "text/html" or content_type == "application/xhtml+xml":
+                    body = b"".join([chunk async for chunk in response.chunks])
         if content_type and (
             content_type.startswith("image/")
             or content_type.startswith("video/")

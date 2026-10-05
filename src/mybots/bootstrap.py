@@ -75,34 +75,24 @@ class Runtime:
             download_repo = DownloadRepositoryImpl()
 
             # Registries
+            safe_http_client = SafeHttpClient(
+                max_bytes=settings.downloads.generic_web_max_asset_bytes
+            )
             source_registry = SourceRegistry()
             source_registry.register(
-                GenericWebAdapter(max_items=settings.downloads.generic_web_max_resolved_items)
+                GenericWebAdapter(
+                    max_items=settings.downloads.generic_web_max_resolved_items,
+                    http_client=safe_http_client,
+                    max_html_bytes=settings.downloads.generic_web_max_html_bytes,
+                )
             )
             source_registry.freeze()
 
             fetch_backend_registry = FetchBackendRegistry()
-            fetch_backend_registry.register(
-                SafeHttpFetchBackend(
-                    SafeHttpClient(max_bytes=settings.downloads.generic_web_max_asset_bytes)
-                )
-            )
+            fetch_backend_registry.register(SafeHttpFetchBackend(safe_http_client))
             fetch_backend_registry.freeze()
 
-            job_handler_registry = JobHandlerRegistry()
             media_service = MediaService(MediaRepository())
-            job_handler_registry.register(
-                DownloadJobHandler(
-                    session_factory,
-                    download_repo,
-                    source_registry,
-                    source_repo,
-                    media_service,
-                    StorageService(settings.media.root, settings.media.temp_root),
-                )
-            )
-            job_handler_registry.freeze()
-
             # Services
             access_service = AccessService(repository=access_repo)
             job_service = JobService(repository=job_repo)
@@ -115,6 +105,20 @@ class Runtime:
                 max_raw_input_length=settings.downloads.max_raw_input_length,
                 max_url_length=settings.downloads.max_url_length,
             )
+
+            job_handler_registry = JobHandlerRegistry()
+            job_handler_registry.register(
+                DownloadJobHandler(
+                    session_factory,
+                    download_service,
+                    source_registry,
+                    source_repo,
+                    media_service,
+                    StorageService(settings.media.root, settings.media.temp_root),
+                    fetch_backend_registry,
+                )
+            )
+            job_handler_registry.freeze()
 
             # Background worker and scheduler
             job_scheduler = JobScheduler(
