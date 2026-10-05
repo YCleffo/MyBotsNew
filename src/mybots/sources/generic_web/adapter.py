@@ -4,7 +4,7 @@ import json
 import mimetypes
 from dataclasses import dataclass
 from html.parser import HTMLParser
-from typing import Any
+from typing import Any, cast
 from urllib.parse import urljoin, urlsplit
 
 from mybots.downloads.models import DownloadAction
@@ -84,6 +84,29 @@ class _Parser(HTMLParser):
             if urlsplit(candidate).scheme in {"http", "https"}:
                 self.candidates.append(candidate)
 
+    def add_jsonld_candidates(self) -> None:
+        def visit(value: Any) -> None:
+            if isinstance(value, list):
+                for child in cast(list[Any], value):
+                    visit(child)
+                return
+            if not isinstance(value, dict):
+                return
+            node = cast(dict[str, Any], value)
+            type_value = node.get("@type")
+            types = {type_value} if isinstance(type_value, str) else set(type_value or [])
+            if types & {"ImageObject", "VideoObject", "AudioObject"}:
+                for key in ("contentUrl", "url", "thumbnailUrl", "embedUrl"):
+                    candidate = node.get(key)
+                    if isinstance(candidate, str):
+                        self._add(candidate)
+            for key in ("@graph", "mainEntity", "subjectOf", "associatedMedia"):
+                if key in node:
+                    visit(node[key])
+
+        for document in self.jsonld:
+            visit(document)
+
 
 @dataclass
 class GenericWebAdapter:
@@ -91,6 +114,7 @@ class GenericWebAdapter:
     max_items: int = 50
     http_client: SafeHttpClient | None = None
     max_html_bytes: int = 2 * 1024 * 1024
+    max_asset_bytes: int = 100 * 1024 * 1024
 
     def _variant(self, url: str, kind: str) -> MediaVariant:
         return MediaVariant(
@@ -121,11 +145,23 @@ class GenericWebAdapter:
             if self.http_client is None:
                 raise RuntimeError("GenericWebAdapter requires SafeHttpClient")
             async with self.http_client.fetch_stream(
-                context.normalized_url, max_bytes=self.max_html_bytes
+                context.normalized_url, max_bytes=self.max_asset_bytes
             ) as response:
                 content_type = response.content_type
                 if content_type == "text/html" or content_type == "application/xhtml+xml":
-                    body = b"".join([chunk async for chunk in response.chunks])
+                    if (
+                        response.content_length is not None
+                        and response.content_length > self.max_html_bytes
+                    ):
+                        raise ValueError("HTML response exceeds configured limit")
+                    chunks: list[bytes] = []
+                    total = 0
+                    async for chunk in response.chunks:
+                        total += len(chunk)
+                        if total > self.max_html_bytes:
+                            raise ValueError("HTML response exceeds configured limit")
+                        chunks.append(chunk)
+                    body = b"".join(chunks)
         if content_type and (
             content_type.startswith("image/")
             or content_type.startswith("video/")
@@ -148,6 +184,7 @@ class GenericWebAdapter:
             raise ValueError("HTML body is required for page resolution")
         parser = _Parser(context.normalized_url)
         parser.feed(body[: 2 * 1024 * 1024].decode("utf-8", errors="replace"))
+        parser.add_jsonld_candidates()
         candidates = list(dict.fromkeys(parser.candidates))[: self.max_items]
         action = context.action
         if action != DownloadAction.ALL.value and action in _MEDIA:

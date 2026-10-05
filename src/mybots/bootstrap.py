@@ -84,6 +84,7 @@ class Runtime:
                     max_items=settings.downloads.generic_web_max_resolved_items,
                     http_client=safe_http_client,
                     max_html_bytes=settings.downloads.generic_web_max_html_bytes,
+                    max_asset_bytes=settings.downloads.generic_web_max_asset_bytes,
                 )
             )
             source_registry.freeze()

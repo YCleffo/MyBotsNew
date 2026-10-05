@@ -72,6 +72,10 @@ class StorageService:
     def open(self, storage_key: str) -> BinaryIO:
         return self._path(storage_key).open("rb")
 
+    def resolve_path(self, storage_key: str) -> Path:
+        """Return a validated local path for probing an already stored object."""
+        return self._path(storage_key)
+
     async def write_async_stream(
         self, chunks: AsyncIterator[bytes], storage_key: str
     ) -> StoredObject:

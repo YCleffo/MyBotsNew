@@ -10,7 +10,7 @@ from mybots.db.models.downloads import DownloadRequestItemRow
 from mybots.downloads.models import DownloadAction, DownloadItemStatus
 from mybots.jobs.models import JobExecutionContext, JobResult
 from mybots.media.service import MediaService
-from mybots.sources.fetch import FetchBackendRegistry
+from mybots.sources.fetch import FetchBackendRegistry, FetchSpec
 from mybots.sources.models import DownloadContext
 from mybots.storage.service import StorageService
 
@@ -28,19 +28,18 @@ class DownloadJobHandler:
         storage: StorageService,
         fetch_backends: FetchBackendRegistry,
     ) -> None:
-        (
-            self.sessions,
-            self.download_service,
-            self.sources,
-            self.source_repository,
-            self.media,
-            self.storage,
-        ) = session_factory, download_service, sources, source_repository, media, storage
+        self.sessions = session_factory
+        self.download_service = download_service
+        self.sources = sources
+        self.source_repository = source_repository
+        self.media = media
+        self.storage = storage
         self.fetch_backends = fetch_backends
 
     async def execute(self, context: JobExecutionContext, payload: Mapping[str, Any]) -> JobResult:
-        context.raise_if_cancelled()
         item_id = UUID(str(payload["request_item_id"]))
+        context.raise_if_cancelled()
+        # TX 1: short status/read transaction.
         async with self.sessions() as session:
             async with session.begin():
                 item = await session.get(DownloadRequestItemRow, item_id)
@@ -53,65 +52,73 @@ class DownloadJobHandler:
                 await self.download_service.transition_item_status(
                     session, item_id, DownloadItemStatus.RUNNING
                 )
-                rows = await self.source_repository.list_all(session)
-                matched = self.sources.match_source(item.original_url, rows)
+                matched = self.sources.match_source(
+                    item.original_url, await self.source_repository.list_all(session)
+                )
                 if matched is None:
                     return JobResult(
                         False, error_code="source_not_supported", error_message="No source adapter"
                     )
                 source, adapter = matched
-                resolved = await adapter.resolve(
-                    DownloadContext(
-                        item.id,
-                        item.original_url,
-                        item.normalized_url or item.original_url,
-                        item.action,
-                    )
+                original_url, normalized_url, action = (
+                    item.original_url,
+                    item.normalized_url or item.original_url,
+                    item.action,
                 )
+
+        # Network resolver executes outside any SQL transaction.
+        resolved = await adapter.resolve(
+            DownloadContext(item_id, original_url, normalized_url, action)
+        )
+        context.raise_if_cancelled()
+
+        reservations: list[tuple[FetchSpec, str, UUID]] = []
+        # TX 2: persist graph and asset reservations only.
+        async with self.sessions() as session:
+            async with session.begin():
                 graph = await self.media.persist_resolved_content(
-                    session, resolved, item.id, source.id
+                    session, resolved, item_id, source.id
                 )
-                if item.action == DownloadAction.METADATA_ONLY.value:
-                    await self.download_service.transition_item_status(
-                        session, item_id, DownloadItemStatus.COMPLETED
-                    )
-                    return JobResult(
-                        True, {"media_items": [str(value) for value in graph.media_item_ids]}
-                    )
-                # Fetching backends are intentionally resolved from FetchSpec, not item metadata.
-                for resolved_item, media_item_id in zip(
-                    resolved.items, graph.media_item_ids, strict=True
-                ):
-                    variant = next(
-                        (value for value in resolved_item.variants if value.fetch_spec), None
-                    )
-                    if variant is None or variant.fetch_spec is None:
-                        continue
-                    key = f"assets/{media_item_id}/{variant.fetch_spec.variant_key}"
-                    asset = await self.media.repository.reserve_asset(
-                        session,
-                        media_item_id,
-                        variant.fetch_spec.variant_key,
-                        key,
-                        "asset",
-                        variant.kind,
-                    )
-                    # Backend integration is completed by the runtime fetch service; avoid a hidden URL fallback here.
-                    if asset.state == "available":
-                        continue
-                    async with self.fetch_backends.require(variant.fetch_spec.backend_key).stream(
-                        variant.fetch_spec
-                    ) as response:
-                        stored = await self.storage.write_async_stream(response.chunks, key)
-                    context.raise_if_cancelled()
+                if action != DownloadAction.METADATA_ONLY.value:
+                    for resolved_item, media_item_id in zip(
+                        resolved.items, graph.media_item_ids, strict=True
+                    ):
+                        variant = next(
+                            (value for value in resolved_item.variants if value.fetch_spec), None
+                        )
+                        if variant is None or variant.fetch_spec is None:
+                            raise ValueError("resolved item has no fetchable variant")
+                        key = f"assets/{media_item_id}/{variant.fetch_spec.variant_key}"
+                        asset = await self.media.repository.reserve_asset(
+                            session,
+                            media_item_id,
+                            variant.fetch_spec.variant_key,
+                            key,
+                            "asset",
+                            variant.kind,
+                        )
+                        if asset.state != "available":
+                            reservations.append((variant.fetch_spec, key, asset.id))
+
+        # Fetch/store is outside DB; every asset finalization is a short TX.
+        for spec, storage_key, asset_id in reservations:
+            context.raise_if_cancelled()
+            async with self.fetch_backends.require(spec.backend_key).stream(spec) as response:
+                stored = await self.storage.write_async_stream(response.chunks, storage_key)
+            context.raise_if_cancelled()
+            async with self.sessions() as session:
+                async with session.begin():
                     await self.media.repository.mark_asset_available(
                         session,
-                        asset.id,
+                        asset_id,
                         size_bytes=stored.size_bytes,
                         sha256=stored.sha256,
                         mime_type=response.content_type,
                     )
-                context.raise_if_cancelled()
+
+        # TX final: DownloadRequestService recomputes the parent aggregate.
+        async with self.sessions() as session:
+            async with session.begin():
                 await self.download_service.transition_item_status(
                     session, item_id, DownloadItemStatus.COMPLETED
                 )
