@@ -41,7 +41,13 @@ from mybots.db.models.jobs import (  # noqa: E402
     JobDependencyRow,
     JobRow,
 )
-from mybots.db.models.media import MediaItemRow  # noqa: E402
+from mybots.db.models.media import (  # noqa: E402
+    MediaAssetRow,
+    MediaCollectionItemRow,
+    MediaCollectionRow,
+    MediaItemRow,
+    MediaOriginRow,
+)
 from mybots.db.models.sources import SourceRow  # noqa: E402
 
 __all__ = [
@@ -51,7 +57,11 @@ __all__ = [
     "JobAttemptRow",
     "JobDependencyRow",
     "JobRow",
+    "MediaAssetRow",
+    "MediaCollectionItemRow",
+    "MediaCollectionRow",
     "MediaItemRow",
+    "MediaOriginRow",
     "PermissionRow",
     "RolePermissionRow",
     "RoleRow",

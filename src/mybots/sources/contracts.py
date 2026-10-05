@@ -20,6 +20,7 @@ from mybots.sources.models import (
     DownloadContext,
     DownloadResult,
     NormalizedSource,
+    ResolvedContent,
     SourceMetadata,
 )
 
@@ -51,6 +52,10 @@ class SourceAdapter(Protocol):
 
         Requires network access.  Reserved for Phase 6+.
         """
+        ...
+
+    async def resolve(self, context: DownloadContext) -> ResolvedContent:
+        """Resolve a URL into one media item or an ordered collection."""
         ...
 
     async def download(self, context: DownloadContext) -> DownloadResult:

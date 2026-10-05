@@ -13,8 +13,10 @@ class DownloadAction(enum.StrEnum):
     """Corresponds to ``downloads.download_action`` PostgreSQL enum."""
 
     AUTO = "auto"
+    ALL = "all"
     VIDEO = "video"
     AUDIO = "audio"
+    IMAGE = "image"
     DOCUMENT = "document"
     VIDEO_NOTE = "video_note"
     METADATA_ONLY = "metadata_only"

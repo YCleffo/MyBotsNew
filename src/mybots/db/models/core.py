@@ -40,8 +40,10 @@ core_chat_type_enum = PG_ENUM(
 
 download_action_enum = PG_ENUM(
     "auto",
+    "all",
     "video",
     "audio",
+    "image",
     "document",
     "video_note",
     "metadata_only",

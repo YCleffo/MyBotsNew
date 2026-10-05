@@ -8,6 +8,18 @@ from typing import Any
 from uuid import UUID
 
 
+def _empty_dict() -> dict[str, Any]:
+    return {}
+
+
+def _empty_variants() -> list[MediaVariant]:
+    return []
+
+
+def _empty_items() -> list[ResolvedItem]:
+    return []
+
+
 @dataclass(frozen=True, slots=True)
 class Source:
     """A registered media source (one row from ``sources.sources``)."""
@@ -37,8 +49,57 @@ class NormalizedSource:
     adapter_key: str = ""
 
 
-def _empty_dict() -> dict[str, Any]:
-    return {}
+@dataclass(frozen=True, slots=True)
+class MediaVariant:
+    """A safe source-provided representation of a media asset."""
+
+    format_id: str | None = None
+    protocol: str | None = None
+    mime: str | None = None
+    container: str | None = None
+    codec: str | None = None
+    width: int | None = None
+    height: int | None = None
+    bitrate: int | None = None
+    filesize: int | None = None
+    language: str | None = None
+    kind: str = "video"
+    metadata: dict[str, Any] = field(default_factory=_empty_dict)
+
+
+@dataclass(frozen=True, slots=True)
+class ResolvedItem:
+    position: int
+    external_id: str | None
+    media_kind: str
+    title: str | None = None
+    duration: int | None = None
+    thumbnail: str | None = None
+    variants: list[MediaVariant] = field(default_factory=_empty_variants)
+    metadata: dict[str, Any] = field(default_factory=_empty_dict)
+
+
+@dataclass(frozen=True, slots=True)
+class ResolvedContent:
+    source: str
+    canonical_url: str
+    external_id: str | None
+    content_type: str
+    title: str | None = None
+    description: str | None = None
+    author: str | None = None
+    published_at: datetime | None = None
+    metadata: dict[str, Any] = field(default_factory=_empty_dict)
+    items: list[ResolvedItem] = field(default_factory=_empty_items)
+
+    def __post_init__(self) -> None:
+        if self.content_type not in {"single", "collection"}:
+            raise ValueError("content_type must be 'single' or 'collection'")
+        if not self.items:
+            raise ValueError("resolved content must contain at least one item")
+        positions = [item.position for item in self.items]
+        if positions != list(range(1, len(positions) + 1)):
+            raise ValueError("resolved item positions must be contiguous and ordered")
 
 
 @dataclass(frozen=True, slots=True)

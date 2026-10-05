@@ -110,24 +110,29 @@ class DownloadRequestService:
 
             # Match with registered sources
             matched = self._source_registry.match_source(url, db_sources)
+            if matched is None:
+                # Never persist a job that cannot be dispatched.  A generic_web
+                # adapter may be registered as the explicit fallback later; in
+                # its absence this is a deterministic domain error.
+                raise SourceNotSupportedError(url)
             source_id: UUID | None = None
             source_key: str = "unknown"
             normalized_url: str | None = None
 
-            if matched is not None:
-                db_source, adapter = matched
-                source_id = db_source.id
-                source_key = db_source.key
-                try:
-                    norm = await adapter.normalize(url)
-                    normalized_url = norm.normalized_url
-                except (SourceNotSupportedError, ValueError) as exc:
-                    log.warning(
-                        "url_normalization_failed",
-                        url=sanitize_url(url),
-                        adapter=adapter.key,
-                        error=str(exc),
-                    )
+            db_source, adapter = matched
+            source_id = db_source.id
+            source_key = db_source.key
+            try:
+                norm = await adapter.normalize(url)
+                normalized_url = norm.normalized_url
+            except (SourceNotSupportedError, ValueError) as exc:
+                log.warning(
+                    "url_normalization_failed",
+                    url=sanitize_url(url),
+                    adapter=adapter.key,
+                    error=str(exc),
+                )
+                raise SourceNotSupportedError(url) from exc
 
             # E9: When enqueued, initial durable item status is QUEUED
             item_id = new_id()
