@@ -14,6 +14,10 @@ class SafeHttpError(RuntimeError):
     pass
 
 
+class RemoteAssetTooLargeError(SafeHttpError):
+    pass
+
+
 @dataclass(frozen=True, slots=True)
 class HttpResponse:
     url: str
@@ -88,6 +92,6 @@ class SafeHttpClient:
                 if accepted_types and content_type not in accepted_types:
                     raise SafeHttpError("response content type is not allowed")
                 if len(response.content) > self.max_bytes:
-                    raise SafeHttpError("response exceeds configured size limit")
+                    raise RemoteAssetTooLargeError("response exceeds configured size limit")
                 return HttpResponse(str(response.url), response.status_code, content_type, response.content)
         raise SafeHttpError("redirect limit exceeded")

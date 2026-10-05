@@ -3,7 +3,7 @@ from __future__ import annotations
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine
 
-EXPECTED_ALEMBIC_REVISION = "0006_media_core_foundation_v2"
+EXPECTED_ALEMBIC_REVISION = "0007_media_core_hardening"
 
 
 async def check_database(engine: AsyncEngine) -> None:

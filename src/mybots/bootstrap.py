@@ -28,6 +28,7 @@ from mybots.jobs.scheduler import JobScheduler
 from mybots.jobs.service import JobService
 from mybots.jobs.worker import JobWorker
 from mybots.logging import configure_logging
+from mybots.sources.generic_web import GenericWebAdapter
 from mybots.sources.registry import SourceRegistry
 
 log = structlog.get_logger(__name__)
@@ -68,6 +69,9 @@ class Runtime:
 
             # Registries
             source_registry = SourceRegistry()
+            source_registry.register(
+                GenericWebAdapter(max_items=settings.downloads.generic_web_max_resolved_items)
+            )
             source_registry.freeze()
 
             job_handler_registry = JobHandlerRegistry()
@@ -82,6 +86,8 @@ class Runtime:
                 source_repository=source_repo,
                 job_service=job_service,
                 max_items_per_request=settings.downloads.max_items_per_request,
+                max_raw_input_length=settings.downloads.max_raw_input_length,
+                max_url_length=settings.downloads.max_url_length,
             )
 
             # Background worker and scheduler

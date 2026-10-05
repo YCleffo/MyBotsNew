@@ -47,9 +47,18 @@ class MediaOriginRow(Base):
     media_item_id: Mapped[uuid.UUID] = mapped_column(
         PG_UUID(as_uuid=True), ForeignKey("media.media_items.id", ondelete="CASCADE"), nullable=False
     )
+    request_item_id: Mapped[uuid.UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True), ForeignKey("downloads.request_items.id", ondelete="SET NULL"), nullable=True
+    )
+    source_id: Mapped[uuid.UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True), ForeignKey("sources.sources.id", ondelete="SET NULL"), nullable=True
+    )
     origin_kind: Mapped[str] = mapped_column(String(32), nullable=False)
     origin_ref: Mapped[str | None] = mapped_column(Text, nullable=True)
+    normalized_ref: Mapped[str | None] = mapped_column(Text, nullable=True)
+    origin_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
     metadata_: Mapped[dict[str, Any]] = mapped_column("metadata", JSONB, nullable=False, default=dict)
+    observed_at: Mapped[datetime] = mapped_column(nullable=False)
     created_at: Mapped[datetime] = mapped_column(nullable=False)
 
 

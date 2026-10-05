@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import os
 import tempfile
+from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import BinaryIO
@@ -70,3 +71,23 @@ class StorageService:
 
     def open(self, storage_key: str) -> BinaryIO:
         return self._path(storage_key).open("rb")
+
+    async def write_async_stream(
+        self, chunks: AsyncIterator[bytes], storage_key: str
+    ) -> StoredObject:
+        temporary = self.temporary_path()
+        digest = hashlib.sha256()
+        size = 0
+        try:
+            with temporary.open("wb") as target:
+                async for chunk in chunks:
+                    digest.update(chunk)
+                    size += len(chunk)
+                    target.write(chunk)
+            destination = self._path(storage_key)
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            os.replace(temporary, destination)
+            return StoredObject(storage_key, size, digest.hexdigest())
+        except BaseException:
+            temporary.unlink(missing_ok=True)
+            raise

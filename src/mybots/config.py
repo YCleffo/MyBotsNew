@@ -110,6 +110,10 @@ class DownloadsSettings(_Settings):
     max_items_per_request: int = Field(default=10, ge=1, le=100)
     max_raw_input_length: int = Field(default=4096, ge=1, le=65536)
     max_url_length: int = Field(default=2048, ge=1, le=8192)
+    generic_web_max_resolved_items: int = Field(default=50, ge=1, le=1000)
+    generic_web_max_html_bytes: int = Field(default=2 * 1024 * 1024, ge=1024)
+    generic_web_max_asset_bytes: int = Field(default=100 * 1024 * 1024, ge=1024)
+    generic_web_max_total_bytes_per_item: int = Field(default=200 * 1024 * 1024, ge=1024)
 
 
 class WebAppSettings(_Settings):

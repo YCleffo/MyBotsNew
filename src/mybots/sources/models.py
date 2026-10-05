@@ -60,8 +60,9 @@ class MediaVariant:
     codec: str | None = None
     width: int | None = None
     height: int | None = None
-    bitrate: int | None = None
-    filesize: int | None = None
+    duration_ms: int | None = None
+    bitrate_bps: int | None = None
+    size_bytes: int | None = None
     language: str | None = None
     kind: str = "video"
     metadata: dict[str, Any] = field(default_factory=_empty_dict)

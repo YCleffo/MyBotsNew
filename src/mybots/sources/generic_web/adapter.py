@@ -1,0 +1,144 @@
+from __future__ import annotations
+
+import json
+import mimetypes
+from dataclasses import dataclass
+from html.parser import HTMLParser
+from typing import Any
+from urllib.parse import urljoin, urlsplit
+
+from mybots.downloads.models import DownloadAction
+from mybots.sources.models import (
+    DownloadContext,
+    MediaVariant,
+    NormalizedSource,
+    ResolvedContent,
+    ResolvedItem,
+)
+
+_MEDIA = {"image", "video", "audio", "document"}
+
+
+def _kind(url: str, mime: str | None = None) -> str:
+    value = (mime or mimetypes.guess_type(url)[0] or "").lower()
+    if value.startswith("image/"):
+        return "image"
+    if value.startswith("video/"):
+        return "video"
+    if value.startswith("audio/"):
+        return "audio"
+    if value == "application/pdf" or value == "application/octet-stream":
+        return "document"
+    return "document"
+
+
+class _Parser(HTMLParser):
+    def __init__(self, base: str) -> None:
+        super().__init__()
+        self.base = base
+        self.candidates: list[str] = []
+        self.jsonld: list[Any] = []
+        self._script = False
+        self._buf = ""
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        values = dict(attrs)
+        if tag == "script" and values.get("type") == "application/ld+json":
+            self._script, self._buf = True, ""
+        if tag == "meta" and (values.get("property") or "").lower() in {
+            "og:image",
+            "og:video",
+            "og:audio",
+        }:
+            self._add(values.get("content"))
+        if tag == "meta" and (values.get("name") or "").lower() in {
+            "twitter:image",
+            "twitter:player",
+        }:
+            self._add(values.get("content"))
+        if tag in {"img", "video", "audio", "source"}:
+            for key in ("src", "data-src", "data-original", "data-lazy-src"):
+                if values.get(key):
+                    self._add(values[key])
+            if values.get("srcset"):
+                for entry in (values["srcset"] or "").split(","):
+                    self._add(entry.strip().split()[0])
+
+    def handle_data(self, data: str) -> None:
+        if self._script:
+            self._buf += data
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "script" and self._script:
+            self._script = False
+            try:
+                self.jsonld.append(json.loads(self._buf))
+            except json.JSONDecodeError:
+                pass
+
+    def _add(self, value: str | None) -> None:
+        if value:
+            candidate = urljoin(self.base, value.strip())
+            if urlsplit(candidate).scheme in {"http", "https"}:
+                self.candidates.append(candidate)
+
+
+@dataclass
+class GenericWebAdapter:
+    key: str = "generic_web"
+    max_items: int = 50
+
+    def match(self, url: str) -> bool:
+        return urlsplit(url).scheme in {"http", "https"} and bool(urlsplit(url).netloc)
+
+    async def normalize(self, url: str) -> NormalizedSource:
+        if not self.match(url):
+            raise ValueError("unsupported URL")
+        parts = urlsplit(url)
+        canonical = parts._replace(fragment="").geturl()
+        return NormalizedSource(canonical, canonical_url=canonical, adapter_key=self.key)
+
+    async def resolve(
+        self,
+        context: DownloadContext,
+        *,
+        content_type: str | None = None,
+        body: bytes | None = None,
+    ) -> ResolvedContent:
+        if content_type and (
+            content_type.startswith("image/")
+            or content_type.startswith("video/")
+            or content_type.startswith("audio/")
+            or content_type == "application/pdf"
+        ):
+            kind = _kind(context.normalized_url, content_type)
+            return ResolvedContent(
+                self.key,
+                context.normalized_url,
+                None,
+                "single",
+                items=[ResolvedItem(1, None, kind, variants=[MediaVariant(kind=kind)])],
+            )
+        if body is None:
+            raise ValueError("HTML body is required for page resolution")
+        parser = _Parser(context.normalized_url)
+        parser.feed(body[: 2 * 1024 * 1024].decode("utf-8", errors="replace"))
+        candidates = list(dict.fromkeys(parser.candidates))[: self.max_items]
+        action = context.action
+        if action != DownloadAction.ALL.value and action in _MEDIA:
+            candidates = [u for u in candidates if _kind(u) == action]
+        items = [
+            ResolvedItem(
+                i, None, _kind(url), variants=[MediaVariant(kind=_kind(url))], metadata={"url": url}
+            )
+            for i, url in enumerate(candidates, 1)
+        ]
+        if not items:
+            raise ValueError("no supported media found")
+        return ResolvedContent(
+            self.key,
+            context.normalized_url,
+            None,
+            "collection" if len(items) > 1 else "single",
+            items=items,
+        )
