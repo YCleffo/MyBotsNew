@@ -41,8 +41,10 @@ class MediaService:
             )
         ids: list[UUID] = []
         for item in content.items:
-            row = await self.repository.get_or_create_item(
+            row = await self.repository.get_or_create_resolved_item(
                 session,
+                request_item_id=request_item_id,
+                position=item.position,
                 source_id=source_id,
                 external_id=item.external_id,
                 kind=item.media_kind,
@@ -53,13 +55,6 @@ class MediaService:
                 description=None,
                 author=content.author,
                 metadata=item.metadata,
-            )
-            await self.repository.persist_origin(
-                session,
-                media_item_id=row.id,
-                request_item_id=request_item_id,
-                source_id=source_id,
-                position=item.position,
                 original=content.canonical_url,
                 normalized=content.canonical_url,
             )

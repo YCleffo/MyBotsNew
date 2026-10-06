@@ -29,6 +29,7 @@ from mybots.jobs.scheduler import JobScheduler
 from mybots.jobs.service import JobService
 from mybots.jobs.worker import JobWorker
 from mybots.logging import configure_logging
+from mybots.media.probe import MediaProbe
 from mybots.media.repository import MediaRepository
 from mybots.media.service import MediaService
 from mybots.sources.fetch import FetchBackendRegistry, SafeHttpFetchBackend
@@ -117,6 +118,7 @@ class Runtime:
                     media_service,
                     StorageService(settings.media.root, settings.media.temp_root),
                     fetch_backend_registry,
+                    MediaProbe(settings.media.ffprobe_bin),
                 )
             )
             job_handler_registry.freeze()

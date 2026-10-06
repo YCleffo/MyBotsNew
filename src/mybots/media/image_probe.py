@@ -5,6 +5,8 @@ from __future__ import annotations
 import struct
 from pathlib import Path
 
+from mybots.media.probe import MediaInspectionResult
+
 
 class ImageProbe:
     def probe(self, path: Path) -> dict[str, int | str]:
@@ -39,3 +41,13 @@ class ImageProbe:
                         }
                     file.seek(length - 2, 1)
         raise ValueError("unsupported or corrupt image")
+
+    def inspect(self, path: Path, mime_type: str | None = None) -> MediaInspectionResult:
+        result = self.probe(path)
+        return MediaInspectionResult(
+            mime_type=mime_type or f"image/{result['format']}",
+            container=str(result["format"]),
+            width=int(result["width"]),
+            height=int(result["height"]),
+            raw_probe=dict(result),
+        )

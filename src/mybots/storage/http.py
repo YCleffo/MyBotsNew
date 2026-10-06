@@ -16,6 +16,22 @@ class SafeHttpError(RuntimeError):
     pass
 
 
+class UnsafeDestinationError(SafeHttpError):
+    pass
+
+
+class DnsResolutionError(SafeHttpError):
+    pass
+
+
+class RedirectLimitError(SafeHttpError):
+    pass
+
+
+class NetworkTransportError(SafeHttpError):
+    pass
+
+
 class RemoteAssetTooLargeError(SafeHttpError):
     pass
 
@@ -34,11 +50,11 @@ def validate_url(url: str) -> None:
         or parts.username
         or parts.password
     ):
-        raise SafeHttpError("only credential-free http/https URLs are allowed")
+        raise UnsafeDestinationError("only credential-free http/https URLs are allowed")
     try:
         infos = socket.getaddrinfo(parts.hostname, None, type=socket.SOCK_STREAM)
     except OSError as exc:
-        raise SafeHttpError("DNS resolution failed") from exc
+        raise DnsResolutionError("DNS resolution failed") from exc
     for info in infos:
         address = ipaddress.ip_address(info[4][0])
         if any(
@@ -51,7 +67,7 @@ def validate_url(url: str) -> None:
                 address.is_unspecified,
             )
         ):
-            raise SafeHttpError("destination resolves to a blocked network")
+            raise UnsafeDestinationError("destination resolves to a blocked network")
 
 
 @dataclass(slots=True)
@@ -82,43 +98,47 @@ class SafeHttpClient:
     ) -> AsyncGenerator[StreamResponse, None]:
         limit = max_bytes or self.max_bytes
         current = url
-        async with httpx.AsyncClient(timeout=self.timeout, follow_redirects=False) as client:
-            for _ in range(self.max_redirects + 1):
-                validate_url(current)
-                async with client.stream("GET", current) as response:
-                    if response.is_redirect:
-                        location = response.headers.get("location")
-                        if not location:
-                            raise SafeHttpError("redirect without location")
-                        current = urljoin(current, location)
-                        continue
-                    if response.status_code >= 400:
-                        raise RemoteHttpStatusError(response.status_code)
-                    length = response.headers.get("content-length")
-                    content_length = int(length) if length and length.isdigit() else None
-                    if content_length is not None and content_length > limit:
-                        raise RemoteAssetTooLargeError("response exceeds configured size limit")
-                    received = 0
+        try:
+            async with httpx.AsyncClient(timeout=self.timeout, follow_redirects=False) as client:
+                for _ in range(self.max_redirects + 1):
+                    validate_url(current)
+                    async with client.stream("GET", current) as response:
+                        if response.is_redirect:
+                            location = response.headers.get("location")
+                            if not location:
+                                raise RedirectLimitError("redirect without location")
+                            current = urljoin(current, location)
+                            continue
+                        if response.status_code >= 400:
+                            raise RemoteHttpStatusError(response.status_code)
+                        length = response.headers.get("content-length")
+                        content_length = int(length) if length and length.isdigit() else None
+                        if content_length is not None and content_length > limit:
+                            raise RemoteAssetTooLargeError("response exceeds configured size limit")
+                        received = 0
 
-                    async def bounded() -> AsyncIterator[bytes]:
-                        nonlocal received
-                        async for chunk in response.aiter_bytes(64 * 1024):
-                            received += len(chunk)
-                            if received > limit:
-                                raise RemoteAssetTooLargeError(
-                                    "response exceeds configured size limit"
-                                )
-                            yield chunk
+                        async def bounded() -> AsyncIterator[bytes]:
+                            nonlocal received
+                            async for chunk in response.aiter_bytes(64 * 1024):
+                                received += len(chunk)
+                                if received > limit:
+                                    raise RemoteAssetTooLargeError(
+                                        "response exceeds configured size limit"
+                                    )
+                                yield chunk
 
-                    yield StreamResponse(
-                        str(response.url),
-                        response.status_code,
-                        response.headers.get("content-type", "").split(";", 1)[0].lower() or None,
-                        content_length,
-                        bounded(),
-                    )
-                    return
-        raise SafeHttpError("redirect limit exceeded")
+                        yield StreamResponse(
+                            str(response.url),
+                            response.status_code,
+                            response.headers.get("content-type", "").split(";", 1)[0].lower()
+                            or None,
+                            content_length,
+                            bounded(),
+                        )
+                        return
+        except httpx.TransportError as exc:
+            raise NetworkTransportError("remote transport failed") from exc
+        raise RedirectLimitError("redirect limit exceeded")
 
     async def fetch_limited_bytes(
         self, url: str, *, max_bytes: int

@@ -1,17 +1,32 @@
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import AsyncIterator, Mapping
+from pathlib import Path
 from typing import Any
 from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from mybots.core.errors import PermanentJobError, RetryableJobError
 from mybots.db.models.downloads import DownloadRequestItemRow
 from mybots.downloads.models import DownloadAction, DownloadItemStatus
 from mybots.jobs.models import JobExecutionContext, JobResult
+from mybots.media.image_probe import ImageProbe
+from mybots.media.probe import (
+    MediaInspectionResult,
+    MediaProbe,
+    MediaProbeError,
+    normalize_ffprobe,
+)
 from mybots.media.service import MediaService
 from mybots.sources.fetch import FetchBackendRegistry, FetchSpec
 from mybots.sources.models import DownloadContext
+from mybots.storage.http import (
+    DnsResolutionError,
+    NetworkTransportError,
+    RemoteHttpStatusError,
+    SafeHttpError,
+)
 from mybots.storage.service import StorageService
 
 
@@ -27,6 +42,8 @@ class DownloadJobHandler:
         media: MediaService,
         storage: StorageService,
         fetch_backends: FetchBackendRegistry,
+        media_probe: MediaProbe | None = None,
+        image_probe: ImageProbe | None = None,
     ) -> None:
         self.sessions = session_factory
         self.download_service = download_service
@@ -35,6 +52,36 @@ class DownloadJobHandler:
         self.media = media
         self.storage = storage
         self.fetch_backends = fetch_backends
+        self.media_probe = media_probe or MediaProbe()
+        self.image_probe = image_probe or ImageProbe()
+
+    @staticmethod
+    def _job_error(exc: Exception) -> Exception:
+        if isinstance(exc, RemoteHttpStatusError) and exc.status_code in {
+            408,
+            429,
+            500,
+            502,
+            503,
+            504,
+        }:
+            return RetryableJobError(
+                "Remote server is temporarily unavailable", "remote_http_retryable"
+            )
+        if isinstance(exc, (NetworkTransportError, DnsResolutionError)):
+            return RetryableJobError("Remote network failure", "remote_network")
+        if isinstance(exc, SafeHttpError):
+            return PermanentJobError("Remote asset was rejected", "remote_rejected")
+        if isinstance(exc, (MediaProbeError, ValueError)):
+            return PermanentJobError("Downloaded content is not valid media", "invalid_media")
+        return exc
+
+    async def _inspect(self, path: Path, kind: str, mime_type: str | None) -> MediaInspectionResult:
+        file_path = path
+        if kind == "image":
+            return self.image_probe.inspect(file_path, mime_type)
+        raw = await self.media_probe.probe(file_path)
+        return normalize_ffprobe(raw, mime_type)
 
     async def execute(self, context: JobExecutionContext, payload: Mapping[str, Any]) -> JobResult:
         item_id = UUID(str(payload["request_item_id"]))
@@ -72,7 +119,7 @@ class DownloadJobHandler:
         )
         context.raise_if_cancelled()
 
-        reservations: list[tuple[FetchSpec, str, UUID]] = []
+        reservations: list[tuple[FetchSpec, str, UUID, str]] = []
         # TX 2: persist graph and asset reservations only.
         async with self.sessions() as session:
             async with session.begin():
@@ -98,23 +145,53 @@ class DownloadJobHandler:
                             variant.kind,
                         )
                         if asset.state != "available":
-                            reservations.append((variant.fetch_spec, key, asset.id))
+                            reservations.append((variant.fetch_spec, key, asset.id, variant.kind))
 
         # Fetch/store is outside DB; every asset finalization is a short TX.
-        for spec, storage_key, asset_id in reservations:
-            context.raise_if_cancelled()
-            async with self.fetch_backends.require(spec.backend_key).stream(spec) as response:
-                stored = await self.storage.write_async_stream(response.chunks, storage_key)
-            context.raise_if_cancelled()
-            async with self.sessions() as session:
-                async with session.begin():
-                    await self.media.repository.mark_asset_available(
-                        session,
-                        asset_id,
-                        size_bytes=stored.size_bytes,
-                        sha256=stored.sha256,
-                        mime_type=response.content_type,
-                    )
+        for spec, storage_key, asset_id, kind in reservations:
+            try:
+                context.raise_if_cancelled()
+                final_path = self.storage.resolve_path(storage_key)
+                if final_path.is_file():
+                    import hashlib
+
+                    digest = hashlib.sha256(final_path.read_bytes()).hexdigest()
+                    size_bytes = final_path.stat().st_size
+                    inspection = await self._inspect(final_path, kind, None)
+                else:
+                    async with self.fetch_backends.require(spec.backend_key).stream(
+                        spec
+                    ) as response:
+
+                        async def cancellable_chunks() -> AsyncIterator[bytes]:
+                            async for chunk in response.chunks:
+                                context.raise_if_cancelled()
+                                yield chunk
+
+                        stored = await self.storage.write_async_stream(
+                            cancellable_chunks(), storage_key
+                        )
+                    final_path = self.storage.resolve_path(storage_key)
+                    size_bytes, digest = stored.size_bytes, stored.sha256
+                    inspection = await self._inspect(final_path, kind, response.content_type)
+                context.raise_if_cancelled()
+                async with self.sessions() as session:
+                    async with session.begin():
+                        await self.media.repository.mark_asset_available(
+                            session,
+                            asset_id,
+                            size_bytes=size_bytes,
+                            sha256=digest,
+                            mime_type=getattr(inspection, "mime_type", None),
+                            inspection=inspection,
+                        )
+            except Exception as exc:
+                mapped = self._job_error(exc)
+                if isinstance(mapped, PermanentJobError):
+                    async with self.sessions() as session:
+                        async with session.begin():
+                            await self.media.repository.mark_asset_failed(session, asset_id)
+                raise mapped from exc
 
         # TX final: DownloadRequestService recomputes the parent aggregate.
         async with self.sessions() as session:
