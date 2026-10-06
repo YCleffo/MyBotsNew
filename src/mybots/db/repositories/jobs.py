@@ -246,7 +246,8 @@ class JobRepositoryImpl:
             if candidate.owner_user_id is not None:
                 # E17: Coordinate owner claim using PostgreSQL advisory lock on owner_user_id
                 bind = session.bind
-                if bind.dialect.name == "postgresql":
+                dialect = getattr(bind, "dialect", None)
+                if dialect is not None and dialect.name == "postgresql":
                     await session.execute(
                         text("SELECT pg_advisory_xact_lock(hashtext('job_owner:' || :owner_id))"),
                         {"owner_id": str(candidate.owner_user_id)},

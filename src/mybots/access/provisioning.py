@@ -66,7 +66,8 @@ class UserProvisioningService:
         # This serializes concurrent provisioning attempts for the same telegram ID across all processes.
         # In non-PostgreSQL dialects (e.g. SQLite unit tests), fallback to graceful no-op.
         bind = session.bind
-        if bind.dialect.name == "postgresql":
+        dialect = getattr(bind, "dialect", None)
+        if dialect is not None and dialect.name == "postgresql":
             await session.execute(
                 text("SELECT pg_advisory_xact_lock(:key)"),
                 {"key": inp.telegram_user_id},
