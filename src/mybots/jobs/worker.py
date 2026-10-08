@@ -230,6 +230,8 @@ class JobWorker:
 
         except RetryableJobError as exc:
             retry_delay = calculate_retry_delay(attempt.attempt_no)
+            if exc.retry_after_seconds is not None:
+                retry_delay = max(retry_delay, exc.retry_after_seconds)
             log.warning(
                 "job_retryable_error", job_id=str(job.id), error=str(exc), delay=retry_delay
             )

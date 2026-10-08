@@ -17,9 +17,9 @@ This repository is a **new project**. The legacy MyBots backend is intentionally
 - host-native local Telegram Bot API orchestration shell;
 - starter tests and CI;
 - architecture docs, ADRs, DBML and the Codex master prompt.
-- Phase 7 Telegram gateway foundation: configurable Bot API client, `getMe` readiness,
-  long polling, durable update inbox/offset and URL-command routing into the existing
-  `DownloadRequestService`.
+- Phase 7 Telegram gateway and delivery: configurable Bot API client, `getMe` readiness,
+  long polling, durable update inbox/offset, idempotent delivery intents, reconciliation,
+  media-group planning and delivery through the shared durable worker.
 
 ## Telegram bot process
 

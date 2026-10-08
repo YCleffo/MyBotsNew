@@ -76,14 +76,10 @@ def parse_update(data: dict[str, Any]) -> TelegramUpdate:
             from_user=parse_user(cast(dict[str, Any], sender))
             if isinstance(sender, dict)
             else None,
-            text=parsed_message["text"]
-            if isinstance(parsed_message.get("text"), str)
-            else None,
+            text=parsed_message["text"] if isinstance(parsed_message.get("text"), str) else None,
             message_thread_id=parsed_message["message_thread_id"]
             if isinstance(parsed_message.get("message_thread_id"), int)
             else None,
             raw=parsed_message,
         )
-    return TelegramUpdate(
-        update_id=int(data["update_id"]), message=message, raw=data
-    )
+    return TelegramUpdate(update_id=int(data["update_id"]), message=message, raw=data)

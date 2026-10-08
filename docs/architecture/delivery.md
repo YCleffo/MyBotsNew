@@ -6,6 +6,10 @@ photo/video media groups of 2–10 entries. Larger compatible collections are ch
 source order. Audio and documents remain standalone in this phase.
 
 The delivery schema retains its transport-neutral `delivery.deliveries` and
-`delivery.delivery_items` shape. Migration `0010_telegram_gateway` adds only routing
-context required for Telegram: chat ID, original-message reply target, optional topic ID,
-and download request relation.
+`delivery.delivery_items` shape. Migrations `0010` and `0011` add Telegram routing and
+durable per-item send state. The scheduler reconciles terminal download requests into a
+canonical `delivery` job handled by the existing worker.
+
+Execution is durable at-least-once with best-effort duplicate suppression. A crash after
+Telegram accepts a send but before the database commit can still produce a duplicate;
+the Bot API does not offer a transactional exactly-once boundary.

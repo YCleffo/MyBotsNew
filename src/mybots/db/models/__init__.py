@@ -32,6 +32,7 @@ from mybots.db.models.core import (  # noqa: E402
     UserRow,
     UserSettingsRow,
 )
+from mybots.db.models.delivery import DeliveryItemRow, DeliveryRow  # noqa: E402
 from mybots.db.models.downloads import (  # noqa: E402
     DownloadRequestItemRow,
     DownloadRequestRow,
@@ -53,6 +54,8 @@ from mybots.db.models.telegram import TelegramPollingStateRow, TelegramUpdateRow
 
 __all__ = [
     "Base",
+    "DeliveryItemRow",
+    "DeliveryRow",
     "DownloadRequestItemRow",
     "DownloadRequestRow",
     "JobAttemptRow",

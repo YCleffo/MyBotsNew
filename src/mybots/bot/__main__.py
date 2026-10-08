@@ -27,6 +27,7 @@ async def run() -> None:
         session_factory=runtime.session_factory,
         gateway=gateway,
         download_service=runtime.download_service,
+        delivery_service=runtime.delivery_service,
     )
     poller = TelegramPollingService(
         gateway,

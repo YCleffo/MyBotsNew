@@ -19,9 +19,13 @@ from mybots.db.health import (
     require_expected_schema,
 )
 from mybots.db.repositories.access import AccessRepositoryImpl
+from mybots.db.repositories.delivery import DeliveryRepositoryImpl
 from mybots.db.repositories.downloads import DownloadRepositoryImpl
 from mybots.db.repositories.jobs import JobRepositoryImpl
 from mybots.db.repositories.sources import SourceRepositoryImpl
+from mybots.delivery.handler import DeliveryJobHandler
+from mybots.delivery.reconciler import DeliveryReconciler
+from mybots.delivery.service import DeliveryService
 from mybots.downloads.handler import DownloadJobHandler
 from mybots.downloads.service import DownloadRequestService
 from mybots.jobs.handlers import JobHandlerRegistry
@@ -37,6 +41,9 @@ from mybots.sources.generic_web import GenericWebAdapter
 from mybots.sources.registry import SourceRegistry
 from mybots.storage.http import SafeHttpClient
 from mybots.storage.service import StorageService
+from mybots.telegram.client import TelegramBotApiClient
+from mybots.telegram.delivery import TelegramDeliveryPlanner
+from mybots.telegram.gateway import TelegramGateway
 
 log = structlog.get_logger(__name__)
 
@@ -50,6 +57,7 @@ class Runtime:
     fetch_backend_registry: FetchBackendRegistry
     access_service: AccessService
     download_service: DownloadRequestService
+    delivery_service: DeliveryService
     job_service: JobService
     job_scheduler: JobScheduler
     job_worker: JobWorker
@@ -74,6 +82,7 @@ class Runtime:
             source_repo = SourceRepositoryImpl()
             job_repo = JobRepositoryImpl()
             download_repo = DownloadRepositoryImpl()
+            delivery_repo = DeliveryRepositoryImpl()
 
             # Registries
             safe_http_client = SafeHttpClient(
@@ -107,6 +116,8 @@ class Runtime:
                 max_raw_input_length=settings.downloads.max_raw_input_length,
                 max_url_length=settings.downloads.max_url_length,
             )
+            delivery_service = DeliveryService(delivery_repo)
+            storage_service = StorageService(settings.media.root, settings.media.temp_root)
 
             job_handler_registry = JobHandlerRegistry()
             job_handler_registry.register(
@@ -116,17 +127,41 @@ class Runtime:
                     source_registry,
                     source_repo,
                     media_service,
-                    StorageService(settings.media.root, settings.media.temp_root),
+                    storage_service,
                     fetch_backend_registry,
                     MediaProbe(settings.media.ffprobe_bin),
                 )
             )
+            delivery_reconciler = None
+            token = settings.telegram.bot_token
+            if token is not None and token.get_secret_value():
+                telegram_gateway = TelegramGateway(
+                    TelegramBotApiClient(
+                        base_url=settings.telegram.bot_api_base_url,
+                        token=token,
+                        timeout_seconds=settings.telegram.request_timeout_seconds,
+                    )
+                )
+                stack.push_async_callback(telegram_gateway.close)
+                job_handler_registry.register(
+                    DeliveryJobHandler(
+                        session_factory,
+                        delivery_repo,
+                        telegram_gateway,
+                        storage_service,
+                        TelegramDeliveryPlanner(
+                            max_upload_bytes=settings.telegram.max_upload_bytes
+                        ),
+                    )
+                )
+                delivery_reconciler = DeliveryReconciler(delivery_repo, job_service)
             job_handler_registry.freeze()
 
             # Background worker and scheduler
             job_scheduler = JobScheduler(
                 session_factory=session_factory,
                 job_service=job_service,
+                delivery_reconciler=delivery_reconciler,
             )
             await job_scheduler.start()
             stack.push_async_callback(job_scheduler.stop)
@@ -159,6 +194,7 @@ class Runtime:
                 fetch_backend_registry=fetch_backend_registry,
                 access_service=access_service,
                 download_service=download_service,
+                delivery_service=delivery_service,
                 job_service=job_service,
                 job_scheduler=job_scheduler,
                 job_worker=job_worker,

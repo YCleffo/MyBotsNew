@@ -163,8 +163,11 @@ class UnknownJobTypeError(MyBotsError):
 class RetryableJobError(MyBotsError):
     """Raised by a handler to signal a retryable failure."""
 
-    def __init__(self, message: str, code: str = "retryable_error") -> None:
+    def __init__(
+        self, message: str, code: str = "retryable_error", retry_after_seconds: float | None = None
+    ) -> None:
         super().__init__(message, code=code)
+        self.retry_after_seconds = retry_after_seconds
 
 
 class PermanentJobError(MyBotsError):

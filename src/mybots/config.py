@@ -51,6 +51,7 @@ class TelegramSettings(_Settings):
     bot_api_local_mode: bool = True
     poll_timeout_seconds: int = Field(default=50, ge=1, le=600)
     request_timeout_seconds: int = Field(default=120, ge=1, le=3600)
+    max_upload_bytes: int = Field(default=2_000_000_000, ge=1024)
 
     @model_validator(mode="after")
     def validate_bot_api_url(self) -> TelegramSettings:

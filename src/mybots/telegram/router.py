@@ -10,7 +10,9 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from mybots.core.models import ChatType, TelegramIdentityInput
 from mybots.db.models.downloads import DownloadRequestRow
+from mybots.db.repositories.delivery import DeliveryRepositoryImpl
 from mybots.db.repositories.users import UserRepository
+from mybots.delivery.service import DeliveryService
 from mybots.downloads.models import DownloadAction, DownloadRequestCreateInput
 from mybots.downloads.service import DownloadRequestService
 from mybots.downloads.url_extractor import extract_urls
@@ -32,6 +34,7 @@ class TelegramUpdateRouter:
         bot_key: str = "default",
         updates: TelegramUpdateRepository | None = None,
         users: UserRepository | None = None,
+        delivery_service: DeliveryService | None = None,
     ) -> None:
         self._session_factory = session_factory
         self._gateway = gateway
@@ -39,6 +42,7 @@ class TelegramUpdateRouter:
         self._bot_key = bot_key
         self._updates = updates or TelegramUpdateRepository()
         self._users = users or UserRepository()
+        self._delivery = delivery_service or DeliveryService(DeliveryRepositoryImpl())
 
     async def initial_offset(self) -> int | None:
         async with self._session_factory() as session:
@@ -60,12 +64,19 @@ class TelegramUpdateRouter:
                 response = await self._dispatch(session, update, message, user.id, chat.id)
                 await self._updates.mark_processed(session, update.update_id)
         if response is not None:
-            await self._gateway.send_message(
-                message.chat.id,
-                response,
-                reply_to_message_id=message.message_id,
-                message_thread_id=message.message_thread_id,
-            )
+            try:
+                await self._gateway.send_message(
+                    message.chat.id,
+                    response,
+                    reply_to_message_id=message.message_id,
+                    message_thread_id=message.message_thread_id,
+                )
+            except Exception as exc:
+                log.warning(
+                    "telegram_ack_failed",
+                    update_id=update.update_id,
+                    error=type(exc).__name__,
+                )
 
     async def _resolve_identity(self, session: AsyncSession, message: TelegramMessage):
         assert message.from_user is not None
@@ -134,7 +145,7 @@ class TelegramUpdateRouter:
         raw_input: str,
         action: DownloadAction,
     ) -> str:
-        await self._downloads.create_request(
+        aggregate = await self._downloads.create_request(
             session,
             DownloadRequestCreateInput(
                 user_id=user_id,
@@ -147,6 +158,15 @@ class TelegramUpdateRouter:
                 raw_input=raw_input,
                 requested_action=action,
             ),
+        )
+        await self._delivery.create_telegram_intent(
+            session,
+            user_id=user_id,
+            chat_id=chat_id,
+            telegram_chat_id=message.chat.id,
+            reply_to_message_id=message.message_id,
+            message_thread_id=message.message_thread_id,
+            download_request_id=aggregate.request.id,
         )
         return "Ссылка принята, загружаю…"
 
