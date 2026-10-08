@@ -3,7 +3,7 @@ from __future__ import annotations
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine
 
-EXPECTED_ALEMBIC_REVISION = "0009_phase6_release_gate"
+EXPECTED_ALEMBIC_REVISION = "0010_telegram_gateway"
 
 
 async def check_database(engine: AsyncEngine) -> None:

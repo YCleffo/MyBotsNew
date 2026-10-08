@@ -49,6 +49,7 @@ from mybots.db.models.media import (  # noqa: E402
     MediaOriginRow,
 )
 from mybots.db.models.sources import SourceRow  # noqa: E402
+from mybots.db.models.telegram import TelegramPollingStateRow, TelegramUpdateRow  # noqa: E402
 
 __all__ = [
     "Base",
@@ -68,6 +69,8 @@ __all__ = [
     "SourceRow",
     "TelegramChatRow",
     "TelegramIdentityRow",
+    "TelegramPollingStateRow",
+    "TelegramUpdateRow",
     "UserRoleRow",
     "UserRow",
     "UserSettingsRow",

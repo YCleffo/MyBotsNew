@@ -30,6 +30,7 @@ dev = [
 [project.scripts]
 mybots = "mybots.__main__:main"
 mybots-diagnostics = "mybots.diagnostics:main"
+mybots-bot = "mybots.bot.__main__:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

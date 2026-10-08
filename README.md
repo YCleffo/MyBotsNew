@@ -17,6 +17,22 @@ This repository is a **new project**. The legacy MyBots backend is intentionally
 - host-native local Telegram Bot API orchestration shell;
 - starter tests and CI;
 - architecture docs, ADRs, DBML and the Codex master prompt.
+- Phase 7 Telegram gateway foundation: configurable Bot API client, `getMe` readiness,
+  long polling, durable update inbox/offset and URL-command routing into the existing
+  `DownloadRequestService`.
+
+## Telegram bot process
+
+After applying migrations and configuring `TELEGRAM_BOT_TOKEN` plus
+`TELEGRAM_BOT_API_BASE_URL`, run the poller separately from the durable worker:
+
+```powershell
+python -m mybots.bot
+```
+
+The bot executes `getMe` before polling. It accepts plain URLs and `/image`, `/video`,
+`/audio`, `/all`, plus `/start`, `/help`, `/status`, and `/cancel`. Bot API tokens are
+kept only in settings secrets and never logged.
 
 ## First start on Windows
 
