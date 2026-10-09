@@ -108,7 +108,7 @@ class MediaRepository:
             title=title,
             description=description,
             author_name=author,
-            metadata=metadata,
+            metadata_=metadata,
             created_at=now(),
             updated_at=now(),
         )
@@ -148,7 +148,7 @@ class MediaRepository:
                 title=title,
                 description=description,
                 author_name=author,
-                metadata=metadata,
+                metadata_=metadata,
                 created_at=now(),
                 updated_at=now(),
             )
@@ -192,7 +192,7 @@ class MediaRepository:
                 normalized_ref=normalized,
                 origin_hash=digest,
                 resolved_position=position,
-                metadata={},
+                metadata_={},
                 observed_at=now(),
                 created_at=now(),
             )
@@ -220,7 +220,7 @@ class MediaRepository:
                 collection_id=collection_id,
                 media_item_id=media_item_id,
                 position=position,
-                metadata={},
+                metadata_={},
             )
             .on_conflict_do_nothing()
         )

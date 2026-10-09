@@ -27,6 +27,7 @@ from mybots.jobs.retry import calculate_retry_delay
 if TYPE_CHECKING:
     from mybots.jobs.handlers import JobHandlerRegistry
     from mybots.jobs.repository import JobRepository
+    from mybots.jobs.terminal import JobTerminalObserver
 
 log = structlog.get_logger(__name__)
 
@@ -46,6 +47,7 @@ class JobWorker:
         poll_interval_seconds: float = 0.5,
         per_user_concurrency: int = 2,
         resource_classes: list[JobResourceClass] | None = None,
+        terminal_observer: JobTerminalObserver | None = None,
     ) -> None:
         self._session_factory = session_factory
         self._repo = repository
@@ -57,6 +59,7 @@ class JobWorker:
         self._poll_interval = poll_interval_seconds
         self._per_user_concurrency = per_user_concurrency
         self._resource_classes = resource_classes
+        self._terminal_observer = terminal_observer
 
         self._running = False
         self._main_task: asyncio.Task[None] | None = None
@@ -184,7 +187,7 @@ class JobWorker:
                 # E11: Cancellation requested during execution
                 async with self._session_factory() as session:
                     async with session.begin():
-                        await self._repo.acknowledge_cancel(session, job.id, lease_token)
+                        await self._acknowledge_and_reconcile(session, job.id, lease_token)
                 log.info("job_cancelled_acknowledged", job_id=str(job.id))
             elif result.success:
                 # Record success in short transaction
@@ -198,7 +201,7 @@ class JobWorker:
                 )
                 async with self._session_factory() as session:
                     async with session.begin():
-                        await self._repo.fail(
+                        await self._fail_and_reconcile(
                             session=session,
                             job_id=job.id,
                             lease_token=lease_token,
@@ -213,7 +216,7 @@ class JobWorker:
             retry_delay = calculate_retry_delay(attempt.attempt_no)
             async with self._session_factory() as session:
                 async with session.begin():
-                    await self._repo.fail(
+                    await self._fail_and_reconcile(
                         session=session,
                         job_id=job.id,
                         lease_token=lease_token,
@@ -226,7 +229,7 @@ class JobWorker:
             log.info("job_cancelled_by_handler", job_id=str(job.id))
             async with self._session_factory() as session:
                 async with session.begin():
-                    await self._repo.acknowledge_cancel(session, job.id, lease_token)
+                    await self._acknowledge_and_reconcile(session, job.id, lease_token)
 
         except RetryableJobError as exc:
             retry_delay = calculate_retry_delay(attempt.attempt_no)
@@ -237,7 +240,7 @@ class JobWorker:
             )
             async with self._session_factory() as session:
                 async with session.begin():
-                    await self._repo.fail(
+                    await self._fail_and_reconcile(
                         session=session,
                         job_id=job.id,
                         lease_token=lease_token,
@@ -250,7 +253,7 @@ class JobWorker:
             log.error("job_permanent_error", job_id=str(job.id), error=str(exc))
             async with self._session_factory() as session:
                 async with session.begin():
-                    await self._repo.fail(
+                    await self._fail_and_reconcile(
                         session=session,
                         job_id=job.id,
                         lease_token=lease_token,
@@ -266,7 +269,7 @@ class JobWorker:
             log.exception("job_unhandled_exception", job_id=str(job.id), error=str(exc))
             async with self._session_factory() as session:
                 async with session.begin():
-                    await self._repo.fail(
+                    await self._fail_and_reconcile(
                         session=session,
                         job_id=job.id,
                         lease_token=lease_token,
@@ -283,6 +286,29 @@ class JobWorker:
                     await heartbeat_task
                 except asyncio.CancelledError:
                     pass
+
+    async def _fail_and_reconcile(
+        self,
+        *,
+        session: AsyncSession,
+        job_id: uuid.UUID,
+        lease_token: str,
+        error_code: str,
+        error_message: str,
+        retry_delay_seconds: float | None,
+    ) -> None:
+        await self._repo.fail(
+            session, job_id, lease_token, error_code, error_message, retry_delay_seconds
+        )
+        if self._terminal_observer is not None:
+            await self._terminal_observer.reconcile_job(session, job_id)
+
+    async def _acknowledge_and_reconcile(
+        self, session: AsyncSession, job_id: uuid.UUID, lease_token: str
+    ) -> None:
+        await self._repo.acknowledge_cancel(session, job_id, lease_token)
+        if self._terminal_observer is not None:
+            await self._terminal_observer.reconcile_job(session, job_id)
 
     async def _heartbeat_loop(
         self,

@@ -8,6 +8,12 @@ from typing import Literal
 DeliveryMethod = Literal["photo", "video", "audio", "document", "media_group"]
 
 
+class TelegramPlanningError(ValueError):
+    def __init__(self, message: str, code: str = "telegram_delivery_plan_invalid") -> None:
+        super().__init__(message)
+        self.code = code
+
+
 @dataclass(frozen=True, slots=True)
 class TelegramDeliveryAsset:
     asset_id: str
@@ -41,14 +47,17 @@ class TelegramDeliveryPlanner:
     def plan(self, assets: list[TelegramDeliveryAsset]) -> TelegramDeliveryPlan:
         ordered = sorted(assets, key=lambda asset: asset.position)
         if [asset.position for asset in ordered] != list(range(1, len(ordered) + 1)):
-            raise ValueError("asset positions must be contiguous starting at 1")
+            raise TelegramPlanningError("asset positions must be contiguous starting at 1")
         for asset in ordered:
             if (
                 self._max_upload_bytes is not None
                 and asset.size_bytes
                 and asset.size_bytes > self._max_upload_bytes
             ):
-                raise ValueError(f"asset {asset.asset_id} exceeds configured Telegram upload limit")
+                raise TelegramPlanningError(
+                    f"asset {asset.asset_id} exceeds configured Telegram upload limit",
+                    "telegram_asset_too_large",
+                )
 
         batches: list[TelegramDeliveryBatch] = []
         compatible: list[TelegramDeliveryAsset] = []

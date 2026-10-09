@@ -1,8 +1,10 @@
-# MyBots Greenfield Starter
+# MyBots
 
 This repository is a **new project**. The legacy MyBots backend is intentionally not a dependency or compatibility target.
 
-## What is already prepared
+Phase 6 and Phase 7 are frozen after the final release gate passed on 2026-10-09.
+
+## Current core
 
 - `src/mybots` package boundaries and composition root;
 - typed environment configuration;
@@ -15,7 +17,7 @@ This repository is a **new project**. The legacy MyBots backend is intentionally
 - Docker image with FFmpeg + ffprobe;
 - optional NVIDIA GPU Compose override;
 - host-native local Telegram Bot API orchestration shell;
-- starter tests and CI;
+- PostgreSQL integration and local transport E2E release tests;
 - architecture docs, ADRs, DBML and the Codex master prompt.
 - Phase 7 Telegram gateway and delivery: configurable Bot API client, `getMe` readiness,
   long polling, durable update inbox/offset, idempotent delivery intents, reconciliation,
@@ -24,11 +26,18 @@ This repository is a **new project**. The legacy MyBots backend is intentionally
 ## Telegram bot process
 
 After applying migrations and configuring `TELEGRAM_BOT_TOKEN` plus
-`TELEGRAM_BOT_API_BASE_URL`, run the poller separately from the durable worker:
+`TELEGRAM_BOT_API_BASE_URL`, start the combined bot process:
 
 ```powershell
 python -m mybots.bot
 ```
+
+This process owns Telegram polling, the durable worker, and the scheduler. Do not run
+`python -m mybots` or a second bot process alongside it for the same deployment.
+`python -m mybots` is worker and scheduler only, without polling. Without a Telegram
+token it registers only the download handler, so it cannot claim delivery jobs. The
+bot command requires a token and exits with an error if it is missing. Compose starts
+the combined bot command and therefore also requires a token.
 
 The bot executes `getMe` before polling. It accepts plain URLs and `/image`, `/video`,
 `/audio`, `/all`, plus `/start`, `/help`, `/status`, and `/cancel`. Bot API tokens are
@@ -108,16 +117,18 @@ alembic upgrade head
 python -m mybots
 ```
 
-## Verify
+## Release gate
 
 ```powershell
-ruff check .
-ruff format --check .
-pyright
-pytest
+$env:MYBOTS_TEST_DATABASE_URL = "postgresql+asyncpg://mybots_test:password@127.0.0.1:55433/mybots_test"
+.\scripts\test-phase7.ps1
 ```
 
-The PostgreSQL integration test runs when `MYBOTS_TEST_DATABASE_URL` is configured.
+Use a disposable PostgreSQL database whose name contains `test` or `release`. The
+release script runs Alembic through head, migration/schema checks, Phase 6 and 7
+integration/E2E tests, Ruff, Pyright, and `git diff --check`. It requires FFmpeg and
+ffprobe. E2E tests use local HTTP fixtures and a fake Bot API, never public media or
+Telegram endpoints. The suite does not touch the database configured by `POSTGRES_*`.
 
 ## Important boundaries
 
@@ -128,9 +139,10 @@ The PostgreSQL integration test runs when `MYBOTS_TEST_DATABASE_URL` is configur
 - No source adapter may own Telegram delivery or FFmpeg policy.
 - `mirror`, `gallery`, and `api` packages are reserved module boundaries, not current features.
 
-## Next Codex task
+## Next phase
 
-Read `docs/prompts/MYBOTS_GREENFIELD_CORE_MASTER_PROMPT.md`, but note that this starter already performs most of Phase 0–2 infrastructure work. Codex should first audit and validate this starter rather than recreating it, then continue with Phase 3 only after the baseline passes lint, migrations, tests, Docker startup and DB constraint verification.
+Phase 8 is the YouTube Adapter. It must reuse the existing Media Core and Telegram
+delivery pipeline. The Phase 6 and 7 release gate must pass before feature work begins.
 
 ## Windows telegram-bot-api path note
 

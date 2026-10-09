@@ -17,7 +17,7 @@ GENERIC_WEB_ID = "019c3000-0000-7000-8000-000000000009"
 
 
 def upgrade() -> None:
-    op.execute(
+    op.get_bind().exec_driver_sql(
         """
         INSERT INTO sources.sources
             (id, key, title, adapter_key, enabled, sort_order, capabilities, public_config,

@@ -1,7 +1,9 @@
 # Telegram gateway
 
-The bot is a separate process (`python -m mybots.bot`). Its startup readiness call is
-`getMe`; polling does not begin if the token or Bot API endpoint is invalid.
+The bot command (`python -m mybots.bot`) owns polling, the scheduler, and the durable
+worker in one process. Its startup readiness call is `getMe`; polling does not begin
+if the token or Bot API endpoint is invalid. A permanent polling error exits the
+process so the supervisor can restart or report it.
 
 ```text
 getUpdates -> telegram.updates inbox -> identity/chat resolution

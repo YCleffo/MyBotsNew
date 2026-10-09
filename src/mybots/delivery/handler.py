@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import Any
+from typing import Any, NoReturn
 from uuid import UUID
 
 from sqlalchemy import select
@@ -13,7 +13,11 @@ from mybots.db.models.media import MediaAssetRow, MediaItemRow
 from mybots.db.repositories.delivery import DeliveryRepositoryImpl
 from mybots.jobs.models import JobExecutionContext, JobResult
 from mybots.storage.service import StorageService
-from mybots.telegram.delivery import TelegramDeliveryAsset, TelegramDeliveryPlanner
+from mybots.telegram.delivery import (
+    TelegramDeliveryAsset,
+    TelegramDeliveryPlanner,
+    TelegramPlanningError,
+)
 from mybots.telegram.errors import TelegramApiError, TelegramTransportError
 from mybots.telegram.gateway import TelegramGateway
 
@@ -54,12 +58,15 @@ class DeliveryJobHandler:
         if chat_id is None:
             raise PermanentJobError("Telegram chat is missing", "delivery_target_missing")
         if payload.get("message_only") == "failed":
-            await self.gateway.send_message(
-                chat_id,
-                "Не удалось загрузить содержимое ссылки.",  # noqa: RUF001
-                reply_to_message_id=delivery.reply_to_message_id,
-                message_thread_id=delivery.message_thread_id,
-            )
+            try:
+                await self.gateway.send_message(
+                    chat_id,
+                    "Не удалось загрузить содержимое ссылки.",  # noqa: RUF001
+                    reply_to_message_id=delivery.reply_to_message_id,
+                    message_thread_id=delivery.message_thread_id,
+                )
+            except (TelegramApiError, TelegramTransportError) as exc:
+                await self._raise_telegram_error(delivery_id, exc)
             async with self.sessions() as session:
                 async with session.begin():
                     await self.repository.mark_sent(session, delivery_id)
@@ -148,19 +155,28 @@ class DeliveryJobHandler:
                     await self.repository.mark_sent(session, delivery_id)
             return JobResult(True, {"delivery_id": str(delivery_id)})
         except TelegramApiError as exc:
-            await self._failure(delivery_id, exc.code, str(exc))
-            if exc.retryable:
-                raise RetryableJobError(str(exc), "telegram_retryable", exc.retry_after) from exc
-            raise PermanentJobError(str(exc), "telegram_permanent") from exc
+            await self._raise_telegram_error(delivery_id, exc)
         except TelegramTransportError as exc:
-            raise RetryableJobError(str(exc), "telegram_transport") from exc
+            await self._raise_telegram_error(delivery_id, exc)
+        except TelegramPlanningError as exc:
+            raise PermanentJobError(str(exc), exc.code) from exc
 
     async def _sent(self, delivery_id: UUID, asset_id: UUID, response: dict[str, Any]) -> None:
         async with self.sessions() as session:
             async with session.begin():
                 await self.repository.mark_item_sent(session, delivery_id, asset_id, response)
 
-    async def _failure(self, delivery_id: UUID, code: str, message: str) -> None:
+    async def _transient_error(self, delivery_id: UUID, code: str, message: str) -> None:
         async with self.sessions() as session:
             async with session.begin():
-                await self.repository.mark_failed(session, delivery_id, code, message)
+                await self.repository.record_transient_error(session, delivery_id, code, message)
+
+    async def _raise_telegram_error(
+        self, delivery_id: UUID, exc: TelegramApiError | TelegramTransportError
+    ) -> NoReturn:
+        await self._transient_error(delivery_id, exc.code, str(exc))
+        if isinstance(exc, TelegramTransportError):
+            raise RetryableJobError(str(exc), "telegram_transport") from exc
+        if exc.retryable:
+            raise RetryableJobError(str(exc), "telegram_retryable", exc.retry_after) from exc
+        raise PermanentJobError(str(exc), "telegram_permanent") from exc

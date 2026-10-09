@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import asyncio
 import ipaddress
 import socket
 from collections.abc import AsyncGenerator, AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from typing import Any, Protocol, cast
 from urllib.parse import urljoin, urlsplit
 
+import httpcore
 import httpx
 
 
@@ -42,7 +45,33 @@ class RemoteHttpStatusError(SafeHttpError):
         self.status_code = status_code
 
 
-def validate_url(url: str) -> None:
+class AddressResolver(Protocol):
+    def resolve(self, hostname: str, port: int) -> list[str]: ...
+
+
+class SystemAddressResolver:
+    def resolve(self, hostname: str, port: int) -> list[str]:
+        try:
+            infos = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
+        except OSError as exc:
+            raise DnsResolutionError("DNS resolution failed") from exc
+        return list(dict.fromkeys(str(info[4][0]) for info in infos))
+
+
+def _approved_addresses(addresses: list[str]) -> list[str]:
+    if not addresses:
+        raise DnsResolutionError("DNS returned no addresses")
+    for value in addresses:
+        try:
+            address = ipaddress.ip_address(value)
+        except ValueError as exc:
+            raise DnsResolutionError("DNS returned an invalid address") from exc
+        if not address.is_global:
+            raise UnsafeDestinationError("destination resolves to a blocked network")
+    return addresses
+
+
+def validate_url(url: str, resolver: AddressResolver | None = None) -> None:
     parts = urlsplit(url)
     if (
         parts.scheme not in {"http", "https"}
@@ -51,23 +80,55 @@ def validate_url(url: str) -> None:
         or parts.password
     ):
         raise UnsafeDestinationError("only credential-free http/https URLs are allowed")
-    try:
-        infos = socket.getaddrinfo(parts.hostname, None, type=socket.SOCK_STREAM)
-    except OSError as exc:
-        raise DnsResolutionError("DNS resolution failed") from exc
-    for info in infos:
-        address = ipaddress.ip_address(info[4][0])
-        if any(
-            (
-                address.is_private,
-                address.is_loopback,
-                address.is_link_local,
-                address.is_reserved,
-                address.is_multicast,
-                address.is_unspecified,
-            )
-        ):
-            raise UnsafeDestinationError("destination resolves to a blocked network")
+    _approved_addresses(
+        (resolver or SystemAddressResolver()).resolve(
+            parts.hostname, parts.port or (443 if parts.scheme == "https" else 80)
+        )
+    )
+
+
+class PinnedNetworkBackend:
+    """httpcore opens a numeric approved address while retaining the original TLS host."""
+
+    def __init__(self, resolver: AddressResolver) -> None:
+        self.resolver = resolver
+        self.backend = cast(httpcore.AsyncNetworkBackend, httpcore.AnyIOBackend())
+
+    async def connect_tcp(
+        self,
+        host: str,
+        port: int,
+        timeout: float | None = None,  # noqa: ASYNC109 - httpcore API
+        local_address: str | None = None,
+        socket_options: Any = None,
+    ) -> httpcore.AsyncNetworkStream:
+        addresses = _approved_addresses(await asyncio.to_thread(self.resolver.resolve, host, port))
+        return await self.backend.connect_tcp(
+            addresses[0],
+            port,
+            timeout=timeout,
+            local_address=local_address,
+            socket_options=socket_options,
+        )
+
+    async def connect_unix_socket(
+        self,
+        path: str,
+        timeout: float | None = None,  # noqa: ASYNC109 - httpcore API
+        socket_options: Any = None,
+    ) -> httpcore.AsyncNetworkStream:
+        raise UnsafeDestinationError("Unix sockets are not allowed")
+
+    async def sleep(self, seconds: float) -> None:
+        await self.backend.sleep(seconds)
+
+
+class PinnedAsyncHTTPTransport(httpx.AsyncHTTPTransport):
+    def __init__(self, resolver: AddressResolver) -> None:
+        super().__init__(trust_env=False)
+        # httpcore uses this backend for the actual TCP dial. Its HTTP Host and
+        # TLS SNI still come from the untouched request URL.
+        cast(Any, self._pool)._network_backend = PinnedNetworkBackend(resolver)
 
 
 @dataclass(slots=True)
@@ -87,10 +148,14 @@ class SafeHttpClient:
         connect_timeout: float = 10,
         read_timeout: float = 60,
         max_redirects: int = 5,
+        resolver: AddressResolver | None = None,
+        transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         self.max_bytes = max_bytes
         self.timeout = httpx.Timeout(read_timeout, connect=connect_timeout)
         self.max_redirects = max_redirects
+        self.resolver = resolver or SystemAddressResolver()
+        self.transport = transport
 
     @asynccontextmanager
     async def fetch_stream(
@@ -99,9 +164,14 @@ class SafeHttpClient:
         limit = max_bytes or self.max_bytes
         current = url
         try:
-            async with httpx.AsyncClient(timeout=self.timeout, follow_redirects=False) as client:
+            async with httpx.AsyncClient(
+                timeout=self.timeout,
+                follow_redirects=False,
+                trust_env=False,
+                transport=self.transport or PinnedAsyncHTTPTransport(self.resolver),
+            ) as client:
                 for _ in range(self.max_redirects + 1):
-                    validate_url(current)
+                    validate_url(current, self.resolver)
                     async with client.stream("GET", current) as response:
                         if response.is_redirect:
                             location = response.headers.get("location")

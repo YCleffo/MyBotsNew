@@ -31,6 +31,7 @@ from mybots.downloads.service import DownloadRequestService
 from mybots.jobs.handlers import JobHandlerRegistry
 from mybots.jobs.scheduler import JobScheduler
 from mybots.jobs.service import JobService
+from mybots.jobs.terminal import JobTerminalReconciler
 from mybots.jobs.worker import JobWorker
 from mybots.logging import configure_logging
 from mybots.media.probe import MediaProbe
@@ -117,6 +118,7 @@ class Runtime:
                 max_url_length=settings.downloads.max_url_length,
             )
             delivery_service = DeliveryService(delivery_repo)
+            terminal_reconciler = JobTerminalReconciler(download_service, delivery_repo)
             storage_service = StorageService(settings.media.root, settings.media.temp_root)
 
             job_handler_registry = JobHandlerRegistry()
@@ -130,6 +132,7 @@ class Runtime:
                     storage_service,
                     fetch_backend_registry,
                     MediaProbe(settings.media.ffprobe_bin),
+                    max_total_bytes_per_item=settings.downloads.generic_web_max_total_bytes_per_item,
                 )
             )
             delivery_reconciler = None
@@ -162,6 +165,7 @@ class Runtime:
                 session_factory=session_factory,
                 job_service=job_service,
                 delivery_reconciler=delivery_reconciler,
+                terminal_reconciler=terminal_reconciler,
             )
             await job_scheduler.start()
             stack.push_async_callback(job_scheduler.stop)
@@ -176,6 +180,7 @@ class Runtime:
                 heartbeat_seconds=settings.jobs.heartbeat_seconds,
                 poll_interval_seconds=settings.jobs.poll_interval_seconds,
                 per_user_concurrency=settings.jobs.per_user_concurrency,
+                terminal_observer=terminal_reconciler,
             )
             await job_worker.start()
             stack.push_async_callback(job_worker.stop)

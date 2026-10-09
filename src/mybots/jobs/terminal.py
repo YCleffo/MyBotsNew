@@ -1,0 +1,121 @@
+"""Application boundary between durable job outcomes and domain aggregates."""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Protocol
+from uuid import UUID
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from mybots.db.models.delivery import DeliveryRow
+from mybots.db.models.downloads import DownloadRequestItemRow
+from mybots.db.models.jobs import JobRow
+from mybots.downloads.models import DownloadItemStatus
+
+if TYPE_CHECKING:
+    from mybots.db.repositories.delivery import DeliveryRepositoryImpl
+    from mybots.downloads.service import DownloadRequestService
+
+
+_SAFE_DOWNLOAD_ERRORS = {
+    "remote_rejected": "Remote asset was rejected",
+    "remote_http_retryable": "Remote server remained unavailable",
+    "remote_network": "Remote network remained unavailable",
+    "invalid_media": "Downloaded content is not valid media",
+    "collection_size_limit_exceeded": "Collection exceeds configured total size limit",
+    "job_timeout": "Download timed out",
+    "source_not_supported": "No source adapter supports this URL",
+    "request_item_not_found": "Request item was not found",
+}
+
+
+class JobTerminalObserver(Protocol):
+    async def reconcile_job(self, session: AsyncSession, job_id: UUID) -> None: ...
+
+
+class JobTerminalReconciler:
+    """Apply terminal job outcomes atomically and sweep outcomes from other processes."""
+
+    def __init__(
+        self,
+        download_service: DownloadRequestService,
+        delivery_repository: DeliveryRepositoryImpl,
+    ) -> None:
+        self.download_service = download_service
+        self.delivery_repository = delivery_repository
+
+    async def reconcile_job(self, session: AsyncSession, job_id: UUID) -> None:
+        job = await session.get(JobRow, job_id)
+        if job is None or job.status not in {"failed", "cancelled"}:
+            return
+        if job.type == "download" and job.request_item_id is not None:
+            item = await session.get(DownloadRequestItemRow, job.request_item_id)
+            if item is not None and item.status not in {"completed", "failed", "cancelled"}:
+                await self.download_service.transition_item_status(
+                    session,
+                    item.id,
+                    DownloadItemStatus.FAILED
+                    if job.status == "failed"
+                    else DownloadItemStatus.CANCELLED,
+                    error_code=job.last_error_code or "download_job_failed"
+                    if job.status == "failed"
+                    else None,
+                    error_message=_SAFE_DOWNLOAD_ERRORS.get(
+                        job.last_error_code or "", "Download failed"
+                    )
+                    if job.status == "failed"
+                    else None,
+                )
+        elif job.type == "delivery":
+            delivery = (
+                await session.execute(select(DeliveryRow).where(DeliveryRow.job_id == job.id))
+            ).scalar_one_or_none()
+            if delivery is not None and delivery.status not in {"sent", "failed", "cancelled"}:
+                if job.status == "cancelled":
+                    await self.delivery_repository.mark_cancelled(session, delivery.id)
+                else:
+                    await self.delivery_repository.mark_failed(
+                        session,
+                        delivery.id,
+                        job.last_error_code or "delivery_job_failed",
+                        "Telegram delivery failed",
+                    )
+
+    async def reconcile(self, session: AsyncSession) -> int:
+        download_ids = (
+            (
+                await session.execute(
+                    select(JobRow.id)
+                    .join(
+                        DownloadRequestItemRow, DownloadRequestItemRow.id == JobRow.request_item_id
+                    )
+                    .where(
+                        JobRow.type == "download",
+                        JobRow.status.in_(["failed", "cancelled"]),
+                        DownloadRequestItemRow.status.not_in(["completed", "failed", "cancelled"]),
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        delivery_ids = (
+            (
+                await session.execute(
+                    select(JobRow.id)
+                    .join(DeliveryRow, DeliveryRow.job_id == JobRow.id)
+                    .where(
+                        JobRow.type == "delivery",
+                        JobRow.status.in_(["failed", "cancelled"]),
+                        DeliveryRow.status.not_in(["sent", "failed", "cancelled"]),
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        ids = [*download_ids, *delivery_ids]
+        for job_id in ids:
+            await self.reconcile_job(session, job_id)
+        return len(ids)

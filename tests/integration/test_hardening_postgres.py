@@ -329,7 +329,7 @@ async def test_downloads_aggregate_counter_coherence(
             self.key = key
 
         def match(self, url: str) -> bool:
-            return False
+            return self.key == "generic_web" and url.startswith(("http://", "https://"))
 
         async def normalize(self, url: str) -> NormalizedSource:
             return NormalizedSource(normalized_url=url, canonical_url=url)

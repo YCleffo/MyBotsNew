@@ -2,6 +2,9 @@
 
 MyBots currently contains the application core through Phase 7.
 
+Phase 6 frozen. Phase 7 frozen. The final release gate passed on 2026-10-09 against
+a fresh disposable PostgreSQL 18 database with no public HTTP or Telegram traffic.
+
 ## Frozen architecture
 
 - Phase 6: Generic Web resolution, durable downloads, storage, probing and Media Core.
@@ -18,6 +21,8 @@ Before changing a frozen phase, read the architecture documents and run:
 
 The release script intentionally requires `MYBOTS_TEST_DATABASE_URL`; integration and
 E2E gates must not be silently skipped.
+It also requires ffmpeg and ffprobe and runs Alembic through head before DB tests.
+The release run passed Ruff, Pyright and `git diff --check`.
 
 The next planned feature phase is Phase 8 — YouTube Adapter. It must reuse the existing
 Media Core and Telegram delivery pipeline without introducing another queue or delivery

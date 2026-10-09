@@ -61,6 +61,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
+    command: ["python", "-m", "mybots.bot"]
     restart: unless-stopped
     environment: *app-environment
     extra_hosts:

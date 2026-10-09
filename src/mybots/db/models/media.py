@@ -7,11 +7,49 @@ from datetime import datetime
 from typing import Any
 
 from sqlalchemy import ForeignKey, String, Text
+from sqlalchemy.dialects.postgresql import ENUM as PG_ENUM
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
 from mybots.db.models import Base
+
+media_kind_enum = PG_ENUM(
+    "video",
+    "audio",
+    "image",
+    "animation",
+    "document",
+    "unknown",
+    name="media_kind",
+    schema="media",
+    create_type=False,
+)
+media_asset_kind_enum = PG_ENUM(
+    "original",
+    "normalized",
+    "remuxed",
+    "transcoded",
+    "audio",
+    "video_note",
+    "thumbnail",
+    "cover",
+    "subtitle",
+    "metadata",
+    name="media_asset_kind",
+    schema="media",
+    create_type=False,
+)
+media_asset_state_enum = PG_ENUM(
+    "creating",
+    "available",
+    "missing",
+    "deleted",
+    "failed",
+    name="media_asset_state",
+    schema="media",
+    create_type=False,
+)
 
 
 class MediaItemRow(Base):
@@ -25,7 +63,7 @@ class MediaItemRow(Base):
         nullable=True,
     )
     external_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
-    kind: Mapped[str] = mapped_column(String(32), nullable=False, default="unknown")
+    kind: Mapped[str] = mapped_column(media_kind_enum, nullable=False, default="unknown")
     canonical_url: Mapped[str | None] = mapped_column(Text, nullable=True)
     title: Mapped[str | None] = mapped_column(Text, nullable=True)
     description: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -79,8 +117,8 @@ class MediaAssetRow(Base):
         ForeignKey("media.media_items.id", ondelete="CASCADE"),
         nullable=False,
     )
-    kind: Mapped[str] = mapped_column(String(32), nullable=False)
-    state: Mapped[str] = mapped_column(String(32), nullable=False, default="creating")
+    kind: Mapped[str] = mapped_column(media_asset_kind_enum, nullable=False)
+    state: Mapped[str] = mapped_column(media_asset_state_enum, nullable=False, default="creating")
     variant_key: Mapped[str] = mapped_column(String(128), nullable=False)
     storage_key: Mapped[str] = mapped_column(String(512), nullable=False)
     filename: Mapped[str] = mapped_column(String(255), nullable=False)

@@ -38,3 +38,11 @@ There are no separate queue frameworks (no Celery, Redis, or RabbitMQ).
 
 6. **Fairness**:
    - Per-user concurrency limits prevent any single user from monopolizing worker concurrency slots.
+
+7. **Terminal reconciliation**:
+   - The generic worker invokes a configured application observer in the same transaction
+     as a job's terminal failure or cancellation. The observer maps failed download jobs
+     to failed request items and recalculates their parent request; it maps failed delivery
+     jobs to failed unsent delivery items. Retry-wait leaves domain records non-terminal.
+   - Scheduler sweeps repair terminal outcomes from cancellation and lease recovery paths.
+     The worker contains no download-specific or delivery-specific status branches.

@@ -131,7 +131,7 @@ class DeliveryRepositoryImpl:
                     asset_id=asset_id,
                     position=position,
                     caption=caption,
-                    metadata={},
+                    metadata_={},
                     status="pending",
                     response_metadata={},
                     updated_at=now(),
@@ -201,6 +201,7 @@ class DeliveryRepositoryImpl:
         await session.execute(
             update(DeliveryItemRow)
             .where(DeliveryItemRow.delivery_id == delivery_id, DeliveryItemRow.asset_id == asset_id)
+            .where(DeliveryItemRow.status != "sent")
             .values(
                 status="failed",
                 last_error_code=code,
@@ -222,9 +223,35 @@ class DeliveryRepositoryImpl:
         await session.execute(
             update(DeliveryRow)
             .where(DeliveryRow.id == delivery_id)
+            .where(DeliveryRow.status.not_in(["sent", "cancelled"]))
             .values(
                 status="failed",
                 last_error_code=code,
+                last_error_message=message[:2048],
+                updated_at=now(),
+            )
+        )
+        await session.execute(
+            update(DeliveryItemRow)
+            .where(DeliveryItemRow.delivery_id == delivery_id)
+            .where(DeliveryItemRow.status != "sent")
+            .values(
+                status="failed",
+                last_error_code=code[:128],
+                last_error_message=message[:2048],
+                updated_at=now(),
+            )
+        )
+
+    async def record_transient_error(
+        self, session: AsyncSession, delivery_id: UUID, code: str, message: str
+    ) -> None:
+        await session.execute(
+            update(DeliveryRow)
+            .where(DeliveryRow.id == delivery_id)
+            .where(DeliveryRow.status.in_(["queued", "sending"]))
+            .values(
+                last_error_code=code[:128],
                 last_error_message=message[:2048],
                 updated_at=now(),
             )

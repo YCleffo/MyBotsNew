@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 if TYPE_CHECKING:
     from mybots.delivery.reconciler import DeliveryReconciler
     from mybots.jobs.service import JobService
+    from mybots.jobs.terminal import JobTerminalReconciler
 
 log = structlog.get_logger(__name__)
 
@@ -24,11 +25,13 @@ class JobScheduler:
         job_service: JobService,
         recovery_interval_seconds: float = 30.0,
         delivery_reconciler: DeliveryReconciler | None = None,
+        terminal_reconciler: JobTerminalReconciler | None = None,
     ) -> None:
         self._session_factory = session_factory
         self._service = job_service
         self._interval = recovery_interval_seconds
         self._delivery_reconciler = delivery_reconciler
+        self._terminal_reconciler = terminal_reconciler
         self._task: asyncio.Task[None] | None = None
         self._running = False
 
@@ -58,6 +61,8 @@ class JobScheduler:
                     async with session.begin():
                         await self._service.reclaim_expired_leases(session)
                         await self._service.propagate_dependency_failures(session)
+                        if self._terminal_reconciler is not None:
+                            await self._terminal_reconciler.reconcile(session)
                         if self._delivery_reconciler is not None:
                             await self._delivery_reconciler.reconcile(session)
             except asyncio.CancelledError:

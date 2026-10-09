@@ -45,9 +45,18 @@ async def run() -> None:
             except NotImplementedError:
                 pass
         task = asyncio.create_task(poller.run())
-        await stop.wait()
-        poller.stop()
-        await task
+        stop_task = asyncio.create_task(stop.wait())
+        try:
+            done, _pending = await asyncio.wait(
+                {task, stop_task}, return_when=asyncio.FIRST_COMPLETED
+            )
+            if task in done:
+                await task  # propagate a permanent polling error to the process supervisor
+            else:
+                poller.stop()
+                await task
+        finally:
+            stop_task.cancel()
     finally:
         await gateway.close()
         await runtime.close()

@@ -65,6 +65,10 @@ class _Parser(HTMLParser):
             if values.get("srcset"):
                 for entry in (values["srcset"] or "").split(","):
                     self._add(entry.strip().split()[0])
+        if tag == "a" and values.get("href"):
+            href = values["href"] or ""
+            if urlsplit(urljoin(self.base, href)).path.lower().endswith(".pdf"):
+                self._add(href)
 
     def handle_data(self, data: str) -> None:
         if self._script:
