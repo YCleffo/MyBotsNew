@@ -22,11 +22,41 @@ from mybots.sources.models import DownloadContext
 from mybots.sources.youtube.adapter import YouTubeAdapter
 
 
-@pytest.mark.live
-async def test_real_youtube_video_audio_thumbnail_and_playlist(tmp_path: Path) -> None:
+def require_live_test_url() -> str:
     url = os.getenv("MYBOTS_YOUTUBE_LIVE_TEST_URL")
     if not url:
         pytest.skip("MYBOTS_YOUTUBE_LIVE_TEST_URL required")
+    return url
+
+
+def child_command_for_platform(executable: str, code: str, *, windows: bool) -> str:
+    if windows:
+        return subprocess.list2cmdline([executable, "-c", code])
+    return shlex.join([executable, "-c", code])
+
+
+class LifecycleTestRunner(YtDlpRunner):
+    async def run_test_command(
+        self,
+        args: list[str],
+        *,
+        timeout_seconds: int,
+        max_stdout: int,
+        output_dir: Path,
+        max_bytes: int | None = None,
+    ) -> bytes:
+        return await self._run(
+            args,
+            timeout_seconds=timeout_seconds,
+            max_stdout=max_stdout,
+            output_dir=output_dir,
+            max_bytes=max_bytes,
+        )
+
+
+@pytest.mark.live
+async def test_real_youtube_video_audio_thumbnail_and_playlist(tmp_path: Path) -> None:
+    url = require_live_test_url()
     runner = YtDlpRunner()
     adapter = YouTubeAdapter(runner, YoutubeSettings(max_asset_bytes=100_000_000))
     normalized = await adapter.normalize(url)
@@ -97,10 +127,10 @@ async def test_real_youtube_video_audio_thumbnail_and_playlist(tmp_path: Path) -
 
 @pytest.mark.live
 async def test_real_ytdlp_timeout_terminates_process(tmp_path: Path) -> None:
-    url = os.environ["MYBOTS_YOUTUBE_LIVE_TEST_URL"]
+    url = require_live_test_url()
     started = time.monotonic()
     with pytest.raises(RetryableJobError) as raised:
-        await YtDlpRunner()._run(
+        await LifecycleTestRunner().run_test_command(
             ["--sleep-requests", "30", "--skip-download", "--dump-single-json", url],
             timeout_seconds=1,
             max_stdout=8 * 1024 * 1024,
@@ -112,9 +142,9 @@ async def test_real_ytdlp_timeout_terminates_process(tmp_path: Path) -> None:
 
 @pytest.mark.live
 async def test_real_ytdlp_cancellation_terminates_process(tmp_path: Path) -> None:
-    url = os.environ["MYBOTS_YOUTUBE_LIVE_TEST_URL"]
+    url = require_live_test_url()
     task = asyncio.create_task(
-        YtDlpRunner()._run(
+        LifecycleTestRunner().run_test_command(
             ["--sleep-requests", "30", "--skip-download", "--dump-single-json", url],
             timeout_seconds=60,
             max_stdout=8 * 1024 * 1024,
@@ -131,18 +161,14 @@ async def test_real_ytdlp_cancellation_terminates_process(tmp_path: Path) -> Non
 
 @pytest.mark.live
 async def test_real_ytdlp_cancellation_terminates_child(tmp_path: Path) -> None:
-    url = os.environ["MYBOTS_YOUTUBE_LIVE_TEST_URL"]
+    url = require_live_test_url()
     child_pid_file = tmp_path / "child.pid"
     child_code = (
         f"import os,time;open({str(child_pid_file)!r},'w').write(str(os.getpid()));time.sleep(30)"
     )
-    child_command = (
-        subprocess.list2cmdline([sys.executable, "-c", child_code])
-        if os.name == "nt"
-        else f"{shlex.quote(sys.executable)} -c {shlex.quote(child_code)}"
-    )
+    child_command = child_command_for_platform(sys.executable, child_code, windows=os.name == "nt")
     task = asyncio.create_task(
-        YtDlpRunner()._run(
+        LifecycleTestRunner().run_test_command(
             [
                 "--no-playlist",
                 "--format",

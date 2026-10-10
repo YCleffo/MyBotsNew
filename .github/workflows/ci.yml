@@ -6,7 +6,7 @@ on:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     services:
       postgres:
         image: postgres:18
@@ -31,8 +31,8 @@ jobs:
       MYBOTS_TEST_DATABASE_URL: postgresql+asyncpg://mybots_test:mybots_test@127.0.0.1:5432/mybots_test
 
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
       - name: Install FFmpeg
@@ -43,4 +43,4 @@ jobs:
       - run: ruff format --check .
       - run: pyright
       - run: alembic upgrade head
-      - run: pytest
+      - run: pytest -m "not live"

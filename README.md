@@ -130,6 +130,10 @@ For the Phase 8 offline gate, install Node.js 22+ and run:
 .\scripts\test-phase8.ps1
 ```
 
+The mandatory CI suite runs `pytest -m "not live"`. The `live` tests require
+external YouTube and Telegram access and a separate disposable PostgreSQL database;
+run them explicitly with `scripts/test-phase8.ps1 -Live`.
+
 For the real YouTube gate, point to a second disposable PostgreSQL database:
 
 ```powershell

@@ -25,7 +25,9 @@ async def test_real_playlist_total_limit_cleans_pending_assets(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    database_url = os.environ["MYBOTS_TEST_DATABASE_URL"]
+    database_url = os.getenv("MYBOTS_TEST_DATABASE_URL")
+    if not database_url or not os.getenv("MYBOTS_YOUTUBE_LIVE_TEST_URL"):
+        pytest.skip("MYBOTS_TEST_DATABASE_URL and MYBOTS_YOUTUBE_LIVE_TEST_URL required")
     parsed = urlsplit(database_url)
     monkeypatch.setenv("POSTGRES_HOST", parsed.hostname or "")
     monkeypatch.setenv("POSTGRES_PORT", str(parsed.port or 5432))

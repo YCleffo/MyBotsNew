@@ -145,14 +145,20 @@ async def test_source_repository_crud(
                 },
             )
 
-        async with session.begin():
-            source = await source_repo.get_by_key(session, test_key)
-            assert source is not None
-            assert source.enabled is True
+        try:
+            async with session.begin():
+                source = await source_repo.get_by_key(session, test_key)
+                assert source is not None
+                assert source.enabled is True
 
-            await source_repo.set_enabled(session, source.id, False)
+                await source_repo.set_enabled(session, source.id, False)
 
-        async with session.begin():
-            disabled = await source_repo.get_by_key(session, test_key)
-            assert disabled is not None
-            assert disabled.enabled is False
+            async with session.begin():
+                disabled = await source_repo.get_by_key(session, test_key)
+                assert disabled is not None
+                assert disabled.enabled is False
+        finally:
+            async with session.begin():
+                await session.execute(
+                    text("DELETE FROM sources.sources WHERE id = :id"), {"id": s_id}
+                )

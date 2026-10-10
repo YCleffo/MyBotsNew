@@ -11,7 +11,7 @@ try {
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     pyright
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-    pytest
+    pytest -m "not live"
     exit $LASTEXITCODE
 }
 finally { Pop-Location }

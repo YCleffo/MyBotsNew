@@ -26,9 +26,12 @@ async def test_real_youtube_video_audio_thumbnail_reach_telegram(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    database_url = os.environ["MYBOTS_TEST_DATABASE_URL"]
-    video_url = os.environ["MYBOTS_YOUTUBE_LIVE_TEST_URL"]
-    telegram_chat_id = int(os.environ["MYBOTS_TELEGRAM_LIVE_CHAT_ID"])
+    database_url = os.getenv("MYBOTS_TEST_DATABASE_URL")
+    video_url = os.getenv("MYBOTS_YOUTUBE_LIVE_TEST_URL")
+    chat_id = os.getenv("MYBOTS_TELEGRAM_LIVE_CHAT_ID")
+    if not database_url or not video_url or not chat_id or not os.getenv("TELEGRAM_BOT_TOKEN"):
+        pytest.skip("test database, YouTube URL, Telegram chat ID and bot token required")
+    telegram_chat_id = int(chat_id)
     parsed = urlsplit(database_url)
     monkeypatch.setenv("POSTGRES_HOST", parsed.hostname or "")
     monkeypatch.setenv("POSTGRES_PORT", str(parsed.port or 5432))
