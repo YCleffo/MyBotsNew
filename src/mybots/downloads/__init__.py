@@ -1,1 +1,1 @@
-"""Reserved greenfield package boundary."""
+"""MyBots download requests and asset acquisition."""

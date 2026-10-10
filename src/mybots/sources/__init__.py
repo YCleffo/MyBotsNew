@@ -1,1 +1,1 @@
-"""Reserved greenfield package boundary."""
+"""MyBots source adapters and access registry."""

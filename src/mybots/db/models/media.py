@@ -12,7 +12,7 @@ from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
-from mybots.db.models import Base
+from mybots.db.models.base import Base
 
 media_kind_enum = PG_ENUM(
     "video",
@@ -118,6 +118,7 @@ class MediaAssetRow(Base):
         nullable=False,
     )
     kind: Mapped[str] = mapped_column(media_asset_kind_enum, nullable=False)
+    media_kind: Mapped[str] = mapped_column(String(16), nullable=False)
     state: Mapped[str] = mapped_column(media_asset_state_enum, nullable=False, default="creating")
     variant_key: Mapped[str] = mapped_column(String(128), nullable=False)
     storage_key: Mapped[str] = mapped_column(String(512), nullable=False)

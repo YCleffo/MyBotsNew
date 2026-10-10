@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import re
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any, cast
 from urllib.parse import parse_qs, urlsplit
 
 from mybots.config import YoutubeSettings
 from mybots.core.errors import PermanentJobError
+from mybots.sources.access.models import AuthProfileRef, SourceAuthPolicy
+from mybots.sources.access.service import SourceAccessService
 from mybots.sources.backends.yt_dlp import YtDlpRunner
 from mybots.sources.fetch import FetchSpec
 from mybots.sources.models import (
@@ -18,6 +21,7 @@ from mybots.sources.models import (
     ResolvedContent,
     ResolvedItem,
 )
+from mybots.sources.youtube.classifier import classify_youtube_error
 from mybots.sources.youtube.format_policy import YouTubeFormatPolicy
 
 _VIDEO_ID = re.compile(r"^[A-Za-z0-9_-]{11}$")
@@ -67,18 +71,26 @@ def _thumbnail(info: dict[str, Any]) -> str | None:
         for entry in reversed(cast(list[Any], candidates)):
             if isinstance(entry, dict):
                 thumb = cast(dict[str, Any], entry)
-                if isinstance(thumb.get("url"), str):
-                    return str(thumb["url"])
+                url = thumb.get("url")
+                if isinstance(url, str):
+                    return url
     value = info.get("thumbnail")
     return value if isinstance(value, str) else None
 
 
 class YouTubeAdapter:
     key = "youtube"
+    auth_policy = SourceAuthPolicy.ANONYMOUS_THEN_COOKIE_POOL
 
-    def __init__(self, runner: YtDlpRunner, settings: YoutubeSettings) -> None:
+    def __init__(
+        self,
+        runner: YtDlpRunner,
+        settings: YoutubeSettings,
+        access_service: SourceAccessService | None = None,
+    ) -> None:
         self.runner = runner
         self.settings = settings
+        self.access_service = access_service
 
     def match(self, url: str) -> bool:
         if not self.settings.enabled:
@@ -93,7 +105,13 @@ class YouTubeAdapter:
         _kind, external_id, canonical = _canonical(url)
         return NormalizedSource(canonical, canonical, external_id, self.key)
 
-    def _item(self, info: dict[str, Any], position: int, action: str) -> ResolvedItem | None:
+    def _item(
+        self,
+        info: dict[str, Any],
+        position: int,
+        action: str,
+        auth_profile: AuthProfileRef | None = None,
+    ) -> ResolvedItem | None:
         external_id = info.get("id")
         if not isinstance(external_id, str) or not _VIDEO_ID.fullmatch(external_id):
             return None
@@ -127,6 +145,7 @@ class YouTubeAdapter:
                     "youtube_thumbnail",
                     metadata={"acquisition_mode": "thumbnail"},
                     max_bytes=self.settings.max_asset_bytes,
+                    auth_profile=auth_profile,
                 )
             else:
                 mode = "audio" if action == "audio" else "video"
@@ -137,8 +156,19 @@ class YouTubeAdapter:
                     f"youtube_{mode}",
                     metadata={"acquisition_mode": mode, "format_selector": selector},
                     max_bytes=self.settings.max_asset_bytes,
+                    auth_profile=auth_profile,
                 )
-            variants.append(MediaVariant(kind=kind, fetch_spec=spec))
+            variants.append(
+                MediaVariant(
+                    kind=kind,
+                    asset_role="thumbnail"
+                    if kind == "image"
+                    else "audio"
+                    if kind == "audio"
+                    else "original",
+                    fetch_spec=spec,
+                )
+            )
         return ResolvedItem(
             position,
             external_id,
@@ -158,10 +188,30 @@ class YouTubeAdapter:
             kind, external_id, canonical = _canonical(context.normalized_url)
         except ValueError as exc:
             raise PermanentJobError("Invalid YouTube URL", "youtube_url_invalid") from exc
-        info = await self.runner.extract(
-            canonical,
-            playlist_end=self.settings.max_playlist_items + 1 if kind == "playlist" else None,
-        )
+
+        async def _do_extract(cookies_path: Path | None) -> dict[str, Any]:
+            try:
+                return await self.runner.extract(
+                    canonical,
+                    playlist_end=self.settings.max_playlist_items + 1
+                    if kind == "playlist"
+                    else None,
+                    cookies_file=cookies_path,
+                )
+            except Exception as exc:
+                raise classify_youtube_error(exc) from exc
+
+        used_profile: AuthProfileRef | None = None
+        if self.access_service is not None:
+            info, used_profile = await self.access_service.execute_access(
+                self.key,
+                self.auth_policy,
+                _do_extract,
+                preferred_profile_id=context.preferred_auth_profile_id,
+            )
+        else:
+            info = await _do_extract(None)
+
         if kind == "playlist":
             raw = info.get("entries")
             if not isinstance(raw, list):
@@ -177,7 +227,7 @@ class YouTubeAdapter:
                     skipped += 1
                     continue
                 try:
-                    item = self._item(entry_data, len(items) + 1, action)
+                    item = self._item(entry_data, len(items) + 1, action, auth_profile=used_profile)
                 except PermanentJobError as exc:
                     if exc.code == "youtube_active_live_not_supported":
                         skipped += 1
@@ -205,8 +255,9 @@ class YouTubeAdapter:
                 items=items,
                 collection_kind="playlist",
                 max_total_bytes=self.settings.max_total_bytes_per_item,
+                auth_profile=used_profile,
             )
-        item = self._item(info, 1, action)
+        item = self._item(info, 1, action, auth_profile=used_profile)
         if item is None:
             raise PermanentJobError("YouTube video is unavailable", "youtube_unavailable")
         return ResolvedContent(
@@ -221,4 +272,5 @@ class YouTubeAdapter:
             metadata=item.metadata,
             items=[item],
             max_total_bytes=self.settings.max_total_bytes_per_item,
+            auth_profile=used_profile,
         )

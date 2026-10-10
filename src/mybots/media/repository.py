@@ -269,6 +269,7 @@ class MediaRepository:
         storage_key: str,
         filename: str,
         kind: str,
+        media_kind: str,
     ) -> MediaAssetRow:
         await session.execute(
             insert(MediaAssetRow)
@@ -276,6 +277,7 @@ class MediaRepository:
                 id=new_id(),
                 media_item_id=media_item_id,
                 kind=kind,
+                media_kind=media_kind,
                 state="creating",
                 variant_key=variant_key,
                 storage_key=storage_key,

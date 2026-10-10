@@ -17,6 +17,7 @@ import os
 import time
 import urllib.parse
 import uuid
+from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -57,11 +58,12 @@ from mybots.downloads.models import (
 from mybots.downloads.service import DownloadRequestService
 from mybots.jobs.handlers import JobHandlerRegistry, JobResult
 from mybots.jobs.models import (
+    JobExecutionContext,
     JobResourceClass,
     JobStatus,
 )
 from mybots.jobs.service import JobService
-from mybots.sources.models import NormalizedSource
+from mybots.sources.models import DownloadContext, NormalizedSource, ResolvedContent
 from mybots.sources.registry import SourceRegistry
 
 TEST_BOT_TOKEN = "987654321:AAH-TestHardeningBotTokenSecurity12345"
@@ -334,10 +336,7 @@ async def test_downloads_aggregate_counter_coherence(
         async def normalize(self, url: str) -> NormalizedSource:
             return NormalizedSource(normalized_url=url, canonical_url=url)
 
-        async def probe(self, context: Any) -> Any:
-            raise NotImplementedError
-
-        async def download(self, context: Any) -> Any:
+        async def resolve(self, context: DownloadContext) -> ResolvedContent:
             raise NotImplementedError
 
     async with session_factory() as session:
@@ -441,8 +440,10 @@ async def test_jobs_capability_filtering(
         def job_type(self) -> str:
             return "type_b"
 
-        async def execute(self, ctx, payload):
-            return JobResult.succeeded()
+        async def execute(
+            self, context: JobExecutionContext, payload: Mapping[str, Any]
+        ) -> JobResult:
+            return JobResult(success=True)
 
     reg_b = JobHandlerRegistry()
     reg_b.register(DummyBHandler())
@@ -578,6 +579,7 @@ async def test_jobs_dependency_failure_propagation(
             assert claimed is not None
             p_job, p_att = claimed
             assert p_job.id == parent_job.id
+            assert p_att.lease_token is not None
             await job_repo.fail(
                 session=session,
                 job_id=p_job.id,

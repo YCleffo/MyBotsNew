@@ -1,11 +1,20 @@
 from __future__ import annotations
 
+import secrets
+import uuid
+from datetime import UTC, datetime, timedelta
+from uuid import UUID
+
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from mybots.core.presentation import ResultAsset, ResultPresentationBuilder
+from mybots.db.models.core import TelegramIdentityRow
 from mybots.db.models.delivery import DeliveryRow
 from mybots.db.models.downloads import DownloadRequestItemRow, DownloadRequestRow
 from mybots.db.models.media import MediaAssetRow, MediaItemRow, MediaOriginRow
+from mybots.db.models.sources import SourceRow
+from mybots.db.models.telegram import TelegramActionTokenRow
 from mybots.db.repositories.delivery import DeliveryRepositoryImpl
 from mybots.jobs.models import JobResourceClass
 from mybots.jobs.service import JobService
@@ -15,20 +24,20 @@ class DeliveryReconciler:
     def __init__(self, repository: DeliveryRepositoryImpl, jobs: JobService) -> None:
         self.repository, self.jobs = repository, jobs
 
-    async def reconcile(self, session: AsyncSession) -> int:
-        rows = (
-            await session.execute(
-                select(DeliveryRow, DownloadRequestRow.status)
-                .join(DownloadRequestRow, DownloadRequestRow.id == DeliveryRow.download_request_id)
-                .where(DeliveryRow.status == "pending")
-                .where(
-                    DownloadRequestRow.status.in_(
-                        ["completed", "partially_completed", "failed", "cancelled"]
-                    )
+    async def reconcile(self, session: AsyncSession, request_id: UUID | None = None) -> int:
+        query = (
+            select(DeliveryRow, DownloadRequestRow.status)
+            .join(DownloadRequestRow, DownloadRequestRow.id == DeliveryRow.download_request_id)
+            .where(DeliveryRow.status == "pending")
+            .where(
+                DownloadRequestRow.status.in_(
+                    ["completed", "partially_completed", "failed", "cancelled"]
                 )
-                .with_for_update(skip_locked=True)
             )
-        ).all()
+        )
+        if request_id is not None:
+            query = query.where(DeliveryRow.download_request_id == request_id)
+        rows = (await session.execute(query.with_for_update(skip_locked=True))).all()
         count = 0
         for delivery, request_status in rows:
             if request_status == "cancelled":
@@ -60,14 +69,10 @@ class DeliveryReconciler:
             assets = [
                 row
                 for row in assets
-                if not row[0].variant_key.startswith("youtube_")
-                or row[0].variant_key
-                == (
-                    "youtube_audio"
-                    if row[4] == "audio"
-                    else "youtube_thumbnail"
-                    if row[4] == "image"
-                    else "youtube_video"
+                if (
+                    row[0].media_kind == row[4]
+                    if row[4] in {"audio", "image", "video"}
+                    else row[0].kind not in {"thumbnail", "cover", "subtitle", "metadata"}
                 )
             ]
             if request_status in {"failed", "partially_completed"} and not assets:
@@ -86,33 +91,135 @@ class DeliveryReconciler:
                 continue
             if not assets:
                 continue
+
+            first_item = assets[0][1]
+            first_asset = assets[0][0]
+
+            # Load domain request and source information
+            request_row = (
+                await session.get(DownloadRequestRow, delivery.download_request_id)
+                if delivery.download_request_id
+                else None
+            )
+            source_row = (
+                await session.get(SourceRow, first_item.source_id) if first_item.source_id else None
+            )
+
+            result_assets = [
+                ResultAsset(
+                    asset_id=asset.id,
+                    media_kind=asset.media_kind,
+                    asset_role=asset.asset_role or "original",
+                    mime_type=asset.mime_type,
+                    size_bytes=asset.size_bytes,
+                    duration_ms=asset.duration_ms,
+                    filename=asset.storage_key.rsplit("/", 1)[-1],
+                    position=index,
+                )
+                for index, (asset, _item, _req_pos, _res_pos, _act) in enumerate(assets, 1)
+            ]
+
+            presentation = ResultPresentationBuilder.build(
+                request_id=delivery.download_request_id or delivery.id,
+                source_key=source_row.key if source_row else "web",
+                source_title=source_row.title if source_row else None,
+                original_url=(
+                    request_row.raw_input if request_row and request_row.raw_input else ""
+                )
+                or (first_item.canonical_url or ""),
+                title=first_item.title,
+                description=first_item.description,
+                author=first_item.author_name,
+                assets=result_assets,
+            )
+
+            caption_html, description_truncated = presentation.build_telegram_html_caption()
+
+            # Resolve user telegram identity for action tokens
+            identity = (
+                await session.execute(
+                    select(TelegramIdentityRow).where(
+                        TelegramIdentityRow.user_id == delivery.user_id
+                    )
+                )
+            ).scalar_one_or_none()
+            telegram_user_id = (
+                identity.telegram_user_id
+                if identity is not None
+                else (delivery.telegram_chat_id or 0)
+            )
+
+            now = datetime.now(UTC)
+            token_expires_at = now + timedelta(days=7)
+            actions_payload: list[dict[str, str]] = []
+
+            # 1. Action: "Описание"
+            if description_truncated and first_item.description and first_item.description.strip():
+                desc_token = secrets.token_urlsafe(16)
+                token_row = TelegramActionTokenRow(
+                    id=uuid.uuid4(),
+                    token=desc_token,
+                    action_kind="description",
+                    user_id=delivery.user_id,
+                    telegram_user_id=telegram_user_id,
+                    chat_id=delivery.telegram_chat_id or 0,
+                    delivery_id=delivery.id,
+                    request_id=delivery.download_request_id,
+                    media_item_id=first_item.id,
+                    asset_id=None,
+                    created_at=now,
+                    expires_at=token_expires_at,
+                )
+                session.add(token_row)
+                actions_payload.append(
+                    {"kind": "description", "token": desc_token, "text": "Описание"}
+                )
+
+            # 2. Action: "Аудио"
+            if presentation.has_deliverable_audio:
+                audio_token = secrets.token_urlsafe(16)
+                audio_token_row = TelegramActionTokenRow(
+                    id=uuid.uuid4(),
+                    token=audio_token,
+                    action_kind="audio",
+                    user_id=delivery.user_id,
+                    telegram_user_id=telegram_user_id,
+                    chat_id=delivery.telegram_chat_id or 0,
+                    delivery_id=delivery.id,
+                    request_id=delivery.download_request_id,
+                    media_item_id=first_item.id,
+                    asset_id=first_asset.id,
+                    created_at=now,
+                    expires_at=token_expires_at,
+                )
+                session.add(audio_token_row)
+                actions_payload.append({"kind": "audio", "token": audio_token, "text": "Аудио"})
+
             populated = [
-                (asset.id, index, (item.title or "")[:900] or None)
-                for index, (asset, item, _request_pos, _resolved_pos, _action) in enumerate(
+                (asset.id, index, caption_html if index == 1 else None)
+                for index, (asset, _item, _request_pos, _resolved_pos, _action) in enumerate(
                     assets, 1
                 )
             ]
             await self.repository.populate_items(session, delivery.id, populated)
+
+            job_payload: dict[str, object] = {
+                "delivery_id": str(delivery.id),
+                "partial": request_status == "partially_completed",
+            }
+            if actions_payload:
+                job_payload["actions"] = actions_payload
+
             job, _ = await self.jobs.enqueue(
                 session,
                 "delivery",
                 JobResourceClass.TELEGRAM,
                 f"delivery:{delivery.id}",
-                {
-                    "delivery_id": str(delivery.id),
-                    "partial": request_status == "partially_completed",
-                },
+                job_payload,
                 owner_user_id=delivery.user_id,
                 request_id=delivery.download_request_id,
             )
-            first_asset = assets[0][0]
-            first_kind = (
-                "audio"
-                if first_asset.variant_key == "youtube_audio"
-                else "image"
-                if first_asset.variant_key == "youtube_thumbnail"
-                else assets[0][1].kind
-            )
+            first_kind = first_asset.media_kind
             single_kind = {"image": "photo", "video": "video", "audio": "audio"}.get(
                 first_kind, "document"
             )

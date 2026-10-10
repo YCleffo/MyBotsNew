@@ -29,6 +29,7 @@ from mybots.delivery.service import DeliveryService
 from mybots.downloads.handler import DownloadJobHandler
 from mybots.downloads.service import DownloadRequestService
 from mybots.jobs.handlers import JobHandlerRegistry
+from mybots.jobs.models import JobResourceClass
 from mybots.jobs.scheduler import JobScheduler
 from mybots.jobs.service import JobService
 from mybots.jobs.terminal import JobTerminalReconciler
@@ -44,9 +45,12 @@ from mybots.sources.registry import SourceRegistry
 from mybots.sources.youtube.adapter import YouTubeAdapter
 from mybots.storage.http import SafeHttpClient
 from mybots.storage.service import StorageService
+from mybots.telegram.cleanup import TelegramCleanupJobHandler
 from mybots.telegram.client import TelegramBotApiClient
 from mybots.telegram.delivery import TelegramDeliveryPlanner
 from mybots.telegram.gateway import TelegramGateway
+from mybots.telegram.processor import TelegramUpdateJobHandler
+from mybots.telegram.router import TelegramUpdateRouter
 
 log = structlog.get_logger(__name__)
 
@@ -64,6 +68,7 @@ class Runtime:
     job_service: JobService
     job_scheduler: JobScheduler
     job_worker: JobWorker
+    job_workers: list[JobWorker]
     _exit_stack: AsyncExitStack
 
     @classmethod
@@ -158,6 +163,19 @@ class Runtime:
                 )
                 stack.push_async_callback(telegram_gateway.close)
                 job_handler_registry.register(
+                    TelegramUpdateJobHandler(
+                        TelegramUpdateRouter(
+                            session_factory=session_factory,
+                            gateway=telegram_gateway,
+                            download_service=download_service,
+                            job_service=job_service,
+                            delivery_service=delivery_service,
+                            storage=storage_service,
+                        )
+                    )
+                )
+                job_handler_registry.register(TelegramCleanupJobHandler(telegram_gateway))
+                job_handler_registry.register(
                     DeliveryJobHandler(
                         session_factory,
                         delivery_repo,
@@ -169,6 +187,7 @@ class Runtime:
                     )
                 )
                 delivery_reconciler = DeliveryReconciler(delivery_repo, job_service)
+                download_service.set_delivery_reconciler(delivery_reconciler)
             job_handler_registry.freeze()
 
             # Background worker and scheduler
@@ -181,26 +200,56 @@ class Runtime:
             await job_scheduler.start()
             stack.push_async_callback(job_scheduler.stop)
 
-            job_worker = JobWorker(
+            telegram_worker = JobWorker(
                 session_factory=session_factory,
                 repository=job_repo,
                 handler_registry=job_handler_registry,
-                worker_id=settings.jobs.worker_id,
+                worker_id=f"{settings.jobs.worker_id}-telegram",
                 max_concurrency=settings.jobs.max_concurrency,
                 lease_seconds=settings.jobs.lease_seconds,
                 heartbeat_seconds=settings.jobs.heartbeat_seconds,
                 poll_interval_seconds=settings.jobs.poll_interval_seconds,
                 per_user_concurrency=settings.jobs.per_user_concurrency,
+                resource_classes=[JobResourceClass.TELEGRAM],
                 terminal_observer=terminal_reconciler,
             )
-            await job_worker.start()
-            stack.push_async_callback(job_worker.stop)
+            network_worker = JobWorker(
+                session_factory=session_factory,
+                repository=job_repo,
+                handler_registry=job_handler_registry,
+                worker_id=f"{settings.jobs.worker_id}-network",
+                max_concurrency=settings.jobs.max_concurrency,
+                lease_seconds=settings.jobs.lease_seconds,
+                heartbeat_seconds=settings.jobs.heartbeat_seconds,
+                poll_interval_seconds=settings.jobs.poll_interval_seconds,
+                per_user_concurrency=settings.jobs.per_user_concurrency,
+                resource_classes=[JobResourceClass.NETWORK],
+                terminal_observer=terminal_reconciler,
+            )
+            compute_worker = JobWorker(
+                session_factory=session_factory,
+                repository=job_repo,
+                handler_registry=job_handler_registry,
+                worker_id=f"{settings.jobs.worker_id}-compute",
+                max_concurrency=settings.jobs.max_concurrency,
+                lease_seconds=settings.jobs.lease_seconds,
+                heartbeat_seconds=settings.jobs.heartbeat_seconds,
+                poll_interval_seconds=settings.jobs.poll_interval_seconds,
+                per_user_concurrency=settings.jobs.per_user_concurrency,
+                resource_classes=[JobResourceClass.IO, JobResourceClass.CPU, JobResourceClass.GPU],
+                terminal_observer=terminal_reconciler,
+            )
+
+            job_workers = [telegram_worker, network_worker, compute_worker]
+            for worker in job_workers:
+                await worker.start()
+                stack.push_async_callback(worker.stop)
 
             log.info(
                 "runtime_ready",
                 postgres="ready",
                 schema=EXPECTED_ALEMBIC_REVISION,
-                worker=settings.jobs.worker_id,
+                workers=[w.worker_id for w in job_workers],
             )
             return cls(
                 settings=settings,
@@ -213,7 +262,8 @@ class Runtime:
                 delivery_service=delivery_service,
                 job_service=job_service,
                 job_scheduler=job_scheduler,
-                job_worker=job_worker,
+                job_worker=network_worker,
+                job_workers=job_workers,
                 _exit_stack=stack.pop_all(),
             )
         except Exception:

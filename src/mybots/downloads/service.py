@@ -36,6 +36,7 @@ from mybots.downloads.url_hash import compute_url_hash
 from mybots.logging import sanitize_url
 
 if TYPE_CHECKING:
+    from mybots.delivery.reconciler import DeliveryReconciler
     from mybots.downloads.repository import DownloadRepository
     from mybots.jobs.service import JobService
     from mybots.sources.registry import SourceRegistry
@@ -68,6 +69,10 @@ class DownloadRequestService:
         self._max_items = max_items_per_request
         self._max_raw_input_length = max_raw_input_length
         self._max_url_length = max_url_length
+        self._delivery_reconciler: DeliveryReconciler | None = None
+
+    def set_delivery_reconciler(self, reconciler: DeliveryReconciler) -> None:
+        self._delivery_reconciler = reconciler
 
     async def create_request(
         self,
@@ -245,6 +250,8 @@ class DownloadRequestService:
                 await self._job_service.cancel_job(session, jid)
 
         log.info("download_request_cancelled", request_id=str(request_id))
+        if self._delivery_reconciler is not None:
+            await self._delivery_reconciler.reconcile(session, request_id)
         return agg
 
     async def transition_item_status(
@@ -300,6 +307,7 @@ class DownloadRequestService:
             .with_for_update()
         )
         req_row = (await session.execute(req_stmt)).scalar_one_or_none()
+        new_req_status: DownloadRequestStatus | None = None
         if req_row is not None:
             items_stmt = select(DownloadRequestItemRow.status).where(
                 DownloadRequestItemRow.request_id == req_row.id
@@ -326,6 +334,13 @@ class DownloadRequestService:
                 req_row.finished_at = now
 
         await session.flush()
+        if (
+            req_row is not None
+            and new_req_status is not None
+            and new_req_status.is_terminal
+            and self._delivery_reconciler is not None
+        ):
+            await self._delivery_reconciler.reconcile(session, item_row.request_id)
         agg = await self._repo.get_aggregate(session, item_row.request_id)
         assert agg is not None
         return agg

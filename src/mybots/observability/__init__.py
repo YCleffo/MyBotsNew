@@ -1,1 +1,1 @@
-"""Reserved greenfield package boundary."""
+"""MyBots observability and metrics."""

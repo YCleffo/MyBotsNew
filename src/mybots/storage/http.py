@@ -5,14 +5,15 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import socket
-from collections.abc import AsyncGenerator, AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator, Iterable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from typing import Any, Protocol, cast
+from typing import Protocol
 from urllib.parse import urljoin, urlsplit
 
 import httpcore
 import httpx
+from httpcore._backends.anyio import AnyIOBackend
 
 
 class SafeHttpError(RuntimeError):
@@ -87,12 +88,12 @@ def validate_url(url: str, resolver: AddressResolver | None = None) -> None:
     )
 
 
-class PinnedNetworkBackend:
+class PinnedNetworkBackend(httpcore.AsyncNetworkBackend):
     """httpcore opens a numeric approved address while retaining the original TLS host."""
 
     def __init__(self, resolver: AddressResolver) -> None:
         self.resolver = resolver
-        self.backend = cast(httpcore.AsyncNetworkBackend, httpcore.AnyIOBackend())
+        self._network = AnyIOBackend()
 
     async def connect_tcp(
         self,
@@ -100,10 +101,10 @@ class PinnedNetworkBackend:
         port: int,
         timeout: float | None = None,  # noqa: ASYNC109 - httpcore API
         local_address: str | None = None,
-        socket_options: Any = None,
+        socket_options: Iterable[httpcore.SOCKET_OPTION] | None = None,
     ) -> httpcore.AsyncNetworkStream:
         addresses = _approved_addresses(await asyncio.to_thread(self.resolver.resolve, host, port))
-        return await self.backend.connect_tcp(
+        return await self._network.connect_tcp(
             addresses[0],
             port,
             timeout=timeout,
@@ -115,20 +116,20 @@ class PinnedNetworkBackend:
         self,
         path: str,
         timeout: float | None = None,  # noqa: ASYNC109 - httpcore API
-        socket_options: Any = None,
+        socket_options: Iterable[httpcore.SOCKET_OPTION] | None = None,
     ) -> httpcore.AsyncNetworkStream:
         raise UnsafeDestinationError("Unix sockets are not allowed")
 
     async def sleep(self, seconds: float) -> None:
-        await self.backend.sleep(seconds)
+        await self._network.sleep(seconds)
 
 
 class PinnedAsyncHTTPTransport(httpx.AsyncHTTPTransport):
     def __init__(self, resolver: AddressResolver) -> None:
         super().__init__(trust_env=False)
-        # httpcore uses this backend for the actual TCP dial. Its HTTP Host and
-        # TLS SNI still come from the untouched request URL.
-        cast(Any, self._pool)._network_backend = PinnedNetworkBackend(resolver)
+        self._pool = httpcore.AsyncConnectionPool(
+            network_backend=PinnedNetworkBackend(resolver),
+        )
 
 
 @dataclass(slots=True)

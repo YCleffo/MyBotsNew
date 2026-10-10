@@ -13,3 +13,4 @@ storage
 tmp
 *.zip
 *.log
+cookies*

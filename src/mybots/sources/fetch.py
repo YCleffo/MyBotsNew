@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Protocol
 
+from mybots.sources.access.models import AuthProfileRef
 from mybots.storage.http import SafeHttpClient, StreamResponse
 
 
@@ -27,6 +28,7 @@ class FetchSpec:
     expires_at: datetime | None = None
     metadata: dict[str, Any] = field(default_factory=_empty_metadata)
     max_bytes: int | None = None
+    auth_profile: AuthProfileRef | None = None
 
 
 class FetchBackend(Protocol):

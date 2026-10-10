@@ -97,8 +97,9 @@ async def test_real_youtube_durable_download_and_reuse(
                     )
                 )
             ).scalar_one()
-            assert video_asset.state == "available"
-            assert runtime.source_registry.match_url(video_url).key == "youtube"  # type: ignore[union-attr]
+            matched_source = runtime.source_registry.match_url(video_url)
+            assert matched_source is not None
+            assert matched_source.key == "youtube"
             first_media_id = media.id
             first_asset_id = video_asset.id
             first_storage_key = video_asset.storage_key

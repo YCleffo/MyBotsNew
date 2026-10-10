@@ -35,10 +35,21 @@ class TelegramMessage:
 
 
 @dataclass(frozen=True, slots=True)
+class TelegramCallbackQuery:
+    id: str
+    from_user: TelegramUser
+    message: TelegramMessage | None
+    data: str | None = None
+    chat_instance: str | None = None
+    raw: dict[str, Any] | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class TelegramUpdate:
     update_id: int
     message: TelegramMessage | None
     raw: dict[str, Any]
+    callback_query: TelegramCallbackQuery | None = None
 
 
 def parse_user(data: dict[str, Any]) -> TelegramUser:
@@ -61,25 +72,56 @@ def parse_chat(data: dict[str, Any]) -> TelegramChat:
     )
 
 
+def parse_message(parsed_message: dict[str, Any]) -> TelegramMessage | None:
+    if not isinstance(parsed_message.get("chat"), dict):
+        return None
+    chat_data = cast(dict[str, Any], parsed_message["chat"])
+    sender = parsed_message.get("from")
+    return TelegramMessage(
+        message_id=int(parsed_message["message_id"]),
+        chat=parse_chat(chat_data),
+        from_user=parse_user(cast(dict[str, Any], sender)) if isinstance(sender, dict) else None,
+        text=parsed_message["text"] if isinstance(parsed_message.get("text"), str) else None,
+        message_thread_id=parsed_message["message_thread_id"]
+        if isinstance(parsed_message.get("message_thread_id"), int)
+        else None,
+        raw=parsed_message,
+    )
+
+
 def parse_update(data: dict[str, Any]) -> TelegramUpdate:
+    update_id = int(data["update_id"])
     message_data = data.get("message")
     message: TelegramMessage | None = None
     if isinstance(message_data, dict):
-        parsed_message = cast(dict[str, Any], message_data)
-        if not isinstance(parsed_message.get("chat"), dict):
-            return TelegramUpdate(update_id=int(data["update_id"]), message=None, raw=data)
-        chat_data = cast(dict[str, Any], parsed_message["chat"])
-        sender = parsed_message.get("from")
-        message = TelegramMessage(
-            message_id=int(parsed_message["message_id"]),
-            chat=parse_chat(chat_data),
-            from_user=parse_user(cast(dict[str, Any], sender))
-            if isinstance(sender, dict)
-            else None,
-            text=parsed_message["text"] if isinstance(parsed_message.get("text"), str) else None,
-            message_thread_id=parsed_message["message_thread_id"]
-            if isinstance(parsed_message.get("message_thread_id"), int)
-            else None,
-            raw=parsed_message,
-        )
-    return TelegramUpdate(update_id=int(data["update_id"]), message=message, raw=data)
+        message = parse_message(cast(dict[str, Any], message_data))
+
+    callback_data = data.get("callback_query")
+    callback_query: TelegramCallbackQuery | None = None
+    if isinstance(callback_data, dict):
+        cb_dict = cast(dict[str, Any], callback_data)
+        cb_user_data = cb_dict.get("from")
+        if isinstance(cb_user_data, dict) and "id" in cb_dict:
+            cb_user = parse_user(cast(dict[str, Any], cb_user_data))
+            cb_msg = (
+                parse_message(cast(dict[str, Any], cb_dict["message"]))
+                if isinstance(cb_dict.get("message"), dict)
+                else None
+            )
+            data_val = cb_dict.get("data")
+            chat_inst_val = cb_dict.get("chat_instance")
+            callback_query = TelegramCallbackQuery(
+                id=str(cb_dict["id"]),
+                from_user=cb_user,
+                message=cb_msg,
+                data=data_val if isinstance(data_val, str) else None,
+                chat_instance=chat_inst_val if isinstance(chat_inst_val, str) else None,
+                raw=cb_dict,
+            )
+
+    return TelegramUpdate(
+        update_id=update_id,
+        message=message,
+        raw=data,
+        callback_query=callback_query,
+    )

@@ -129,6 +129,22 @@ class JobRepositoryImpl:
         if depends_on_job_ids and job.id in depends_on_job_ids:
             raise SelfDependencyError(str(job.id))
 
+        if job.dedupe_key is not None:
+            active_dedupe_stmt = select(JobRow).where(
+                JobRow.dedupe_key == job.dedupe_key,
+                JobRow.status.in_(
+                    [
+                        JobStatus.PENDING.value,
+                        JobStatus.LEASED.value,
+                        JobStatus.RUNNING.value,
+                        JobStatus.RETRY_WAIT.value,
+                    ]
+                ),
+            )
+            active_dedupe_row = (await session.execute(active_dedupe_stmt)).scalars().first()
+            if active_dedupe_row is not None:
+                return _job_from_row(active_dedupe_row), False
+
         existing = await self.get_job_by_idempotency_key(session, job.type, job.idempotency_key)
         if existing is not None:
             _check_intent_conflict(existing, job)
@@ -266,6 +282,28 @@ class JobRepositoryImpl:
 
                 if active_for_user >= per_user_concurrency:
                     # E16: Saturated owner -> skip to next candidate so other users aren't starved!
+                    continue
+
+            if candidate.concurrency_key is not None:
+                bind = session.bind
+                dialect = getattr(bind, "dialect", None)
+                if dialect is not None and dialect.name == "postgresql":
+                    await session.execute(
+                        text("SELECT pg_advisory_xact_lock(hashtext('job_concurrency:' || :ckey))"),
+                        {"ckey": candidate.concurrency_key},
+                    )
+                active_with_concurrency_key = (
+                    await session.scalar(
+                        select(func.count())
+                        .select_from(JobRow)
+                        .where(JobRow.concurrency_key == candidate.concurrency_key)
+                        .where(JobRow.id != candidate.id)
+                        .where(JobRow.status == JobStatus.RUNNING.value)
+                        .where(JobRow.lease_until > now)
+                    )
+                    or 0
+                )
+                if active_with_concurrency_key > 0:
                     continue
 
             chosen_job = candidate

@@ -7,9 +7,10 @@ import os
 import re
 import shutil
 import uuid
+from collections.abc import AsyncGenerator, Callable
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 import httpx
 import pytest
@@ -31,9 +32,11 @@ from mybots.jobs.worker import JobWorker
 from mybots.telegram.client import TelegramBotApiClient
 from mybots.telegram.delivery import TelegramDeliveryPlanner
 from mybots.telegram.gateway import TelegramGateway
+from mybots.telegram.ingress import TelegramIngress
 from mybots.telegram.models import parse_update
+from mybots.telegram.processor import TelegramUpdateJobHandler
 from mybots.telegram.router import TelegramUpdateRouter
-from tests.integration.test_phase6_e2e import PNG, Pipeline, create_mp4_fixture
+from tests.integration.test_media_pipeline_e2e import PNG, Pipeline, create_mp4_fixture
 
 
 class FakeTelegram:
@@ -100,8 +103,16 @@ class BotPipeline(Pipeline):
         self.gateway = TelegramGateway(self.client)
         self.delivery_repository = DeliveryRepositoryImpl()
         self.router = TelegramUpdateRouter(
-            session_factory=sessions, gateway=self.gateway, download_service=self.downloads
+            session_factory=sessions,
+            gateway=self.gateway,
+            download_service=self.downloads,
+            job_service=self.job_service,
         )
+        self.ingress = TelegramIngress(sessions, self.job_service)
+        update_handlers = JobHandlerRegistry()
+        update_handlers.register(TelegramUpdateJobHandler(self.router))
+        update_handlers.freeze()
+        self.update_worker = JobWorker(sessions, self.jobs, update_handlers)
         self.delivery_reconciler = DeliveryReconciler(self.delivery_repository, self.job_service)
         registry = JobHandlerRegistry()
         registry.register(
@@ -136,8 +147,35 @@ class BotPipeline(Pipeline):
         ]
         await self.gateway.get_me()
         updates = await self.gateway.get_updates()
-        await self.router.handle(updates[0])
-        await self.router.handle(updates[0])
+        await self.ingress.accept(updates[0])
+        await self.ingress.accept(updates[0])
+        async with self.sessions() as session:
+            inbox = await session.get(TelegramUpdateRow, update_id)
+            assert inbox is not None and inbox.status == "received"
+            assert inbox.raw_payload == self.fake.updates[0]
+            jobs = (
+                (
+                    await session.execute(
+                        select(JobRow).where(
+                            JobRow.type == "telegram_update",
+                            JobRow.idempotency_key == f"telegram_update:default:{update_id}",
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            assert len(jobs) == 1
+        async with self.sessions() as session:
+            async with session.begin():
+                claimed = await self.jobs.claim_next_job(
+                    session,
+                    "telegram-update-e2e",
+                    90,
+                    allowed_job_types=["telegram_update"],
+                )
+        assert claimed is not None
+        await self.update_worker.run_job(*claimed)
         async with self.sessions() as session:
             request = (
                 await session.execute(
@@ -210,7 +248,7 @@ class BotPipeline(Pipeline):
                     queue_name=self.queue,
                 )
         assert claimed is not None
-        await self.delivery_worker._run_job(*claimed)
+        await self.delivery_worker.run_job(*claimed)
 
     async def delivery_rows(
         self, delivery_id: uuid.UUID
@@ -234,24 +272,39 @@ class BotPipeline(Pipeline):
             return delivery, list(items), job
 
 
+class BotPipelineFactory(Protocol):
+    def __call__(
+        self,
+        responder: Callable[[httpx.Request], Any],
+        fake: FakeTelegram,
+        max_upload_bytes: int = 4096,
+    ) -> BotPipeline: ...
+
+
 @pytest.fixture
-async def bot_pipeline(tmp_path: Path):
+async def bot_pipeline(tmp_path: Path) -> AsyncGenerator[BotPipelineFactory, None]:
     url = os.getenv("MYBOTS_TEST_DATABASE_URL")
     if not url:
-        pytest.fail("MYBOTS_TEST_DATABASE_URL is required for Phase 7 E2E")
+        pytest.skip("MYBOTS_TEST_DATABASE_URL is not set; skipping Telegram E2E")
     engine = create_async_engine(url)
     sessions = async_sessionmaker(engine, expire_on_commit=False)
     try:
-        yield lambda responder, fake, max_upload_bytes=4096: BotPipeline(
-            sessions, tmp_path, responder, fake, max_upload_bytes
-        )
+
+        def factory(
+            responder: Callable[[httpx.Request], Any],
+            fake: FakeTelegram,
+            max_upload_bytes: int = 4096,
+        ) -> BotPipeline:
+            return BotPipeline(sessions, tmp_path, responder, fake, max_upload_bytes)
+
+        yield factory
     finally:
         await engine.dispose()
 
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_full_image_update_download_delivery(bot_pipeline: Any) -> None:
+async def test_full_image_update_download_delivery(bot_pipeline: BotPipelineFactory) -> None:
     fake = FakeTelegram()
     app = bot_pipeline(
         lambda _req: httpx.Response(200, headers={"content-type": "image/png"}, content=PNG), fake
@@ -295,7 +348,7 @@ async def test_full_image_update_download_delivery(bot_pipeline: Any) -> None:
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_telegram_retry_and_429(bot_pipeline: Any) -> None:
+async def test_telegram_retry_and_429(bot_pipeline: BotPipelineFactory) -> None:
     fake = FakeTelegram()
     fake.failures["sendPhoto"] = [503, 429]
     app = bot_pipeline(
@@ -322,7 +375,7 @@ async def test_telegram_retry_and_429(bot_pipeline: Any) -> None:
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_telegram_403_and_upload_limit(bot_pipeline: Any) -> None:
+async def test_telegram_403_and_upload_limit(bot_pipeline: BotPipelineFactory) -> None:
     fake = FakeTelegram()
     fake.failures["sendPhoto"] = [403]
     app = bot_pipeline(
@@ -356,7 +409,7 @@ async def test_telegram_403_and_upload_limit(bot_pipeline: Any) -> None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kind,method", [("document", "sendDocument"), ("video", "sendVideo")])
 async def test_full_video_and_document(
-    bot_pipeline: Any, tmp_path: Path, kind: str, method: str
+    bot_pipeline: BotPipelineFactory, tmp_path: Path, kind: str, method: str
 ) -> None:
     if kind == "video":
         assert shutil.which("ffmpeg") and shutil.which("ffprobe")
@@ -388,7 +441,9 @@ async def test_full_video_and_document(
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_visual_collection_order_and_23_item_chunking(bot_pipeline: Any) -> None:
+async def test_visual_collection_order_and_23_item_chunking(
+    bot_pipeline: BotPipelineFactory,
+) -> None:
     fake = FakeTelegram()
 
     def respond(req: httpx.Request) -> httpx.Response:
@@ -418,7 +473,7 @@ async def test_visual_collection_order_and_23_item_chunking(bot_pipeline: Any) -
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_partial_group_retry_skips_sent_items(bot_pipeline: Any) -> None:
+async def test_partial_group_retry_skips_sent_items(bot_pipeline: BotPipelineFactory) -> None:
     fake = FakeTelegram()
     fake.failures["sendMediaGroup"] = [200, 503]
 
@@ -450,7 +505,7 @@ async def test_partial_group_retry_skips_sent_items(bot_pipeline: Any) -> None:
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_delivery_reentry_does_not_send_again(bot_pipeline: Any) -> None:
+async def test_delivery_reentry_does_not_send_again(bot_pipeline: BotPipelineFactory) -> None:
     fake = FakeTelegram()
     app = bot_pipeline(
         lambda _req: httpx.Response(200, headers={"content-type": "image/png"}, content=PNG), fake
@@ -473,7 +528,7 @@ async def test_delivery_reentry_does_not_send_again(bot_pipeline: Any) -> None:
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_three_urls_and_cancel(bot_pipeline: Any) -> None:
+async def test_three_urls_and_cancel(bot_pipeline: BotPipelineFactory) -> None:
     fake = FakeTelegram()
     app = bot_pipeline(
         lambda _req: httpx.Response(200, headers={"content-type": "image/png"}, content=PNG), fake
@@ -529,7 +584,9 @@ async def test_three_urls_and_cancel(bot_pipeline: Any) -> None:
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_retry_exhaustion_marks_delivery_and_items_failed(bot_pipeline: Any) -> None:
+async def test_retry_exhaustion_marks_delivery_and_items_failed(
+    bot_pipeline: BotPipelineFactory,
+) -> None:
     fake = FakeTelegram()
     fake.failures["sendPhoto"] = [503, 503]
     app = bot_pipeline(
@@ -551,7 +608,9 @@ async def test_retry_exhaustion_marks_delivery_and_items_failed(bot_pipeline: An
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_permanent_error_preserves_already_sent_group(bot_pipeline: Any) -> None:
+async def test_permanent_error_preserves_already_sent_group(
+    bot_pipeline: BotPipelineFactory,
+) -> None:
     fake = FakeTelegram()
     fake.failures["sendMediaGroup"] = [200, 403]
 
@@ -577,7 +636,7 @@ async def test_permanent_error_preserves_already_sent_group(bot_pipeline: Any) -
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_media_group_reentry_does_not_resend(bot_pipeline: Any) -> None:
+async def test_media_group_reentry_does_not_resend(bot_pipeline: BotPipelineFactory) -> None:
     fake = FakeTelegram()
 
     def respond(req: httpx.Request) -> httpx.Response:
@@ -608,7 +667,9 @@ async def test_media_group_reentry_does_not_resend(bot_pipeline: Any) -> None:
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_failed_download_sends_terminal_failure_response(bot_pipeline: Any) -> None:
+async def test_failed_download_sends_terminal_failure_response(
+    bot_pipeline: BotPipelineFactory,
+) -> None:
     fake = FakeTelegram()
     app = bot_pipeline(lambda _req: httpx.Response(404), fake)
     request_id = await app.accept("https://media.example/missing.png")
@@ -618,14 +679,14 @@ async def test_failed_download_sends_terminal_failure_response(bot_pipeline: Any
     await app.send_one()
     delivery, items, job = await app.delivery_rows(delivery_id)
     assert delivery.status == "sent" and job.status == "succeeded" and not items
-    assert fake.count("sendMessage") == 2  # acceptance and terminal failure response
+    assert fake.count("sendMessage") == 1
 
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_failure_response_403_is_permanent(bot_pipeline: Any) -> None:
+async def test_failure_response_403_is_permanent(bot_pipeline: BotPipelineFactory) -> None:
     fake = FakeTelegram()
-    fake.failures["sendMessage"] = [200, 403]
+    fake.failures["sendMessage"] = [403]
     app = bot_pipeline(lambda _req: httpx.Response(404), fake)
     request_id = await app.accept("https://media.example/missing.png")
     await app.download_all(request_id)
@@ -633,13 +694,13 @@ async def test_failure_response_403_is_permanent(bot_pipeline: Any) -> None:
     await app.send_one()
     delivery, _items, job = await app.delivery_rows(delivery_id)
     assert delivery.status == "failed" and job.status == "failed"
-    assert fake.count("sendMessage") == 2
+    assert fake.count("sendMessage") == 1
 
 
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_mixed_collection_preserves_valid_telegram_order(
-    bot_pipeline: Any, tmp_path: Path
+    bot_pipeline: BotPipelineFactory, tmp_path: Path
 ) -> None:
     assert shutil.which("ffmpeg") and shutil.which("ffprobe")
     video = tmp_path / "mixed.mp4"

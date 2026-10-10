@@ -26,7 +26,10 @@ class TelegramGateway:
     async def get_updates(
         self, *, offset: int | None = None, poll_timeout: int = 50
     ) -> list[TelegramUpdate]:
-        payload: dict[str, Any] = {"timeout": poll_timeout, "allowed_updates": ["message"]}
+        payload: dict[str, Any] = {
+            "timeout": poll_timeout,
+            "allowed_updates": ["message", "callback_query"],
+        }
         if offset is not None:
             payload["offset"] = offset
         result = await self._client.call("getUpdates", payload)
@@ -41,11 +44,15 @@ class TelegramGateway:
         *,
         reply_to_message_id: int | None = None,
         message_thread_id: int | None = None,
+        parse_mode: str | None = "HTML",
+        reply_markup: dict[str, Any] | None = None,
     ) -> Any:
-        return await self._client.call(
-            "sendMessage",
-            self._message_payload(chat_id, text, reply_to_message_id, message_thread_id),
-        )
+        payload = self._message_payload(chat_id, text, reply_to_message_id, message_thread_id)
+        if parse_mode:
+            payload["parse_mode"] = parse_mode
+        if reply_markup:
+            payload["reply_markup"] = json.dumps(reply_markup)
+        return await self._client.call("sendMessage", payload)
 
     async def send_chat_action(
         self, chat_id: int, action: str, *, message_thread_id: int | None = None
@@ -54,6 +61,25 @@ class TelegramGateway:
         if message_thread_id is not None:
             payload["message_thread_id"] = message_thread_id
         return await self._client.call("sendChatAction", payload)
+
+    async def delete_message(self, chat_id: int, message_id: int) -> Any:
+        return await self._client.call(
+            "deleteMessage", {"chat_id": chat_id, "message_id": message_id}
+        )
+
+    async def answer_callback_query(self, callback_query_id: str, text: str | None = None) -> Any:
+        payload: dict[str, Any] = {"callback_query_id": callback_query_id}
+        if text is not None:
+            payload["text"] = text
+        return await self._client.call("answerCallbackQuery", payload)
+
+    async def edit_message_reply_markup(
+        self, chat_id: int, message_id: int, reply_markup: dict[str, Any]
+    ) -> Any:
+        return await self._client.call(
+            "editMessageReplyMarkup",
+            {"chat_id": chat_id, "message_id": message_id, "reply_markup": reply_markup},
+        )
 
     async def get_file(self, file_id: str) -> Any:
         return await self._client.call("getFile", {"file_id": file_id})
@@ -70,9 +96,23 @@ class TelegramGateway:
         caption: str | None = None,
         reply_to_message_id: int | None = None,
         message_thread_id: int | None = None,
+        parse_mode: str | None = "HTML",
+        reply_markup: dict[str, Any] | None = None,
     ) -> Any:
+        extra: dict[str, Any] = {}
+        if parse_mode:
+            extra["parse_mode"] = parse_mode
+        if reply_markup:
+            extra["reply_markup"] = json.dumps(reply_markup)
         return await self._send_file(
-            "sendPhoto", "photo", chat_id, path, caption, reply_to_message_id, message_thread_id
+            "sendPhoto",
+            "photo",
+            chat_id,
+            path,
+            caption,
+            reply_to_message_id,
+            message_thread_id,
+            extra,
         )
 
     async def send_video(
@@ -83,9 +123,23 @@ class TelegramGateway:
         caption: str | None = None,
         reply_to_message_id: int | None = None,
         message_thread_id: int | None = None,
+        parse_mode: str | None = "HTML",
+        reply_markup: dict[str, Any] | None = None,
     ) -> Any:
+        extra: dict[str, Any] = {}
+        if parse_mode:
+            extra["parse_mode"] = parse_mode
+        if reply_markup:
+            extra["reply_markup"] = json.dumps(reply_markup)
         return await self._send_file(
-            "sendVideo", "video", chat_id, path, caption, reply_to_message_id, message_thread_id
+            "sendVideo",
+            "video",
+            chat_id,
+            path,
+            caption,
+            reply_to_message_id,
+            message_thread_id,
+            extra,
         )
 
     async def send_audio(
@@ -99,12 +153,18 @@ class TelegramGateway:
         duration: int | None = None,
         title: str | None = None,
         performer: str | None = None,
+        parse_mode: str | None = "HTML",
+        reply_markup: dict[str, Any] | None = None,
     ) -> Any:
         extra = {
             k: v
             for k, v in {"duration": duration, "title": title, "performer": performer}.items()
             if v is not None
         }
+        if parse_mode:
+            extra["parse_mode"] = parse_mode
+        if reply_markup:
+            extra["reply_markup"] = json.dumps(reply_markup)
         return await self._send_file(
             "sendAudio",
             "audio",
@@ -124,7 +184,14 @@ class TelegramGateway:
         caption: str | None = None,
         reply_to_message_id: int | None = None,
         message_thread_id: int | None = None,
+        parse_mode: str | None = "HTML",
+        reply_markup: dict[str, Any] | None = None,
     ) -> Any:
+        extra: dict[str, Any] = {}
+        if parse_mode:
+            extra["parse_mode"] = parse_mode
+        if reply_markup:
+            extra["reply_markup"] = json.dumps(reply_markup)
         return await self._send_file(
             "sendDocument",
             "document",
@@ -133,6 +200,7 @@ class TelegramGateway:
             caption,
             reply_to_message_id,
             message_thread_id,
+            extra,
         )
 
     async def send_video_note(

@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "mybots"
 version = "0.1.0"
-description = "Greenfield core for the MyBots Telegram media bot"
+description = "Production-grade Telegram media service"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
@@ -44,7 +44,7 @@ src = ["src", "tests", "migrations"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "ASYNC", "RUF"]
-ignore = ["E501"]
+ignore = ["E501", "RUF001"]
 
 [tool.ruff.format]
 quote-style = "double"
@@ -53,8 +53,7 @@ indent-style = "space"
 [tool.pyright]
 pythonVersion = "3.12"
 typeCheckingMode = "strict"
-include = ["src"]
-exclude = ["migrations"]
+include = ["src", "tests", "migrations"]
 reportMissingTypeStubs = false
 venvPath = "."
 venv = ".venv"

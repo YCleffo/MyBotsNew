@@ -7,6 +7,7 @@ from logging.config import fileConfig
 from alembic import context
 from sqlalchemy import pool
 from sqlalchemy import text as sa_text
+from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import async_engine_from_config
 
 from mybots.config import load_settings
@@ -37,7 +38,7 @@ def run_migrations_offline() -> None:
         context.run_migrations()
 
 
-def do_run_migrations(connection) -> None:  # type intentionally owned by Alembic
+def do_run_migrations(connection: Connection) -> None:
     connection.execute(
         sa_text(
             "CREATE TABLE IF NOT EXISTS alembic_version (version_num varchar(128) NOT NULL PRIMARY KEY)"

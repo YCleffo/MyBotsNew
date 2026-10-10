@@ -26,13 +26,19 @@ class TelegramUpdateRepository:
 
     async def accept(self, session: AsyncSession, bot_key: str, update: TelegramUpdate) -> bool:
         message = update.message
+        callback = update.raw.get("callback_query")
         statement = (
             insert(TelegramUpdateRow)
             .values(
                 update_id=update.update_id,
                 chat_id=message.chat.id if message else None,
                 message_id=message.message_id if message else None,
-                update_type="message" if message else "unsupported",
+                update_type="message"
+                if message
+                else "callback_query"
+                if isinstance(callback, dict)
+                else "unsupported",
+                raw_payload=update.raw,
                 received_at=_now(),
                 status="received",
             )

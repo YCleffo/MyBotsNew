@@ -1,1 +1,1 @@
-"""Reserved greenfield package boundary."""
+"""MyBots user access and identity services."""

@@ -56,6 +56,8 @@ class JobService:
         max_attempts: int = 5,
         available_at: datetime | None = None,
         depends_on_job_ids: Sequence[UUID] | None = None,
+        concurrency_key: str | None = None,
+        dedupe_key: str | None = None,
     ) -> tuple[Job, bool]:
         """Enqueue a job with bounded JSON payload and database idempotency.
 
@@ -85,6 +87,8 @@ class JobService:
             parent_job_id=parent_job_id,
             payload_version=payload_version,
             payload=payload,
+            concurrency_key=concurrency_key,
+            dedupe_key=dedupe_key,
             max_attempts=max_attempts,
             timeout_seconds=timeout_seconds,
             available_at=available_at or _now(),

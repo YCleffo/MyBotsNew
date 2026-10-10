@@ -1,4 +1,4 @@
-"""Pure parsing of the limited Phase 7 command grammar."""
+"""Pure parsing of Telegram bot command grammar."""
 
 from __future__ import annotations
 

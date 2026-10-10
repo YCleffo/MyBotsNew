@@ -1,1 +1,1 @@
-"""Reserved greenfield package boundary."""
+"""MyBots storage and file services."""

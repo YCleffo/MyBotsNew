@@ -1,1 +1,1 @@
-"""Reserved greenfield package boundary."""
+"""MyBots delivery and reconciliation service."""

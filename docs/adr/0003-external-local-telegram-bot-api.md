@@ -6,4 +6,4 @@ The user's existing `telegram-bot-api.exe` stays outside the MyBots Docker image
 
 For first migration of an existing bot from Telegram cloud Bot API to the local server, perform Telegram `logOut` as an explicit one-time setup action. Never call it on every app startup.
 
-Phase 1 delivery uses multipart upload instead of assuming Windows and Docker share identical file paths.
+Delivery uses multipart upload instead of assuming Windows and Docker share identical file paths.

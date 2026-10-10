@@ -6,23 +6,9 @@ This module must NOT import any domain or application code.
 
 from __future__ import annotations
 
-from datetime import datetime
-from typing import ClassVar
-
-from sqlalchemy import DateTime
-from sqlalchemy.orm import DeclarativeBase
-
-
-class Base(DeclarativeBase):
-    """Common base for all MyBots ORM models."""
-
-    type_annotation_map: ClassVar[dict[type[datetime], DateTime]] = {
-        datetime: DateTime(timezone=True),
-    }
-
-
-from mybots.db.models.auth import WebAppSessionRow  # noqa: E402
-from mybots.db.models.core import (  # noqa: E402
+from mybots.db.models.auth import WebAppSessionRow
+from mybots.db.models.base import Base
+from mybots.db.models.core import (
     PermissionRow,
     RolePermissionRow,
     RoleRow,
@@ -32,25 +18,29 @@ from mybots.db.models.core import (  # noqa: E402
     UserRow,
     UserSettingsRow,
 )
-from mybots.db.models.delivery import DeliveryItemRow, DeliveryRow  # noqa: E402
-from mybots.db.models.downloads import (  # noqa: E402
+from mybots.db.models.delivery import DeliveryItemRow, DeliveryRow
+from mybots.db.models.downloads import (
     DownloadRequestItemRow,
     DownloadRequestRow,
 )
-from mybots.db.models.jobs import (  # noqa: E402
+from mybots.db.models.jobs import (
     JobAttemptRow,
     JobDependencyRow,
     JobRow,
 )
-from mybots.db.models.media import (  # noqa: E402
+from mybots.db.models.media import (
     MediaAssetRow,
     MediaCollectionItemRow,
     MediaCollectionRow,
     MediaItemRow,
     MediaOriginRow,
 )
-from mybots.db.models.sources import SourceRow  # noqa: E402
-from mybots.db.models.telegram import TelegramPollingStateRow, TelegramUpdateRow  # noqa: E402
+from mybots.db.models.sources import SourceAuthProfileRow, SourceRow
+from mybots.db.models.telegram import (
+    TelegramActionTokenRow,
+    TelegramPollingStateRow,
+    TelegramUpdateRow,
+)
 
 __all__ = [
     "Base",
@@ -69,7 +59,9 @@ __all__ = [
     "PermissionRow",
     "RolePermissionRow",
     "RoleRow",
+    "SourceAuthProfileRow",
     "SourceRow",
+    "TelegramActionTokenRow",
     "TelegramChatRow",
     "TelegramIdentityRow",
     "TelegramPollingStateRow",

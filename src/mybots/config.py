@@ -187,6 +187,18 @@ class WebAppSettings(_Settings):
         return self
 
 
+class SourceAuthSettings(_Settings):
+    model_config = SettingsConfigDict(env_prefix="SOURCE_AUTH_", env_file=".env", extra="ignore")
+
+    cookie_root: Path = Path("runtime/cookies")
+    rescan_seconds: int = Field(default=30, ge=1, le=3600)
+    max_profiles_per_source: int = Field(default=50, ge=1, le=500)
+    max_cookie_file_bytes: int = Field(default=256 * 1024, ge=128, le=10 * 1024 * 1024)
+    profile_max_concurrency: int = Field(default=1, ge=1, le=16)
+    default_cooldown_seconds: int = Field(default=300, ge=5, le=86400)
+    max_cooldown_seconds: int = Field(default=3600, ge=60, le=604800)
+
+
 class AppSettings:
     def __init__(
         self,
@@ -198,6 +210,7 @@ class AppSettings:
         downloads: DownloadsSettings | None = None,
         youtube: YoutubeSettings | None = None,
         webapp: WebAppSettings | None = None,
+        source_auth: SourceAuthSettings | None = None,
     ) -> None:
         self.runtime = runtime or RuntimeSettings()
         self.postgres = postgres or PostgresSettings()
@@ -207,6 +220,7 @@ class AppSettings:
         self.downloads = downloads or DownloadsSettings()
         self.youtube = youtube or YoutubeSettings()
         self.webapp = webapp or WebAppSettings()
+        self.source_auth = source_auth or SourceAuthSettings()
 
         self._validate_cross_field_invariants()
 

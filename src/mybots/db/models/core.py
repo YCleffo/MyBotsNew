@@ -17,7 +17,7 @@ from sqlalchemy.dialects.postgresql import ENUM as PG_ENUM
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
-from mybots.db.models import Base
+from mybots.db.models.base import Base
 
 core_user_status_enum = PG_ENUM(
     "active",

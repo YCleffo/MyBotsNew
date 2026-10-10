@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
 if TYPE_CHECKING:
+    from mybots.sources.access.models import AuthProfileRef
     from mybots.sources.fetch import FetchSpec
 
 
@@ -68,6 +69,7 @@ class MediaVariant:
     size_bytes: int | None = None
     language: str | None = None
     kind: str = "video"
+    asset_role: str = "original"
     fetch_spec: FetchSpec | None = None
     metadata: dict[str, Any] = field(default_factory=_empty_dict)
 
@@ -98,6 +100,7 @@ class ResolvedContent:
     items: list[ResolvedItem] = field(default_factory=_empty_items)
     collection_kind: str = "gallery"
     max_total_bytes: int | None = None
+    auth_profile: AuthProfileRef | None = None
 
     def __post_init__(self) -> None:
         if self.content_type not in {"single", "collection"}:
@@ -123,24 +126,22 @@ class SourceMetadata:
 
 @dataclass(frozen=True, slots=True)
 class DownloadContext:
-    """Input context passed to ``SourceAdapter.download``.
+    """Input context passed to ``SourceAdapter.resolve``.
 
-    Contains only primitive, JSON-serializable values.
-    No DB sessions, no aiogram objects.
+    Contains only primitive values.
+    No DB sessions, no external transport objects.
     """
 
     request_item_id: UUID
     original_url: str
     normalized_url: str
     action: str
+    preferred_auth_profile_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
 class DownloadResult:
-    """Minimal result returned by an adapter download call.
-
-    Phase 6 will fill in media storage details.
-    """
+    """Minimal result returned by an adapter download call."""
 
     success: bool
     storage_key: str | None = None

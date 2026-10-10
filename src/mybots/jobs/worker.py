@@ -66,6 +66,30 @@ class JobWorker:
         self._active_tasks: set[asyncio.Task[None]] = set()
         self._semaphore = asyncio.Semaphore(max_concurrency)
 
+    @property
+    def worker_id(self) -> str:
+        return self._worker_id
+
+    @property
+    def handler_registry(self) -> JobHandlerRegistry:
+        return self._registry
+
+    @property
+    def repository(self) -> JobRepository:
+        return self._repo
+
+    async def acquire_slot(self) -> None:
+        """Acquire a concurrency slot for this worker."""
+        await self._semaphore.acquire()
+
+    def release_slot(self) -> None:
+        """Release an acquired concurrency slot."""
+        self._semaphore.release()
+
+    def is_saturated(self) -> bool:
+        """True when all worker concurrency slots are occupied."""
+        return self._semaphore.locked()
+
     async def start(self) -> None:
         """Start the worker claim loop."""
         if self._running:
@@ -157,6 +181,10 @@ class JobWorker:
             await self._run_job(job, attempt)
         finally:
             self._semaphore.release()
+
+    async def run_job(self, job: Job, attempt: JobAttempt) -> None:
+        """Execute a single claimed job directly (useful for testing and deterministic dispatch)."""
+        await self._run_job(job, attempt)
 
     async def _run_job(self, job: Job, attempt: JobAttempt) -> None:
         lease_token = attempt.lease_token

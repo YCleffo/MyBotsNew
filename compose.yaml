@@ -26,6 +26,7 @@ x-app-environment: &app-environment
   TELEGRAM_BOT_API_LOCAL_MODE: ${TELEGRAM_BOT_API_LOCAL_MODE:-true}
   TELEGRAM_POLL_TIMEOUT_SECONDS: ${TELEGRAM_POLL_TIMEOUT_SECONDS:-50}
   TELEGRAM_REQUEST_TIMEOUT_SECONDS: ${TELEGRAM_REQUEST_TIMEOUT_SECONDS:-120}
+  SOURCE_AUTH_COOKIE_ROOT: ${SOURCE_AUTH_COOKIE_ROOT:-/run/mybots/cookies}
 
 services:
   postgres:
@@ -68,6 +69,7 @@ services:
       - "host.docker.internal:host-gateway"
     volumes:
       - ./data:/data
+      - ./runtime/cookies:/run/mybots/cookies:ro
     depends_on:
       postgres:
         condition: service_healthy

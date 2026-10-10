@@ -122,6 +122,9 @@ class TelegramDeliveryPlanner:
     def _single_method(self, asset: TelegramDeliveryAsset) -> DeliveryMethod:
         if self._requires_document(asset):
             return "document"
-        return {"image": "photo", "video": "video", "audio": "audio"}.get(
-            asset.media_kind, "document"
-        )  # type: ignore[return-value]
+        mapping: dict[str, DeliveryMethod] = {
+            "image": "photo",
+            "video": "video",
+            "audio": "audio",
+        }
+        return mapping.get(asset.media_kind, "document")

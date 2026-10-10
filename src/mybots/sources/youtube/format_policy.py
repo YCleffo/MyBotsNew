@@ -81,13 +81,16 @@ class YouTubeFormatPolicy:
                     and str(video.get("vcodec", "")).startswith("avc1")
                     and (sound is None or sound.get("ext") == "m4a")
                 )
+                # Resolution is the primary quality axis (prevents downranking higher resolutions).
+                # At the same resolution, direct HTTPS is preferred over HLS (m3u8),
+                # followed by Telegram container compatibility (H264/MP4) and bitrate (tbr).
                 score = (
-                    int(compatible),
+                    int(video.get("height") or 0),
                     int(
                         video.get("protocol") == "https"
                         and (sound is None or sound.get("protocol") == "https")
                     ),
-                    int(video.get("height") or 0),
+                    int(compatible),
                     int(video.get("tbr") or 0),
                     -video_size - sound_size,
                 )

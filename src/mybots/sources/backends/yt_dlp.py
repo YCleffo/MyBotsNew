@@ -13,44 +13,51 @@ import tempfile
 from collections.abc import AsyncGenerator, AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
-from mybots.core.errors import PermanentJobError, RetryableJobError
+from mybots.core.errors import PermanentJobError
 from mybots.sources.fetch import FetchSpec
 from mybots.storage.http import StreamResponse
 
+if TYPE_CHECKING:
+    from mybots.sources.access.pool import CookieProfileRegistry
 
-def _classified_failure(stderr: bytes) -> Exception:
-    message = stderr.decode("utf-8", errors="replace").lower()
-    if any(term in message for term in ("po token", "po-token", "pot required")):
-        return PermanentJobError("YouTube format requires a token", "youtube_token_required")
-    if any(
-        term in message for term in ("sign in", "login", "cookies", "private video", "members-only")
-    ):
-        return PermanentJobError("YouTube authentication is required", "youtube_auth_required")
-    if any(
-        term in message
-        for term in (
-            "timed out",
-            "connection",
-            "http error 403",
-            "http error 429",
-            "http error 5",
-        )
-    ):
-        return RetryableJobError("YouTube is temporarily unavailable", "youtube_temporary_error")
-    if any(
-        term in message
-        for term in ("unavailable", "deleted", "geo-restricted", "not available in your country")
-    ):
-        return PermanentJobError("YouTube video is unavailable", "youtube_unavailable")
-    if any(
-        term in message for term in ("requested format is not available", "no video formats found")
-    ):
-        return PermanentJobError(
-            "YouTube media format is unavailable", "youtube_format_unavailable"
-        )
-    return RetryableJobError("YouTube acquisition failed temporarily", "youtube_temporary_error")
+
+class YtDlpError(Exception):
+    """Base error for yt-dlp backend execution."""
+
+
+class YtDlpExecutionError(YtDlpError):
+    """Raised when yt-dlp returns a non-zero exit code with captured stderr."""
+
+    def __init__(self, message: str, returncode: int, stderr: str) -> None:
+        super().__init__(message)
+        self.returncode = returncode
+        self.stderr = stderr
+
+
+class YtDlpTimeoutError(YtDlpError):
+    """Raised when a yt-dlp subprocess exceeds the configured timeout."""
+
+    def __init__(self, timeout_seconds: int) -> None:
+        super().__init__(f"yt-dlp operation timed out after {timeout_seconds} seconds")
+        self.timeout_seconds = timeout_seconds
+
+
+class YtDlpOutputLimitError(YtDlpError):
+    """Raised when stdout/stderr streams exceed configured buffer limits."""
+
+    def __init__(self, limit_bytes: int) -> None:
+        super().__init__(f"yt-dlp output exceeded limit of {limit_bytes} bytes")
+        self.limit_bytes = limit_bytes
+
+
+class YtDlpAssetTooLargeError(YtDlpError):
+    """Raised when downloading files exceed the disk size bound."""
+
+    def __init__(self, max_bytes: int) -> None:
+        super().__init__(f"yt-dlp downloaded asset footprint exceeded {max_bytes} bytes")
+        self.max_bytes = max_bytes
 
 
 class YtDlpRunner:
@@ -97,6 +104,7 @@ class YtDlpRunner:
         max_stdout: int,
         output_dir: Path | None = None,
         max_bytes: int | None = None,
+        cookies_file: Path | None = None,
     ) -> bytes:
         command = [
             self.python,
@@ -108,8 +116,9 @@ class YtDlpRunner:
             "--js-runtimes",
             self.js_runtime,
         ]
-        if self.cookies_file is not None:
-            command += ["--cookies", str(self.cookies_file)]
+        effective_cookies = cookies_file or self.cookies_file
+        if effective_cookies is not None:
+            command += ["--cookies", str(effective_cookies)]
         command += args
         kwargs: dict[str, Any] = (
             {"creationflags": 0x00000200} if os.name == "nt" else {"start_new_session": True}
@@ -129,9 +138,7 @@ class YtDlpRunner:
             while chunk := await stream.read(65536):
                 size += len(chunk)
                 if size > limit:
-                    raise PermanentJobError(
-                        "yt-dlp output exceeded its limit", "youtube_output_limit"
-                    )
+                    raise YtDlpOutputLimitError(limit)
                 chunks.append(chunk)
             return b"".join(chunks)
 
@@ -148,7 +155,7 @@ class YtDlpRunner:
                 # A merged video briefly coexists with its video and audio inputs.
                 # Bound each file and the combined temporary footprint separately.
                 if any(size > max_bytes for size in file_sizes) or sum(file_sizes) > max_bytes * 3:
-                    raise PermanentJobError("YouTube asset is too large", "youtube_asset_too_large")
+                    raise YtDlpAssetTooLargeError(max_bytes)
                 await asyncio.sleep(0.1)
 
         try:
@@ -162,10 +169,15 @@ class YtDlpRunner:
                 timeout=timeout_seconds,
             )
             if process.returncode:
-                raise _classified_failure(stderr)
+                err_text = stderr.decode("utf-8", errors="replace")
+                raise YtDlpExecutionError(
+                    f"yt-dlp failed with exit code {process.returncode}",
+                    process.returncode,
+                    err_text,
+                )
             return stdout
         except TimeoutError as exc:
-            raise RetryableJobError("YouTube operation timed out", "youtube_timeout") from exc
+            raise YtDlpTimeoutError(timeout_seconds) from exc
         finally:
             termination = asyncio.create_task(self._terminate(process))
             try:
@@ -174,7 +186,13 @@ class YtDlpRunner:
                 await termination
                 raise
 
-    async def extract(self, url: str, *, playlist_end: int | None = None) -> dict[str, Any]:
+    async def extract(
+        self,
+        url: str,
+        *,
+        playlist_end: int | None = None,
+        cookies_file: Path | None = None,
+    ) -> dict[str, Any]:
         args = ["--dump-single-json", "--skip-download"]
         if playlist_end is None:
             args.append("--no-playlist")
@@ -187,13 +205,14 @@ class YtDlpRunner:
                 timeout_seconds=self.metadata_timeout,
                 max_stdout=8 * 1024 * 1024,
                 output_dir=Path(directory),
+                cookies_file=cookies_file,
             )
         try:
             parsed = json.loads(output)
         except (json.JSONDecodeError, UnicodeDecodeError) as exc:
-            raise PermanentJobError("Invalid YouTube metadata", "youtube_metadata_invalid") from exc
+            raise YtDlpExecutionError("Invalid metadata JSON", 1, str(exc)) from exc
         if not isinstance(parsed, dict):
-            raise PermanentJobError("Invalid YouTube metadata", "youtube_metadata_invalid")
+            raise YtDlpExecutionError("Invalid metadata JSON object", 1, "")
         return cast(dict[str, Any], parsed)
 
     async def download(
@@ -204,17 +223,18 @@ class YtDlpRunner:
         output_dir: Path,
         max_bytes: int,
         format_selector: str | None = None,
+        cookies_file: Path | None = None,
     ) -> Path:
         formats = {
             "video": "bestvideo[vcodec^=avc1][ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/bestvideo+bestaudio/best",
             "audio": "bestaudio[ext=m4a]/bestaudio",
         }
         if mode not in {*formats, "thumbnail"}:
-            raise PermanentJobError("Unsupported acquisition mode", "youtube_action_unsupported")
+            raise YtDlpExecutionError(f"Unsupported acquisition mode {mode}", 1, "")
         if format_selector is not None and not all(
             re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", part) for part in format_selector.split("+")
         ):
-            raise PermanentJobError("Invalid format selection", "youtube_fetch_invalid")
+            raise YtDlpExecutionError("Invalid format selector", 1, "")
         args = ["--no-playlist", "--output", str(output_dir / "media.%(ext)s")]
         if mode == "thumbnail":
             args += ["--skip-download", "--write-thumbnail", "--convert-thumbnails", "jpg"]
@@ -229,6 +249,7 @@ class YtDlpRunner:
             max_stdout=131072,
             output_dir=output_dir,
             max_bytes=max_bytes,
+            cookies_file=cookies_file,
         )
 
         def find_files() -> list[Path]:
@@ -240,33 +261,49 @@ class YtDlpRunner:
 
         files = await asyncio.to_thread(find_files)
         if len(files) != 1:
-            raise PermanentJobError(
-                "YouTube produced no single media asset", "youtube_format_unavailable"
-            )
+            raise YtDlpExecutionError("yt-dlp produced no single media asset", 1, "")
         if files[0].stat().st_size > max_bytes:
-            raise PermanentJobError("YouTube asset is too large", "youtube_asset_too_large")
+            raise YtDlpAssetTooLargeError(max_bytes)
         return files[0]
 
 
 class YtDlpFetchBackend:
     key = "yt_dlp"
 
-    def __init__(self, runner: YtDlpRunner) -> None:
+    def __init__(
+        self,
+        runner: YtDlpRunner,
+        cookie_registry: CookieProfileRegistry | None = None,
+    ) -> None:
         self.runner = runner
+        self.cookie_registry = cookie_registry
 
     @asynccontextmanager
     async def stream(self, spec: FetchSpec) -> AsyncGenerator[StreamResponse]:
         mode = spec.metadata.get("acquisition_mode")
         if mode not in {"video", "audio", "thumbnail"} or spec.max_bytes is None:
             raise PermanentJobError("Invalid yt-dlp fetch specification", "youtube_fetch_invalid")
+
         with tempfile.TemporaryDirectory(prefix="mybots-ytdlp-media-") as directory:
-            path = await self.runner.download(
-                spec.locator,
-                mode=mode,
-                output_dir=Path(directory),
-                max_bytes=spec.max_bytes,
-                format_selector=spec.metadata.get("format_selector"),
-            )
+            # If spec carries an auth profile and registry is available, lease it
+            if spec.auth_profile is not None and self.cookie_registry is not None:
+                async with self.cookie_registry.lease_profile(spec.auth_profile) as temp_cookies:
+                    path = await self.runner.download(
+                        spec.locator,
+                        mode=mode,
+                        output_dir=Path(directory),
+                        max_bytes=spec.max_bytes,
+                        format_selector=spec.metadata.get("format_selector"),
+                        cookies_file=temp_cookies,
+                    )
+            else:
+                path = await self.runner.download(
+                    spec.locator,
+                    mode=mode,
+                    output_dir=Path(directory),
+                    max_bytes=spec.max_bytes,
+                    format_selector=spec.metadata.get("format_selector"),
+                )
 
             async def chunks() -> AsyncIterator[bytes]:
                 with path.open("rb") as file:

@@ -1,1 +1,1 @@
-"""Reserved greenfield package boundary."""
+"""MyBots HTTP API module."""

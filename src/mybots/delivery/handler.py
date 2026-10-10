@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import Any, NoReturn
+from typing import NoReturn, cast
 from uuid import UUID
 
 from sqlalchemy import select
@@ -20,6 +20,26 @@ from mybots.telegram.delivery import (
 )
 from mybots.telegram.errors import TelegramApiError, TelegramTransportError
 from mybots.telegram.gateway import TelegramGateway
+
+
+def _extract_actions_markup(payload: Mapping[str, object]) -> dict[str, object] | None:
+    raw = payload.get("actions")
+    if not isinstance(raw, list):
+        return None
+    raw_list = cast(list[object], raw)
+    buttons: list[dict[str, str]] = []
+    for elem in raw_list:
+        if isinstance(elem, dict):
+            elem_map = cast(dict[str, object], elem)
+            token = elem_map.get("token")
+            text = elem_map.get("text")
+            if token is not None:
+                token_str = str(token)
+                text_str = str(text) if text is not None else ""
+                buttons.append({"text": text_str, "callback_data": f"act:{token_str}"})
+    if buttons:
+        return {"inline_keyboard": [buttons]}
+    return None
 
 
 class DeliveryJobHandler:
@@ -41,7 +61,9 @@ class DeliveryJobHandler:
             planner,
         )
 
-    async def execute(self, context: JobExecutionContext, payload: Mapping[str, Any]) -> JobResult:
+    async def execute(
+        self, context: JobExecutionContext, payload: Mapping[str, object]
+    ) -> JobResult:
         delivery_id = UUID(str(payload["delivery_id"]))
         context.raise_if_cancelled()
         async with self.sessions() as session:
@@ -61,7 +83,7 @@ class DeliveryJobHandler:
             try:
                 await self.gateway.send_message(
                     chat_id,
-                    "Не удалось загрузить содержимое ссылки.",  # noqa: RUF001
+                    "Не удалось загрузить содержимое ссылки.",
                     reply_to_message_id=delivery.reply_to_message_id,
                     message_thread_id=delivery.message_thread_id,
                 )
@@ -86,13 +108,7 @@ class DeliveryJobHandler:
             TelegramDeliveryAsset(
                 str(asset.id),
                 index,
-                (
-                    "audio"
-                    if asset.variant_key == "youtube_audio"
-                    else "image"
-                    if asset.variant_key == "youtube_thumbnail"
-                    else item.kind
-                ),
+                asset.media_kind,
                 asset.mime_type,
                 asset.filename,
                 asset.size_bytes,
@@ -115,16 +131,16 @@ class DeliveryJobHandler:
                     raise PermanentJobError("Available asset file is missing", "asset_file_missing")
                 reply = delivery.reply_to_message_id if first else None
                 first = False
+                reply_markup = _extract_actions_markup(payload)
+
                 if batch.method == "media_group":
                     media = [
                         {
-                            "type": "photo"
-                            if asset.variant_key == "youtube_thumbnail" or item.kind == "image"
-                            else "video",
+                            "type": "photo" if asset.media_kind == "image" else "video",
                             "media": f"attach://file{i}",
                             **({"caption": di.caption} if i == 0 and di.caption else {}),
                         }
-                        for i, (di, asset, item) in enumerate(selected)
+                        for i, (di, asset, _item) in enumerate(selected)
                     ]
                     responses = await self.gateway.send_media_group(
                         chat_id,
@@ -135,22 +151,28 @@ class DeliveryJobHandler:
                     )
                     for (di, _asset, _item), response in zip(selected, responses, strict=True):
                         await self._sent(delivery_id, di.asset_id, response)
+                    if reply_markup is not None:
+                        await self.gateway.send_message(
+                            chat_id,
+                            "Действия с результатом:",
+                            reply_markup=reply_markup,
+                            message_thread_id=delivery.message_thread_id,
+                        )
                 else:
                     di, _asset, media_item = selected[0]
-                    kwargs = {
+                    kwargs: dict[str, object] = {
                         "caption": di.caption,
                         "reply_to_message_id": reply,
                         "message_thread_id": delivery.message_thread_id,
                     }
+                    if reply_markup is not None:
+                        kwargs["reply_markup"] = reply_markup
                     if batch.method == "audio":
-                        kwargs.update(
-                            duration=batch.assets[0].duration_seconds,
-                            title=media_item.title,
-                            performer=media_item.author_name,
-                        )
-                    response = await getattr(self.gateway, f"send_{batch.method}")(
-                        chat_id, paths[0], **kwargs
-                    )
+                        kwargs["duration"] = batch.assets[0].duration_seconds
+                        kwargs["title"] = media_item.title
+                        kwargs["performer"] = media_item.author_name
+                    method = getattr(self.gateway, f"send_{batch.method}")
+                    response: dict[str, object] = await method(chat_id, paths[0], **kwargs)
                     await self._sent(delivery_id, di.asset_id, response)
             if payload.get("partial"):
                 await self.gateway.send_message(
@@ -169,7 +191,7 @@ class DeliveryJobHandler:
         except TelegramPlanningError as exc:
             raise PermanentJobError(str(exc), exc.code) from exc
 
-    async def _sent(self, delivery_id: UUID, asset_id: UUID, response: dict[str, Any]) -> None:
+    async def _sent(self, delivery_id: UUID, asset_id: UUID, response: dict[str, object]) -> None:
         async with self.sessions() as session:
             async with session.begin():
                 await self.repository.mark_item_sent(session, delivery_id, asset_id, response)

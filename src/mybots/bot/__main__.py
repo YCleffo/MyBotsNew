@@ -6,8 +6,8 @@ import signal
 from mybots.bootstrap import Runtime
 from mybots.telegram.client import TelegramBotApiClient
 from mybots.telegram.gateway import TelegramGateway
+from mybots.telegram.ingress import TelegramIngress
 from mybots.telegram.polling import TelegramPollingService
-from mybots.telegram.router import TelegramUpdateRouter
 
 
 async def run() -> None:
@@ -23,16 +23,11 @@ async def run() -> None:
             timeout_seconds=runtime.settings.telegram.request_timeout_seconds,
         )
     )
-    router = TelegramUpdateRouter(
-        session_factory=runtime.session_factory,
-        gateway=gateway,
-        download_service=runtime.download_service,
-        delivery_service=runtime.delivery_service,
-    )
+    ingress = TelegramIngress(runtime.session_factory, runtime.job_service)
     poller = TelegramPollingService(
         gateway,
-        router.handle,
-        initial_offset=await router.initial_offset(),
+        ingress.accept,
+        initial_offset=await ingress.initial_offset(),
         timeout_seconds=runtime.settings.telegram.poll_timeout_seconds,
     )
     try:

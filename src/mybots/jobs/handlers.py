@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import Any, Protocol
+from typing import Protocol
 
 from mybots.jobs.errors import DuplicateHandlerError, UnknownJobTypeError
 from mybots.jobs.models import JobExecutionContext, JobResult
@@ -17,7 +17,9 @@ class JobHandler(Protocol):
         """The canonical string identifying this job type (e.g. 'download')."""
         ...
 
-    async def execute(self, context: JobExecutionContext, payload: Mapping[str, Any]) -> JobResult:
+    async def execute(
+        self, context: JobExecutionContext, payload: Mapping[str, object]
+    ) -> JobResult:
         """Execute the job with bounded context.
 
         Must raise ``CancelledJobError`` if cancellation is detected,
