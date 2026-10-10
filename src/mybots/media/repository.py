@@ -267,7 +267,7 @@ class MediaRepository:
         media_item_id: UUID,
         variant_key: str,
         storage_key: str,
-        filename: str,
+        asset_role: str,
         kind: str,
         media_kind: str,
     ) -> MediaAssetRow:
@@ -278,10 +278,11 @@ class MediaRepository:
                 media_item_id=media_item_id,
                 kind=kind,
                 media_kind=media_kind,
+                asset_role=asset_role,
                 state="creating",
                 variant_key=variant_key,
                 storage_key=storage_key,
-                filename=filename,
+                filename=variant_key,
                 ffprobe={},
                 created_at=now(),
             )

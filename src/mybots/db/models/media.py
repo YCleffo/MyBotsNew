@@ -119,6 +119,7 @@ class MediaAssetRow(Base):
     )
     kind: Mapped[str] = mapped_column(media_asset_kind_enum, nullable=False)
     media_kind: Mapped[str] = mapped_column(String(16), nullable=False)
+    asset_role: Mapped[str] = mapped_column(String(32), nullable=False, default="original")
     state: Mapped[str] = mapped_column(media_asset_state_enum, nullable=False, default="creating")
     variant_key: Mapped[str] = mapped_column(String(128), nullable=False)
     storage_key: Mapped[str] = mapped_column(String(512), nullable=False)

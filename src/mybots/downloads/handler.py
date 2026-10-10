@@ -269,7 +269,7 @@ class DownloadJobHandler:
                             media_item_id,
                             variant.fetch_spec.variant_key,
                             key,
-                            "asset",
+                            variant.asset_role,
                             variant.asset_role,
                             variant.kind,
                         )
