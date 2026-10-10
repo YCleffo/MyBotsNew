@@ -26,6 +26,7 @@ class FetchSpec:
     headers: dict[str, str] = field(default_factory=_empty_headers)
     expires_at: datetime | None = None
     metadata: dict[str, Any] = field(default_factory=_empty_metadata)
+    max_bytes: int | None = None
 
 
 class FetchBackend(Protocol):
@@ -64,4 +65,4 @@ class SafeHttpFetchBackend:
         self.client = client
 
     def stream(self, spec: FetchSpec) -> AbstractAsyncContextManager[StreamResponse]:
-        return self.client.fetch_stream(spec.locator)
+        return self.client.fetch_stream(spec.locator, max_bytes=spec.max_bytes)

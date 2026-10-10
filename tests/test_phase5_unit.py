@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+from math import isclose
 from typing import Any
 
 import pytest
@@ -31,7 +33,7 @@ class DummyJobHandler:
     def job_type(self) -> str:
         return self._type
 
-    async def execute(self, context: JobExecutionContext, payload: dict[str, Any]) -> JobResult:
+    async def execute(self, context: JobExecutionContext, payload: Mapping[str, Any]) -> JobResult:
         return JobResult(success=True, data={"processed": True})
 
 
@@ -85,8 +87,8 @@ def test_calculate_retry_delay_jitter_range() -> None:
         random_fn=lambda: 0.0,
     )
 
-    assert d_high == pytest.approx(12.5)
-    assert d_low == pytest.approx(7.5)
+    assert isclose(d_high, 12.5)
+    assert isclose(d_low, 7.5)
 
 
 # ─── Handler Registry Tests ──────────────────────────────────────────────────

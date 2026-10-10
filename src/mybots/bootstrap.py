@@ -37,9 +37,11 @@ from mybots.logging import configure_logging
 from mybots.media.probe import MediaProbe
 from mybots.media.repository import MediaRepository
 from mybots.media.service import MediaService
+from mybots.sources.backends.yt_dlp import YtDlpFetchBackend, YtDlpRunner
 from mybots.sources.fetch import FetchBackendRegistry, SafeHttpFetchBackend
 from mybots.sources.generic_web import GenericWebAdapter
 from mybots.sources.registry import SourceRegistry
+from mybots.sources.youtube.adapter import YouTubeAdapter
 from mybots.storage.http import SafeHttpClient
 from mybots.storage.service import StorageService
 from mybots.telegram.client import TelegramBotApiClient
@@ -90,18 +92,27 @@ class Runtime:
                 max_bytes=settings.downloads.generic_web_max_asset_bytes
             )
             source_registry = SourceRegistry()
+            yt_dlp_runner = YtDlpRunner(
+                metadata_timeout=settings.youtube.metadata_timeout_seconds,
+                download_timeout=settings.youtube.download_timeout_seconds,
+                cookies_file=settings.youtube.cookies_file,
+                js_runtime=settings.youtube.js_runtime,
+            )
+            source_registry.register(YouTubeAdapter(yt_dlp_runner, settings.youtube))
             source_registry.register(
                 GenericWebAdapter(
                     max_items=settings.downloads.generic_web_max_resolved_items,
                     http_client=safe_http_client,
                     max_html_bytes=settings.downloads.generic_web_max_html_bytes,
                     max_asset_bytes=settings.downloads.generic_web_max_asset_bytes,
+                    max_total_bytes=settings.downloads.generic_web_max_total_bytes_per_item,
                 )
             )
             source_registry.freeze()
 
             fetch_backend_registry = FetchBackendRegistry()
             fetch_backend_registry.register(SafeHttpFetchBackend(safe_http_client))
+            fetch_backend_registry.register(YtDlpFetchBackend(yt_dlp_runner))
             fetch_backend_registry.freeze()
 
             media_service = MediaService(MediaRepository())

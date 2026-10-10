@@ -32,7 +32,8 @@ class MediaService:
                 session,
                 request_item_id=request_item_id,
                 source_id=source_id,
-                kind="gallery",
+                kind=content.collection_kind,
+                external_id=content.external_id,
                 canonical_url=content.canonical_url,
                 title=content.title,
                 description=content.description,
@@ -48,15 +49,15 @@ class MediaService:
                 source_id=source_id,
                 external_id=item.external_id,
                 kind=item.media_kind,
-                canonical_url=content.canonical_url
-                if len(content.items) == 1
-                else str(item.metadata.get("url", content.canonical_url)),
+                canonical_url=str(item.metadata.get("url", content.canonical_url)),
                 title=item.title,
-                description=None,
+                description=content.description if content.content_type == "single" else None,
                 author=content.author,
                 metadata=item.metadata,
                 original=content.canonical_url,
                 normalized=content.canonical_url,
+                duration_ms=item.duration_ms,
+                published_at=content.published_at if content.content_type == "single" else None,
             )
             if collection:
                 await self.repository.link_collection_item(

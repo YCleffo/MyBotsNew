@@ -45,8 +45,8 @@ async def test_runtime_registries_are_frozen_and_capability_filtered(
     monkeypatch.setattr(JobWorker, "start", no_background_start)
     runtime = await Runtime.create()
     try:
-        assert runtime.source_registry.registered_keys == frozenset({"generic_web"})
-        assert runtime.fetch_backend_registry.registered_keys == frozenset({"safe_http"})
+        assert runtime.source_registry.registered_keys == frozenset({"youtube", "generic_web"})
+        assert runtime.fetch_backend_registry.registered_keys == frozenset({"safe_http", "yt_dlp"})
         assert runtime.job_worker._registry.registered_types == (
             frozenset({"download", "delivery"}) if telegram_enabled else frozenset({"download"})
         )

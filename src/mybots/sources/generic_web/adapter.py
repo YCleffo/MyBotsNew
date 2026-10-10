@@ -119,12 +119,16 @@ class GenericWebAdapter:
     http_client: SafeHttpClient | None = None
     max_html_bytes: int = 2 * 1024 * 1024
     max_asset_bytes: int = 100 * 1024 * 1024
+    max_total_bytes: int | None = None
 
     def _variant(self, url: str, kind: str) -> MediaVariant:
         return MediaVariant(
             kind=kind,
             fetch_spec=FetchSpec(
-                backend_key="safe_http", locator=url, variant_key=f"source-{kind}"
+                backend_key="safe_http",
+                locator=url,
+                variant_key=f"source-{kind}",
+                max_bytes=self.max_asset_bytes,
             ),
         )
 
@@ -183,6 +187,7 @@ class GenericWebAdapter:
                         1, None, kind, variants=[self._variant(context.normalized_url, kind)]
                     )
                 ],
+                max_total_bytes=self.max_total_bytes,
             )
         if body is None:
             raise ValueError("HTML body is required for page resolution")
@@ -211,4 +216,5 @@ class GenericWebAdapter:
             None,
             "collection" if len(items) > 1 else "single",
             items=items,
+            max_total_bytes=self.max_total_bytes,
         )

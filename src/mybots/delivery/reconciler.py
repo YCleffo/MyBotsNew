@@ -42,6 +42,7 @@ class DeliveryReconciler:
                         MediaItemRow,
                         DownloadRequestItemRow.position,
                         MediaOriginRow.resolved_position,
+                        DownloadRequestItemRow.action,
                     )
                     .join(MediaItemRow, MediaItemRow.id == MediaAssetRow.media_item_id)
                     .join(MediaOriginRow, MediaOriginRow.media_item_id == MediaItemRow.id)
@@ -56,6 +57,19 @@ class DeliveryReconciler:
                     .order_by(DownloadRequestItemRow.position, MediaOriginRow.resolved_position)
                 )
             ).all()
+            assets = [
+                row
+                for row in assets
+                if not row[0].variant_key.startswith("youtube_")
+                or row[0].variant_key
+                == (
+                    "youtube_audio"
+                    if row[4] == "audio"
+                    else "youtube_thumbnail"
+                    if row[4] == "image"
+                    else "youtube_video"
+                )
+            ]
             if request_status in {"failed", "partially_completed"} and not assets:
                 job, _ = await self.jobs.enqueue(
                     session,
@@ -74,7 +88,9 @@ class DeliveryReconciler:
                 continue
             populated = [
                 (asset.id, index, (item.title or "")[:900] or None)
-                for index, (asset, item, _request_pos, _resolved_pos) in enumerate(assets, 1)
+                for index, (asset, item, _request_pos, _resolved_pos, _action) in enumerate(
+                    assets, 1
+                )
             ]
             await self.repository.populate_items(session, delivery.id, populated)
             job, _ = await self.jobs.enqueue(
@@ -89,8 +105,16 @@ class DeliveryReconciler:
                 owner_user_id=delivery.user_id,
                 request_id=delivery.download_request_id,
             )
+            first_asset = assets[0][0]
+            first_kind = (
+                "audio"
+                if first_asset.variant_key == "youtube_audio"
+                else "image"
+                if first_asset.variant_key == "youtube_thumbnail"
+                else assets[0][1].kind
+            )
             single_kind = {"image": "photo", "video": "video", "audio": "audio"}.get(
-                assets[0][1].kind, "document"
+                first_kind, "document"
             )
             await self.repository.set_planned(
                 session, delivery.id, "media_group" if len(assets) > 1 else single_kind

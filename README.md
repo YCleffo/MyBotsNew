@@ -124,11 +124,31 @@ $env:MYBOTS_TEST_DATABASE_URL = "postgresql+asyncpg://mybots_test:password@127.0
 .\scripts\test-phase7.ps1
 ```
 
+For the Phase 8 offline gate, install Node.js 22+ and run:
+
+```powershell
+.\scripts\test-phase8.ps1
+```
+
+For the real YouTube gate, point to a second disposable PostgreSQL database:
+
+```powershell
+$env:MYBOTS_LIVE_TEST_DATABASE_URL = "postgresql+asyncpg://mybots_test:password@127.0.0.1:55433/mybots_live_test"
+$env:MYBOTS_YOUTUBE_LIVE_TEST_URL = "https://www.youtube.com/watch?v=jNQXAC9IVRw"
+.\scripts\test-phase8.ps1 -Live
+```
+
+Add `-TelegramLive` and `MYBOTS_TELEGRAM_LIVE_CHAT_ID` to send real video, audio,
+thumbnail, Shorts and a playlist to that chat through the local Bot API server.
+The live probe requires YouTube and Telegram access. The Docker image includes
+Node.js for yt-dlp's YouTube challenge solver.
+
 Use a disposable PostgreSQL database whose name contains `test` or `release`. The
 release script runs Alembic through head, migration/schema checks, Phase 6 and 7
 integration/E2E tests, Ruff, Pyright, and `git diff --check`. It requires FFmpeg and
-ffprobe. E2E tests use local HTTP fixtures and a fake Bot API, never public media or
-Telegram endpoints. The suite does not touch the database configured by `POSTGRES_*`.
+ffprobe. The mandatory E2E suite uses local HTTP fixtures and an isolated Bot API
+endpoint; optional live tests use public YouTube and Telegram. The suite does not
+touch the database configured by `POSTGRES_*`.
 
 ## Important boundaries
 
@@ -139,10 +159,11 @@ Telegram endpoints. The suite does not touch the database configured by `POSTGRE
 - No source adapter may own Telegram delivery or FFmpeg policy.
 - `mirror`, `gallery`, and `api` packages are reserved module boundaries, not current features.
 
-## Next phase
+## Current phase
 
-Phase 8 is the YouTube Adapter. It must reuse the existing Media Core and Telegram
-delivery pipeline. The Phase 6 and 7 release gate must pass before feature work begins.
+Phase 8 adds YouTube video, Shorts, audio, thumbnail and playlist resolution through
+the existing Media Core. Its release gate passed on disposable databases on
+2026-10-10; see `docs/PHASE8_RELEASE.md`. Community Posts are planned for Phase 8.1.
 
 ## Windows telegram-bot-api path note
 

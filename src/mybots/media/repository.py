@@ -39,6 +39,8 @@ class MediaRepository:
         metadata: dict[str, object],
         original: str,
         normalized: str,
+        duration_ms: int | None = None,
+        published_at: datetime | None = None,
     ) -> MediaItemRow:
         """Atomically return the item authoritative for a resolved position.
 
@@ -60,21 +62,53 @@ class MediaRepository:
         if origin is not None:
             return await session.get_one(MediaItemRow, origin.media_item_id)
 
-        item = MediaItemRow(
-            id=new_id(),
-            source_id=source_id,
-            external_id=external_id,
-            kind=kind,
-            canonical_url=canonical_url,
-            title=title,
-            description=description,
-            author_name=author,
-            metadata_=metadata,
-            created_at=now(),
-            updated_at=now(),
-        )
-        session.add(item)
-        await session.flush()
+        if source_id is not None and external_id is not None:
+            stmt = (
+                insert(MediaItemRow)
+                .values(
+                    id=new_id(),
+                    source_id=source_id,
+                    external_id=external_id,
+                    kind=kind,
+                    canonical_url=canonical_url,
+                    title=title,
+                    description=description,
+                    author_name=author,
+                    metadata_=metadata,
+                    duration_ms=duration_ms,
+                    published_at=published_at,
+                    created_at=now(),
+                    updated_at=now(),
+                )
+                .on_conflict_do_nothing(index_elements=["source_id", "external_id"])
+            )
+            await session.execute(stmt)
+            item = (
+                await session.execute(
+                    select(MediaItemRow).where(
+                        MediaItemRow.source_id == source_id,
+                        MediaItemRow.external_id == external_id,
+                    )
+                )
+            ).scalar_one()
+        else:
+            item = MediaItemRow(
+                id=new_id(),
+                source_id=source_id,
+                external_id=external_id,
+                kind=kind,
+                canonical_url=canonical_url,
+                title=title,
+                description=description,
+                author_name=author,
+                metadata_=metadata,
+                duration_ms=duration_ms,
+                published_at=published_at,
+                created_at=now(),
+                updated_at=now(),
+            )
+            session.add(item)
+            await session.flush()
         await self.persist_origin(
             session,
             media_item_id=item.id,
@@ -131,6 +165,7 @@ class MediaRepository:
         request_item_id: UUID,
         source_id: UUID | None,
         kind: str,
+        external_id: str | None = None,
         canonical_url: str,
         title: str | None,
         description: str | None,
@@ -144,6 +179,7 @@ class MediaRepository:
                 request_item_id=request_item_id,
                 source_id=source_id,
                 kind=kind,
+                external_id=external_id,
                 canonical_url=canonical_url,
                 title=title,
                 description=description,
@@ -295,5 +331,14 @@ class MediaRepository:
 
     async def mark_asset_failed(self, session: AsyncSession, asset_id: UUID) -> None:
         await session.execute(
-            update(MediaAssetRow).where(MediaAssetRow.id == asset_id).values(state="failed")
+            update(MediaAssetRow)
+            .where(MediaAssetRow.id == asset_id, MediaAssetRow.state == "creating")
+            .values(state="failed")
+        )
+
+    async def mark_asset_creating(self, session: AsyncSession, asset_id: UUID) -> None:
+        await session.execute(
+            update(MediaAssetRow)
+            .where(MediaAssetRow.id == asset_id)
+            .values(state="creating", size_bytes=None, available_at=None)
         )

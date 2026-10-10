@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import pytest
-from pydantic import ValidationError
+from pydantic import SecretStr, ValidationError
 
 from mybots.config import (
     AppSettings,
@@ -17,32 +17,32 @@ from mybots.config import (
 
 def test_jobs_lease_heartbeat_ratio():
     # Valid: heartbeat (20) <= lease (60) // 2 (30)
-    jobs = JobsSettings(lease_seconds=60, heartbeat_seconds=20)
+    jobs = JobsSettings.model_validate({"lease_seconds": 60, "heartbeat_seconds": 20})
     assert jobs.lease_seconds == 60
 
     # Invalid: heartbeat (40) > lease (60) // 2 (30)
     with pytest.raises(ValidationError, match=r"heartbeat_seconds.*lease_seconds"):
-        JobsSettings(lease_seconds=60, heartbeat_seconds=40)
+        JobsSettings.model_validate({"lease_seconds": 60, "heartbeat_seconds": 40})
 
 
 def test_jobs_per_user_concurrency():
     # Valid: per_user (2) <= max (4)
-    jobs = JobsSettings(max_concurrency=4, per_user_concurrency=2)
+    jobs = JobsSettings.model_validate({"max_concurrency": 4, "per_user_concurrency": 2})
     assert jobs.per_user_concurrency == 2
 
     # Invalid: per_user (5) > max (4)
     with pytest.raises(ValidationError, match=r"per_user_concurrency.*max_concurrency"):
-        JobsSettings(max_concurrency=4, per_user_concurrency=5)
+        JobsSettings.model_validate({"max_concurrency": 4, "per_user_concurrency": 5})
 
 
 def test_jobs_worker_id_max_length():
     # Valid
-    jobs = JobsSettings(worker_id="valid-worker-123")
+    jobs = JobsSettings.model_validate({"worker_id": "valid-worker-123"})
     assert jobs.worker_id == "valid-worker-123"
 
     # Too long (> 128 chars)
     with pytest.raises(ValidationError):
-        JobsSettings(worker_id="a" * 129)
+        JobsSettings.model_validate({"worker_id": "a" * 129})
 
 
 def test_telegram_base_url_no_userinfo():
@@ -59,7 +59,7 @@ def test_production_rejects_default_postgres_password():
     with pytest.raises(ValueError, match="Default development PostgreSQL password"):
         AppSettings(
             runtime=RuntimeSettings(env="production"),
-            postgres=PostgresSettings(password="mybots_dev_change_me"),
+            postgres=PostgresSettings(password=SecretStr("mybots_dev_change_me")),
         )
 
 

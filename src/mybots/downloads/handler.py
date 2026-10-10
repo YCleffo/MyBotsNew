@@ -93,6 +93,15 @@ class DownloadJobHandler:
         raw = await self.media_probe.probe(file_path)
         return normalize_ffprobe(raw, mime_type)
 
+    def _asset_file_is_valid(self, asset: MediaAssetRow) -> bool:
+        if asset.state != "available" or asset.size_bytes is None:
+            return False
+        try:
+            path = self.storage.resolve_path(asset.storage_key)
+            return path.is_file() and path.stat().st_size == asset.size_bytes
+        except OSError:
+            return False
+
     async def execute(self, context: JobExecutionContext, payload: Mapping[str, Any]) -> JobResult:
         item_id = UUID(str(payload["request_item_id"]))
         context.raise_if_cancelled()
@@ -134,6 +143,9 @@ class DownloadJobHandler:
 
         reservations: list[tuple[FetchSpec, str, UUID, str]] = []
         consumed_bytes = 0
+        total_limit = resolved.max_total_bytes
+        if total_limit is None:
+            total_limit = self.max_total_bytes_per_item
         # TX 2: persist graph and asset reservations only.
         async with self.sessions() as session:
             async with session.begin():
@@ -152,7 +164,17 @@ class DownloadJobHandler:
                     .scalars()
                     .all()
                 )
-                consumed_bytes = sum(asset.size_bytes or 0 for asset in available_assets)
+                requested_keys = {
+                    variant.fetch_spec.variant_key
+                    for resolved_item in resolved.items
+                    for variant in resolved_item.variants
+                    if variant.fetch_spec is not None
+                }
+                consumed_bytes = sum(
+                    asset.size_bytes or 0
+                    for asset in available_assets
+                    if asset.variant_key in requested_keys and self._asset_file_is_valid(asset)
+                )
                 if action != DownloadAction.METADATA_ONLY.value:
                     for resolved_item, media_item_id in zip(
                         resolved.items, graph.media_item_ids, strict=True
@@ -169,27 +191,33 @@ class DownloadJobHandler:
                             variant.fetch_spec.variant_key,
                             key,
                             "asset",
-                            "original",
+                            (
+                                "audio"
+                                if variant.kind == "audio"
+                                else "thumbnail"
+                                if variant.kind == "image" and resolved.source == "youtube"
+                                else "original"
+                            ),
                         )
-                        if asset.state != "available":
+                        valid_available = self._asset_file_is_valid(asset)
+                        if not valid_available:
+                            if asset.state == "available":
+                                await self.media.repository.mark_asset_creating(session, asset.id)
                             reservations.append((variant.fetch_spec, key, asset.id, variant.kind))
 
         # Fetch/store is outside DB; every asset finalization is a short TX.
-        for spec, storage_key, asset_id, kind in reservations:
+        for index, (spec, storage_key, asset_id, kind) in enumerate(reservations):
             try:
                 context.raise_if_cancelled()
-                if (
-                    self.max_total_bytes_per_item is not None
-                    and consumed_bytes >= self.max_total_bytes_per_item
-                ):
-                    self._check_collection_budget(consumed_bytes + 1)
+                if total_limit is not None and consumed_bytes >= total_limit:
+                    self._check_collection_budget(consumed_bytes + 1, total_limit)
                 final_path = self.storage.resolve_path(storage_key)
                 if final_path.is_file():
                     import hashlib
 
                     digest = hashlib.sha256(final_path.read_bytes()).hexdigest()
                     size_bytes = final_path.stat().st_size
-                    self._check_collection_budget(consumed_bytes + size_bytes)
+                    self._check_collection_budget(consumed_bytes + size_bytes, total_limit)
                     inspection = await self._inspect(final_path, kind, None)
                 else:
                     async with self.fetch_backends.require(spec.backend_key).stream(
@@ -198,12 +226,17 @@ class DownloadJobHandler:
 
                         async def cancellable_chunks(
                             budget_start: int = consumed_bytes,
+                            asset_limit: int | None = spec.max_bytes,
                         ) -> AsyncIterator[bytes]:
                             incoming = 0
                             async for chunk in response.chunks:
                                 context.raise_if_cancelled()
                                 incoming += len(chunk)
-                                self._check_collection_budget(budget_start + incoming)
+                                if asset_limit is not None and incoming > asset_limit:
+                                    raise PermanentJobError(
+                                        "Asset exceeds size limit", "asset_size_limit_exceeded"
+                                    )
+                                self._check_collection_budget(budget_start + incoming, total_limit)
                                 yield chunk
 
                         stored = await self.storage.write_async_stream(
@@ -229,7 +262,8 @@ class DownloadJobHandler:
                 if isinstance(mapped, PermanentJobError):
                     async with self.sessions() as session:
                         async with session.begin():
-                            await self.media.repository.mark_asset_failed(session, asset_id)
+                            for _spec, _key, remaining_id, _kind in reservations[index:]:
+                                await self.media.repository.mark_asset_failed(session, remaining_id)
                 raise mapped from exc
 
         # TX final: DownloadRequestService recomputes the parent aggregate.
@@ -240,8 +274,10 @@ class DownloadJobHandler:
                 )
         return JobResult(True, {"request_item_id": str(item_id)})
 
-    def _check_collection_budget(self, total: int) -> None:
-        if self.max_total_bytes_per_item is not None and total > self.max_total_bytes_per_item:
+    def _check_collection_budget(self, total: int, limit: int | None = None) -> None:
+        if limit is None:
+            limit = self.max_total_bytes_per_item
+        if limit is not None and total > limit:
             raise PermanentJobError(
                 "Collection exceeds configured total size limit", "collection_size_limit_exceeded"
             )

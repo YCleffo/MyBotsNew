@@ -16,8 +16,9 @@ dependencies = [
   "httpcore>=1,<2",
   "pydantic>=2.10,<3",
   "pydantic-settings>=2.7,<3",
-  "SQLAlchemy>=2.0.36,<3",
+  "SQLAlchemy[asyncio]>=2.0.36,<3",
   "structlog>=24.4,<26",
+  "yt-dlp[default]==2026.8.19",
 ]
 
 [project.optional-dependencies]
@@ -64,4 +65,5 @@ asyncio_mode = "auto"
 testpaths = ["tests"]
 markers = [
   "integration: requires a real PostgreSQL database",
+  "live: optional public YouTube smoke test",
 ]

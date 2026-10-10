@@ -96,6 +96,8 @@ class ResolvedContent:
     published_at: datetime | None = None
     metadata: dict[str, Any] = field(default_factory=_empty_dict)
     items: list[ResolvedItem] = field(default_factory=_empty_items)
+    collection_kind: str = "gallery"
+    max_total_bytes: int | None = None
 
     def __post_init__(self) -> None:
         if self.content_type not in {"single", "collection"}:

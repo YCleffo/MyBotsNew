@@ -24,6 +24,7 @@ E2E gates must not be silently skipped.
 It also requires ffmpeg and ffprobe and runs Alembic through head before DB tests.
 The release run passed Ruff, Pyright and `git diff --check`.
 
-The next planned feature phase is Phase 8 — YouTube Adapter. It must reuse the existing
-Media Core and Telegram delivery pipeline without introducing another queue or delivery
-architecture.
+Phase 8 YouTube integration passed its disposable-database release gate on
+2026-10-10. It uses the existing Media Core and Telegram delivery pipeline,
+with `yt_dlp` as a source acquisition backend. See `docs/PHASE8_RELEASE.md` for
+the verified results and deployment boundary. Community Posts are Phase 8.1.

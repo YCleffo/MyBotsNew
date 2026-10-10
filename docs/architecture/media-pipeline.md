@@ -17,3 +17,26 @@ The Docker image contains FFmpeg and ffprobe. Phase 6 E2E uses a generated local
 fixture and asserts persisted ffprobe evidence.
 
 GPU support is opt-in via `compose.gpu.yaml`. Absence of NVIDIA hardware must not make the base application unusable.
+
+## YouTube source path
+
+```text
+DownloadRequest -> YouTubeAdapter -> YtDlpRunner metadata -> FetchSpec
+                -> existing download job -> yt_dlp or safe_http backend
+                -> existing StorageService -> image/ffprobe inspection
+                -> MediaAsset AVAILABLE -> DeliveryReconciler -> Telegram delivery
+```
+
+`FetchSpec.max_bytes` and `ResolvedContent.max_total_bytes` carry source-specific
+limits into the common handler. Video and audio are acquired by yt-dlp into an
+isolated bounded directory and then streamed into existing storage. Thumbnails
+use the same yt-dlp acquisition backend. Metadata-only requests create the
+media graph without binary assets.
+
+For media identity, the repository checks the request origin first, then the
+canonical `(source_id, external_id)` item, then inserts. Different requests keep
+their own origins while reusing an available asset with the same variant key.
+Collections persist the adapter's semantic kind, including `playlist`.
+
+The installed yt-dlp is replaceable source infrastructure. It is not a second
+queue, storage system, or delivery architecture.

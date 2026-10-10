@@ -22,10 +22,10 @@ TEST_BOT_TOKEN = "123456789:ABCdefGHIjklMNOpqrSTUvwxYZ_test_token"
 
 def create_signed_init_data(
     bot_token: str = TEST_BOT_TOKEN,
-    user_dict: dict | None = None,
+    user_dict: dict[str, str | int | bool] | None = None,
     auth_date: int | None = None,
     tamper_sig: bool = False,
-    extra_params: dict | None = None,
+    extra_params: dict[str, str] | None = None,
 ) -> str:
     if user_dict is None:
         user_dict = {

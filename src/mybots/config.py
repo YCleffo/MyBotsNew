@@ -117,6 +117,27 @@ class DownloadsSettings(_Settings):
     generic_web_max_total_bytes_per_item: int = Field(default=200 * 1024 * 1024, ge=1024)
 
 
+class YoutubeSettings(_Settings):
+    model_config = SettingsConfigDict(env_prefix="YOUTUBE_", env_file=".env", extra="ignore")
+
+    enabled: bool = True
+    metadata_timeout_seconds: int = Field(default=60, ge=5, le=600)
+    download_timeout_seconds: int = Field(default=3600, ge=30, le=14400)
+    max_asset_bytes: int = Field(default=1_900_000_000, ge=1024, le=10_000_000_000)
+    max_total_bytes_per_item: int = Field(default=2_000_000_000, ge=1024, le=20_000_000_000)
+    max_playlist_items: int = Field(default=50, ge=1, le=500)
+    cookies_file: Path | None = None
+    js_runtime: Literal["node", "deno"] = "node"
+
+    @model_validator(mode="after")
+    def validate_limits(self) -> YoutubeSettings:
+        if self.max_total_bytes_per_item < self.max_asset_bytes:
+            raise ValueError("YOUTUBE_MAX_TOTAL_BYTES_PER_ITEM must cover one asset")
+        if self.cookies_file is not None and not self.cookies_file.is_file():
+            raise ValueError("YOUTUBE_COOKIES_FILE must reference an existing file")
+        return self
+
+
 class WebAppSettings(_Settings):
     model_config = SettingsConfigDict(env_prefix="WEBAPP_", env_file=".env", extra="ignore")
 
@@ -175,6 +196,7 @@ class AppSettings:
         media: MediaSettings | None = None,
         jobs: JobsSettings | None = None,
         downloads: DownloadsSettings | None = None,
+        youtube: YoutubeSettings | None = None,
         webapp: WebAppSettings | None = None,
     ) -> None:
         self.runtime = runtime or RuntimeSettings()
@@ -183,6 +205,7 @@ class AppSettings:
         self.media = media or MediaSettings()
         self.jobs = jobs or JobsSettings()
         self.downloads = downloads or DownloadsSettings()
+        self.youtube = youtube or YoutubeSettings()
         self.webapp = webapp or WebAppSettings()
 
         self._validate_cross_field_invariants()

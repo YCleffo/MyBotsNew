@@ -86,7 +86,13 @@ class DeliveryJobHandler:
             TelegramDeliveryAsset(
                 str(asset.id),
                 index,
-                item.kind,
+                (
+                    "audio"
+                    if asset.variant_key == "youtube_audio"
+                    else "image"
+                    if asset.variant_key == "youtube_thumbnail"
+                    else item.kind
+                ),
                 asset.mime_type,
                 asset.filename,
                 asset.size_bytes,
@@ -112,11 +118,13 @@ class DeliveryJobHandler:
                 if batch.method == "media_group":
                     media = [
                         {
-                            "type": "photo" if item.kind == "image" else "video",
+                            "type": "photo"
+                            if asset.variant_key == "youtube_thumbnail" or item.kind == "image"
+                            else "video",
                             "media": f"attach://file{i}",
                             **({"caption": di.caption} if i == 0 and di.caption else {}),
                         }
-                        for i, (di, _asset, item) in enumerate(selected)
+                        for i, (di, asset, item) in enumerate(selected)
                     ]
                     responses = await self.gateway.send_media_group(
                         chat_id,

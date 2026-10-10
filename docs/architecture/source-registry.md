@@ -23,3 +23,20 @@ The `SourceRegistry` maintains the registry of media source adapters in Python c
 4. **Security & Configuration**:
    - `sources.sources.public_config` contains public capabilities and configuration only.
    - Credentials, cookies, and OAuth tokens are never stored in `public_config`.
+
+## YouTube registration
+
+Migration `0012_youtube_source` seeds `youtube` at sort order 100, before Generic Web
+at 10000. Bootstrap registers `YouTubeAdapter` before `GenericWebAdapter` and
+registers `YtDlpFetchBackend` as `yt_dlp`. All registries are frozen afterward.
+
+The adapter accepts only the supported YouTube host and path forms, and normalizes
+video and playlist identity without network access. A watch URL with `list=` is a
+single video. An explicit `/playlist?list=` is a collection. Community Posts and
+active live recording remain outside Phase 8.
+
+`YtDlpRunner` is reusable subprocess infrastructure. YouTube URL meaning, action
+mapping, and collection semantics remain in `YouTubeAdapter`. The runner uses the
+installed pinned `yt-dlp`, ignores user config, bounds process output and temporary
+disk use, and terminates its process tree on timeout or cancellation. Cookies are
+read only from `YOUTUBE_COOKIES_FILE` in process settings.

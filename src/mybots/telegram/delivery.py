@@ -61,9 +61,10 @@ class TelegramDeliveryPlanner:
 
         batches: list[TelegramDeliveryBatch] = []
         compatible: list[TelegramDeliveryAsset] = []
+        compatible_bytes = 0
 
         def flush_compatible() -> None:
-            nonlocal compatible
+            nonlocal compatible, compatible_bytes
             if len(compatible) == 1:
                 batches.append(
                     TelegramDeliveryBatch(self._single_method(compatible[0]), tuple(compatible))
@@ -78,10 +79,21 @@ class TelegramDeliveryPlanner:
                     else:
                         batches.append(TelegramDeliveryBatch("media_group", tuple(chunk)))
             compatible = []
+            compatible_bytes = 0
 
         for asset in ordered:
             if self._is_visual(asset):
+                size = asset.size_bytes or 0
+                if compatible and (
+                    len(compatible) == 10
+                    or (
+                        self._max_upload_bytes is not None
+                        and compatible_bytes + size > self._max_upload_bytes
+                    )
+                ):
+                    flush_compatible()
                 compatible.append(asset)
+                compatible_bytes += size
             else:
                 flush_compatible()
                 batches.append(TelegramDeliveryBatch(self._single_method(asset), (asset,)))
@@ -103,6 +115,8 @@ class TelegramDeliveryPlanner:
             return mime not in {"image/jpeg", "image/png", "image/webp"}
         if asset.media_kind == "video":
             return mime not in {"video/mp4", "video/quicktime", "video/webm"}
+        if asset.media_kind == "audio":
+            return mime not in {"audio/mpeg", "audio/mp4", "audio/x-m4a", "audio/aac"}
         return False
 
     def _single_method(self, asset: TelegramDeliveryAsset) -> DeliveryMethod:

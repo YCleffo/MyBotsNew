@@ -33,6 +33,8 @@ from mybots.sources.models import (
     DownloadContext,
     DownloadResult,
     NormalizedSource,
+    ResolvedContent,
+    ResolvedItem,
     Source,
     SourceMetadata,
 )
@@ -51,6 +53,15 @@ class DummyAdapter:
 
     async def normalize(self, url: str) -> NormalizedSource:
         return NormalizedSource(normalized_url=url.strip().lower(), adapter_key=self.key)
+
+    async def resolve(self, context: DownloadContext) -> ResolvedContent:
+        return ResolvedContent(
+            source=self.key,
+            canonical_url=context.normalized_url,
+            external_id=None,
+            content_type="single",
+            items=[ResolvedItem(position=1, external_id=None, media_kind="video")],
+        )
 
     async def probe(self, context: Any) -> SourceMetadata:
         return SourceMetadata(title=f"Probed by {self.key}")

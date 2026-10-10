@@ -1,7 +1,9 @@
+import pytest
+
 from mybots.config import AppSettings
 
 
-def test_default_settings_are_constructible(monkeypatch) -> None:
+def test_default_settings_are_constructible(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("POSTGRES_PASSWORD", raising=False)
     monkeypatch.delenv("POSTGRES_PORT", raising=False)
     monkeypatch.delenv("POSTGRES_HOST", raising=False)

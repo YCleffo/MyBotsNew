@@ -1,4 +1,8 @@
+FROM node:24.19.0-bookworm-slim AS node-runtime
+
 FROM ubuntu:24.04
+
+COPY --from=node-runtime /usr/local/bin/node /usr/local/bin/node
 
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONDONTWRITEBYTECODE=1 \
@@ -29,6 +33,7 @@ COPY alembic.ini ./
 COPY migrations ./migrations
 
 RUN pip install --no-cache-dir . \
+    && node --version \
     && ffmpeg -hide_banner -version \
     && ffprobe -hide_banner -version \
     && (ffmpeg -hide_banner -encoders 2>/dev/null | grep -q 'h264_nvenc' \
