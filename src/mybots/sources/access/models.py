@@ -5,6 +5,7 @@ from __future__ import annotations
 import enum
 from dataclasses import dataclass
 from datetime import datetime
+from uuid import UUID
 
 
 class SourceAuthPolicy(enum.StrEnum):
@@ -24,6 +25,15 @@ class AuthProfileRef:
 
     source_key: str
     profile_id: str
+
+
+class FailureScope(enum.StrEnum):
+    """Scope of failure impact: whether it affects content, a profile, a source, or transport."""
+
+    CONTENT = "content"
+    PROFILE = "profile"
+    SOURCE = "source"
+    TRANSPORT = "transport"
 
 
 class SourceAccessFailureKind(enum.StrEnum):
@@ -46,13 +56,14 @@ class SourceAccessFailureKind(enum.StrEnum):
 
 
 class SourceAccessFailure(Exception):
-    """Structured exception carrying a classified failure kind and retry semantics."""
+    """Structured exception carrying a classified failure kind, scope, and retry semantics."""
 
     def __init__(
         self,
         kind: SourceAccessFailureKind,
         message: str,
         *,
+        scope: FailureScope = FailureScope.PROFILE,
         retryable: bool = False,
         source_key: str | None = None,
         profile_id: str | None = None,
@@ -60,6 +71,7 @@ class SourceAccessFailure(Exception):
     ) -> None:
         super().__init__(message)
         self.kind = kind
+        self.scope = scope
         self.message = message
         self.retryable = retryable
         self.source_key = source_key
@@ -93,3 +105,7 @@ class AuthProfileHealth:
     last_failure_code: str | None = None
     cooldown_until: datetime | None = None
     last_seen_at: datetime | None = None
+    material_revision: str | None = None
+    lease_owner: str | None = None
+    lease_token: UUID | None = None
+    lease_until: datetime | None = None

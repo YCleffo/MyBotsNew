@@ -5,7 +5,6 @@ from __future__ import annotations
 import uuid
 from collections.abc import Collection, Sequence
 from datetime import UTC, datetime, timedelta
-from typing import Any
 
 from sqlalchemy import func, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -14,6 +13,7 @@ from sqlalchemy.orm import aliased
 
 from mybots.core.errors import IdempotencyConflictError
 from mybots.core.ids import new_id
+from mybots.core.types import JSONObject
 from mybots.db.models.jobs import JobAttemptRow, JobDependencyRow, JobRow
 from mybots.jobs.errors import (
     SelfDependencyError,
@@ -130,6 +130,9 @@ class JobRepositoryImpl:
             raise SelfDependencyError(str(job.id))
 
         if job.dedupe_key is not None:
+            await session.execute(
+                select(func.pg_advisory_xact_lock(func.hashtext(f"job_dedupe:{job.dedupe_key}")))
+            )
             active_dedupe_stmt = select(JobRow).where(
                 JobRow.dedupe_key == job.dedupe_key,
                 JobRow.status.in_(
@@ -187,7 +190,10 @@ class JobRepositoryImpl:
 
         if inserted_id is None:
             existing = await self.get_job_by_idempotency_key(session, job.type, job.idempotency_key)
-            assert existing is not None
+            if existing is None:
+                raise RuntimeError(
+                    f"Concurrent conflict for job {job.id} but existing row not found"
+                )
             _check_intent_conflict(existing, job)
             return existing, False
 
@@ -376,7 +382,7 @@ class JobRepositoryImpl:
         session: AsyncSession,
         job_id: uuid.UUID,
         lease_token: str,
-        result_data: dict[str, Any] | None = None,
+        result_data: JSONObject | None = None,
     ) -> None:
         now = _now()
         res = await session.execute(
@@ -431,8 +437,7 @@ class JobRepositoryImpl:
             and job.cancel_requested_at is None
         )
 
-        if can_retry:
-            assert retry_delay_seconds is not None
+        if can_retry and retry_delay_seconds is not None:
             available_at = now + timedelta(seconds=retry_delay_seconds)
             job.status = JobStatus.RETRY_WAIT.value
             job.available_at = available_at

@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any, cast
 
 from mybots.telegram.client import TelegramBotApiClient
+from mybots.telegram.errors import TelegramApiError
 from mybots.telegram.models import TelegramUpdate, TelegramUser, parse_update, parse_user
 
 
@@ -20,7 +21,8 @@ class TelegramGateway:
 
     async def get_me(self) -> TelegramUser:
         result = await self._client.call("getMe")
-        assert isinstance(result, dict)
+        if not isinstance(result, dict):
+            raise TelegramApiError(500, "Invalid getMe response payload")
         return parse_user(cast(dict[str, Any], result))
 
     async def get_updates(
@@ -175,6 +177,14 @@ class TelegramGateway:
             message_thread_id,
             extra,
         )
+
+    async def send_audio_by_file_id(
+        self, chat_id: int, file_id: str, *, reply_to_message_id: int | None = None
+    ) -> Any:
+        payload = self._message_payload(chat_id, None, reply_to_message_id, None)
+        payload.pop("text", None)
+        payload["audio"] = file_id
+        return await self._client.call("sendAudio", payload)
 
     async def send_document(
         self,

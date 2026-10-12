@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import uuid
 from datetime import UTC, datetime
-from typing import Any
 
 from sqlalchemy import func, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -129,7 +128,8 @@ class DownloadRepositoryImpl:
             )
             if existing is not None:
                 agg = await self.get_aggregate(session, existing.id)
-                assert agg is not None
+                if agg is None:
+                    raise RuntimeError(f"Download request aggregate {existing.id} not found")
                 return agg.request, agg.items, False
 
         # 2. Fast path: check telegram_update_id if provided
@@ -137,7 +137,8 @@ class DownloadRepositoryImpl:
             existing = await self.get_by_telegram_update_id(session, request.telegram_update_id)
             if existing is not None:
                 agg = await self.get_aggregate(session, existing.id)
-                assert agg is not None
+                if agg is None:
+                    raise RuntimeError(f"Download request aggregate {existing.id} not found")
                 return agg.request, agg.items, False
 
         # 3. Attempt insert
@@ -186,7 +187,8 @@ class DownloadRepositoryImpl:
 
             if existing is not None:
                 agg = await self.get_aggregate(session, existing.id)
-                assert agg is not None
+                if agg is None:
+                    raise RuntimeError(f"Download request aggregate {existing.id} not found")
                 return agg.request, agg.items, False
 
         # Insert items
@@ -300,7 +302,7 @@ class DownloadRepositoryImpl:
         normalized_url: str | None = None,
         external_id: str | None = None,
     ) -> DownloadRequestItem | None:
-        values: dict[str, Any] = {"status": target_status.value}
+        values: dict[str, object] = {"status": target_status.value}
         if error_code is not None:
             values["error_code"] = error_code
         if error_message is not None:
@@ -358,7 +360,7 @@ class DownloadRepositoryImpl:
             or 0
         )
 
-        values: dict[str, Any] = {
+        values: dict[str, object] = {
             "status": status.value,
             "completed_item_count": completed,
             "failed_item_count": failed,

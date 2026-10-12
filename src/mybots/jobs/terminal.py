@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from mybots.db.models.delivery import DeliveryRow
 from mybots.db.models.downloads import DownloadRequestItemRow
 from mybots.db.models.jobs import JobRow
+from mybots.db.models.media import MediaAssetRow
 from mybots.downloads.models import DownloadItemStatus
 
 if TYPE_CHECKING:
@@ -47,9 +48,62 @@ class JobTerminalReconciler:
 
     async def reconcile_job(self, session: AsyncSession, job_id: UUID) -> None:
         job = await session.get(JobRow, job_id)
-        if job is None or job.status not in {"failed", "cancelled"}:
+        if job is None or job.status not in {"succeeded", "failed", "cancelled"}:
+            return
+        if job.type == "asset_acquisition" and job.request_item_id is not None:
+            if job.status == "failed":
+                raw_asset_id = job.payload.get("asset_id")
+                if isinstance(raw_asset_id, str):
+                    asset = await session.get(MediaAssetRow, UUID(raw_asset_id))
+                    if asset is not None and asset.state != "available":
+                        asset.state = "failed"
+            item = (
+                await session.execute(
+                    select(DownloadRequestItemRow)
+                    .where(DownloadRequestItemRow.id == job.request_item_id)
+                    .with_for_update()
+                )
+            ).scalar_one_or_none()
+            if item is None or item.status in {"completed", "failed", "cancelled"}:
+                return
+            statuses = (
+                (
+                    await session.execute(
+                        select(JobRow.status).where(
+                            JobRow.type == "asset_acquisition",
+                            JobRow.request_item_id == item.id,
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            if not statuses or any(
+                status in {"pending", "leased", "running", "retry_wait"} for status in statuses
+            ):
+                return
+            target = (
+                DownloadItemStatus.FAILED
+                if "failed" in statuses
+                else DownloadItemStatus.CANCELLED
+                if "cancelled" in statuses
+                else DownloadItemStatus.COMPLETED
+            )
+            await self.download_service.transition_item_status(
+                session,
+                item.id,
+                target,
+                error_code="asset_acquisition_failed"
+                if target == DownloadItemStatus.FAILED
+                else None,
+                error_message="One or more media assets could not be acquired"
+                if target == DownloadItemStatus.FAILED
+                else None,
+            )
             return
         if job.type == "download" and job.request_item_id is not None:
+            if job.status == "succeeded":
+                return
             item = await session.get(DownloadRequestItemRow, job.request_item_id)
             if item is not None and item.status not in {"completed", "failed", "cancelled"}:
                 await self.download_service.transition_item_status(
@@ -100,6 +154,23 @@ class JobTerminalReconciler:
             .scalars()
             .all()
         )
+        asset_ids = (
+            (
+                await session.execute(
+                    select(JobRow.id)
+                    .join(
+                        DownloadRequestItemRow, DownloadRequestItemRow.id == JobRow.request_item_id
+                    )
+                    .where(
+                        JobRow.type == "asset_acquisition",
+                        JobRow.status.in_(["succeeded", "failed", "cancelled"]),
+                        DownloadRequestItemRow.status == "running",
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
         delivery_ids = (
             (
                 await session.execute(
@@ -115,7 +186,7 @@ class JobTerminalReconciler:
             .scalars()
             .all()
         )
-        ids = [*download_ids, *delivery_ids]
+        ids = [*download_ids, *asset_ids, *delivery_ids]
         for job_id in ids:
             await self.reconcile_job(session, job_id)
         return len(ids)

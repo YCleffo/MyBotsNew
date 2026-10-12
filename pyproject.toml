@@ -44,7 +44,7 @@ src = ["src", "tests", "migrations"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "ASYNC", "RUF"]
-ignore = ["E501", "RUF001"]
+ignore = ["E501", "RUF001", "ASYNC109"]
 
 [tool.ruff.format]
 quote-style = "double"

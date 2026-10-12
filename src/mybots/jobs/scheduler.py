@@ -34,22 +34,30 @@ class JobScheduler:
         self._terminal_reconciler = terminal_reconciler
         self._task: asyncio.Task[None] | None = None
         self._running = False
+        self._stop_event = asyncio.Event()
 
     async def start(self) -> None:
         """Start the background maintenance loop."""
         if self._running:
             return
         self._running = True
+        self._stop_event.clear()
         self._task = asyncio.create_task(self._loop(), name="job-scheduler-loop")
         log.info("job_scheduler_started", interval=self._interval)
 
     async def stop(self) -> None:
         """Gracefully stop the background maintenance loop."""
         self._running = False
+        self._stop_event.set()
         if self._task and not self._task.done():
-            self._task.cancel()
             try:
-                await self._task
+                await asyncio.wait_for(self._task, timeout=10.0)
+            except TimeoutError:
+                self._task.cancel()
+                try:
+                    await self._task
+                except asyncio.CancelledError:
+                    pass
             except asyncio.CancelledError:
                 pass
         log.info("job_scheduler_stopped")
@@ -71,6 +79,8 @@ class JobScheduler:
                 log.exception("job_scheduler_maintenance_error", error=str(exc))
 
             try:
-                await asyncio.sleep(self._interval)
+                await asyncio.wait_for(self._stop_event.wait(), timeout=self._interval)
+            except TimeoutError:
+                pass
             except asyncio.CancelledError:
                 break

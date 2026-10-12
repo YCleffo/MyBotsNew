@@ -106,9 +106,14 @@ class JobWorker:
         """Gracefully stop claiming and allow active jobs to finish up to timeout."""
         self._running = False
         if self._main_task and not self._main_task.done():
-            self._main_task.cancel()
             try:
-                await self._main_task
+                await asyncio.wait_for(self._main_task, timeout=10.0)
+            except TimeoutError:
+                self._main_task.cancel()
+                try:
+                    await self._main_task
+                except asyncio.CancelledError:
+                    pass
             except asyncio.CancelledError:
                 pass
 
@@ -188,7 +193,8 @@ class JobWorker:
 
     async def _run_job(self, job: Job, attempt: JobAttempt) -> None:
         lease_token = attempt.lease_token
-        assert lease_token is not None
+        if lease_token is None:
+            raise ValueError("Claimed job attempt must have a valid lease_token")
 
         context = JobExecutionContext(
             job=job,
@@ -222,6 +228,8 @@ class JobWorker:
                 async with self._session_factory() as session:
                     async with session.begin():
                         await self._repo.complete(session, job.id, lease_token, result.data)
+                        if self._terminal_observer is not None:
+                            await self._terminal_observer.reconcile_job(session, job.id)
                 log.info("job_succeeded", job_id=str(job.id), job_type=job.type)
             else:
                 retry_delay = (

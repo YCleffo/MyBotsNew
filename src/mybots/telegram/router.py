@@ -22,7 +22,6 @@ from mybots.downloads.service import DownloadRequestService
 from mybots.downloads.url_extractor import extract_urls
 from mybots.jobs.models import JobResourceClass
 from mybots.jobs.service import JobService
-from mybots.storage.service import StorageService
 from mybots.telegram.commands import parse_command
 from mybots.telegram.gateway import TelegramGateway
 from mybots.telegram.models import (
@@ -48,7 +47,6 @@ class TelegramUpdateRouter:
         updates: TelegramUpdateRepository | None = None,
         users: UserRepository | None = None,
         delivery_service: DeliveryService | None = None,
-        storage: StorageService | None = None,
     ) -> None:
         self._session_factory = session_factory
         self._gateway = gateway
@@ -58,7 +56,6 @@ class TelegramUpdateRouter:
         self._updates = updates or TelegramUpdateRepository()
         self._users = users or UserRepository()
         self._delivery = delivery_service or DeliveryService(DeliveryRepositoryImpl())
-        self._storage = storage
 
     async def initial_offset(self) -> int | None:
         async with self._session_factory() as session:
@@ -75,6 +72,7 @@ class TelegramUpdateRouter:
     async def process_persisted(self, update_id: int) -> None:
         response: str | None = None
         message: TelegramMessage | None = None
+        callback_info: tuple[TelegramUpdate, TelegramCallbackQuery] | None = None
         async with self._session_factory() as session:
             async with session.begin():
                 row = await session.get(TelegramUpdateRow, update_id, with_for_update=True)
@@ -85,18 +83,27 @@ class TelegramUpdateRouter:
                 update = parse_update(row.raw_payload)
 
                 if update.callback_query is not None:
-                    await self.handle_callback_query(session, update, update.callback_query)
+                    callback_info = (update, update.callback_query)
+                else:
+                    message = update.message
+                    if message is None or message.from_user is None:
+                        await self._updates.mark_processed(session, update.update_id)
+                        return
+                    user, chat = await self._resolve_identity(session, message)
+                    response = await self._dispatch(session, update, message, user.id, chat.id)
                     await self._updates.mark_processed(session, update.update_id)
-                    return
 
-                message = update.message
-                if message is None or message.from_user is None:
-                    await self._updates.mark_processed(session, update.update_id)
-                    return
-                user, chat = await self._resolve_identity(session, message)
-                response = await self._dispatch(session, update, message, user.id, chat.id)
-                await self._updates.mark_processed(session, update.update_id)
-        if response is not None:
+        if callback_info is not None:
+            cb_update, cb_query = callback_info
+            await self.handle_callback_query(None, cb_update, cb_query)
+            # Do not acknowledge durable completion until the callback action
+            # has finished. A failed Telegram call must remain retryable.
+            async with self._session_factory() as session:
+                async with session.begin():
+                    await self._updates.mark_processed(session, update_id)
+            return
+
+        if response is not None and message is not None:
             try:
                 await self._gateway.send_message(
                     message.chat.id,
@@ -113,7 +120,7 @@ class TelegramUpdateRouter:
 
     async def handle_callback_query(
         self,
-        session: AsyncSession,
+        session: AsyncSession | None,
         update: TelegramUpdate,
         callback_query: TelegramCallbackQuery,
     ) -> None:
@@ -135,14 +142,64 @@ class TelegramUpdateRouter:
 
         token = data.removeprefix("act:")
         now = datetime.now(UTC)
-        action_token = (
-            await session.execute(
-                select(TelegramActionTokenRow).where(
-                    TelegramActionTokenRow.token == token,
-                    TelegramActionTokenRow.expires_at > now,
+
+        async def _query_data() -> tuple[
+            TelegramActionTokenRow | None, str | None, UUID | None, UUID | None, int, UUID | None
+        ]:
+            async def _run(s: AsyncSession):
+                tok = (
+                    await s.execute(
+                        select(TelegramActionTokenRow).where(
+                            TelegramActionTokenRow.token == token,
+                            TelegramActionTokenRow.expires_at > now,
+                        )
+                    )
+                ).scalar_one_or_none()
+                if tok is None:
+                    return None, None, None, None, 0, None
+                desc = None
+                if tok.action_kind == "description" and tok.media_item_id is not None:
+                    it = await s.get(MediaItemRow, tok.media_item_id)
+                    desc = it.description if it and it.description else None
+                audio_asset_id = None
+                if tok.action_kind == "audio" and tok.media_item_id is not None:
+                    audio_asset = (
+                        (
+                            await s.execute(
+                                select(MediaAssetRow).where(
+                                    MediaAssetRow.media_item_id == tok.media_item_id,
+                                    MediaAssetRow.media_kind == "audio",
+                                    MediaAssetRow.state == "available",
+                                )
+                            )
+                        )
+                        .scalars()
+                        .first()
+                    )
+                    if audio_asset is not None:
+                        audio_asset_id = audio_asset.id
+                return (
+                    tok,
+                    desc,
+                    audio_asset_id,
+                    tok.media_item_id,
+                    tok.telegram_user_id,
+                    tok.user_id,
                 )
-            )
-        ).scalar_one_or_none()
+
+            if session is not None:
+                return await _run(session)
+            async with self._session_factory() as s:
+                return await _run(s)
+
+        (
+            action_token,
+            description,
+            audio_asset_id,
+            media_item_id,
+            token_user_id,
+            token_owner_id,
+        ) = await _query_data()
 
         if action_token is None:
             await self._gateway.send_message(
@@ -153,7 +210,7 @@ class TelegramUpdateRouter:
             return
 
         # Ownership check
-        if action_token.telegram_user_id != callback_query.from_user.id:
+        if token_user_id != callback_query.from_user.id or action_token.chat_id != chat_id:
             await self._gateway.send_message(
                 chat_id,
                 "Действие доступно только пользователю, запросившему файл.",
@@ -162,11 +219,6 @@ class TelegramUpdateRouter:
             return
 
         if action_token.action_kind == "description":
-            description: str | None = None
-            if action_token.media_item_id is not None:
-                item = await session.get(MediaItemRow, action_token.media_item_id)
-                description = item.description if item and item.description else None
-
             if not description or not description.strip():
                 await self._gateway.send_message(
                     chat_id, "Описание отсутствует.", reply_to_message_id=msg_id
@@ -181,50 +233,57 @@ class TelegramUpdateRouter:
                 )
 
         elif action_token.action_kind == "audio":
-            # Check for existing available audio derivative
-            existing_audio = (
-                (
-                    await session.execute(
-                        select(MediaAssetRow).where(
-                            MediaAssetRow.media_item_id == action_token.media_item_id,
-                            MediaAssetRow.media_kind == "audio",
-                            MediaAssetRow.state == "available",
-                        )
+            dedupe_key = f"audio:{media_item_id}:standard"
+
+            async def _enqueue_job(s: AsyncSession) -> None:
+                dependencies: list[UUID] = []
+                if audio_asset_id is None:
+                    derivation, _ = await self._jobs.enqueue(
+                        s,
+                        "audio_derivation",
+                        JobResourceClass.CPU,
+                        f"derive:{callback_query.id}",
+                        {
+                            "media_item_id": str(media_item_id),
+                            "quality_profile": "standard",
+                        },
+                        dedupe_key=dedupe_key,
+                        priority=40,
+                        owner_user_id=token_owner_id,
+                        request_id=action_token.request_id,
                     )
+                    dependencies.append(derivation.id)
+                await self._jobs.enqueue(
+                    s,
+                    "audio_send",
+                    JobResourceClass.TELEGRAM,
+                    f"audio_send:{callback_query.id}",
+                    {
+                        "media_item_id": str(media_item_id),
+                        "chat_id": chat_id,
+                        "quality_profile": "standard",
+                    },
+                    dedupe_key=f"audio_send:{media_item_id}:{chat_id}:standard",
+                    priority=20,
+                    owner_user_id=token_owner_id,
+                    request_id=action_token.request_id,
+                    depends_on_job_ids=dependencies,
                 )
-                .scalars()
-                .first()
-            )
 
-            if existing_audio is not None and self._storage is not None:
-                path = self._storage.resolve_path(existing_audio.storage_key)
-                if path.is_file():
-                    await self._gateway.send_audio(chat_id, path, reply_to_message_id=msg_id)
-                    return
+            if session is not None:
+                await _enqueue_job(session)
+            else:
+                async with self._session_factory() as s:
+                    async with s.begin():
+                        await _enqueue_job(s)
 
-            dedupe_key = f"audio:{action_token.asset_id or action_token.media_item_id}"
-            await self._jobs.enqueue(
-                session,
-                "audio_derivation",
-                JobResourceClass.CPU,
-                f"derive-{dedupe_key}",
-                {
-                    "media_item_id": str(action_token.media_item_id)
-                    if action_token.media_item_id
-                    else None,
-                    "asset_id": str(action_token.asset_id) if action_token.asset_id else None,
-                    "chat_id": chat_id,
-                    "user_id": str(action_token.user_id) if action_token.user_id else None,
-                },
-                dedupe_key=dedupe_key,
-                owner_user_id=action_token.user_id,
-            )
             await self._gateway.send_message(
                 chat_id, "Извлечение аудио запущено...", reply_to_message_id=msg_id
             )
 
     async def _resolve_identity(self, session: AsyncSession, message: TelegramMessage):
-        assert message.from_user is not None
+        if message.from_user is None:
+            raise ValueError("Message sender is required")
         sender = message.from_user
         user, _identity, _created = await self._users.get_or_create_from_telegram_identity(
             session,

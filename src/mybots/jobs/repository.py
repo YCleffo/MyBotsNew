@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 from collections.abc import Collection, Sequence
-from typing import Any, Protocol
+from typing import Protocol
 from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from mybots.core.types import JSONObject
 from mybots.jobs.models import (
     Job,
     JobAttempt,
@@ -65,7 +66,7 @@ class JobRepository(Protocol):
         session: AsyncSession,
         job_id: UUID,
         lease_token: str,
-        result_data: dict[str, Any] | None = None,
+        result_data: JSONObject | None = None,
     ) -> None:
         """Mark job as succeeded. Raises StaleLeaseError on token mismatch."""
         ...

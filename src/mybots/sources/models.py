@@ -4,15 +4,17 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 from uuid import UUID
+
+from mybots.core.types import JSONObject
 
 if TYPE_CHECKING:
     from mybots.sources.access.models import AuthProfileRef
     from mybots.sources.fetch import FetchSpec
 
 
-def _empty_dict() -> dict[str, Any]:
+def _empty_dict() -> JSONObject:
     return {}
 
 
@@ -34,8 +36,8 @@ class Source:
     adapter_key: str
     enabled: bool
     sort_order: int
-    capabilities: dict[str, Any]
-    public_config: dict[str, Any]
+    capabilities: JSONObject
+    public_config: JSONObject
     created_at: datetime
     updated_at: datetime
 
@@ -71,7 +73,7 @@ class MediaVariant:
     kind: str = "video"
     asset_role: str = "original"
     fetch_spec: FetchSpec | None = None
-    metadata: dict[str, Any] = field(default_factory=_empty_dict)
+    metadata: JSONObject = field(default_factory=_empty_dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -83,7 +85,7 @@ class ResolvedItem:
     duration_ms: int | None = None
     thumbnail: str | None = None
     variants: list[MediaVariant] = field(default_factory=_empty_variants)
-    metadata: dict[str, Any] = field(default_factory=_empty_dict)
+    metadata: JSONObject = field(default_factory=_empty_dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -96,7 +98,7 @@ class ResolvedContent:
     description: str | None = None
     author: str | None = None
     published_at: datetime | None = None
-    metadata: dict[str, Any] = field(default_factory=_empty_dict)
+    metadata: JSONObject = field(default_factory=_empty_dict)
     items: list[ResolvedItem] = field(default_factory=_empty_items)
     collection_kind: str = "gallery"
     max_total_bytes: int | None = None
@@ -121,7 +123,7 @@ class SourceMetadata:
     author_name: str | None = None
     duration_ms: int | None = None
     thumbnail_url: str | None = None
-    extra: dict[str, Any] = field(default_factory=_empty_dict)
+    extra: JSONObject = field(default_factory=_empty_dict)
 
 
 @dataclass(frozen=True, slots=True)

@@ -87,6 +87,11 @@ class JobsSettings(_Settings):
     heartbeat_seconds: int = Field(default=20, ge=1, le=600)
     max_concurrency: int = Field(default=4, ge=1, le=128)
     per_user_concurrency: int = Field(default=2, ge=1, le=32)
+    telegram_concurrency: int = Field(default=5, ge=1, le=64)
+    network_concurrency: int = Field(default=4, ge=1, le=64)
+    io_concurrency: int = Field(default=4, ge=1, le=64)
+    cpu_concurrency: int = Field(default=2, ge=1, le=32)
+    gpu_concurrency: int = Field(default=1, ge=1, le=16)
 
     @model_validator(mode="after")
     def validate_concurrency_and_lease(self) -> JobsSettings:
@@ -126,15 +131,12 @@ class YoutubeSettings(_Settings):
     max_asset_bytes: int = Field(default=1_900_000_000, ge=1024, le=10_000_000_000)
     max_total_bytes_per_item: int = Field(default=2_000_000_000, ge=1024, le=20_000_000_000)
     max_playlist_items: int = Field(default=50, ge=1, le=500)
-    cookies_file: Path | None = None
     js_runtime: Literal["node", "deno"] = "node"
 
     @model_validator(mode="after")
     def validate_limits(self) -> YoutubeSettings:
         if self.max_total_bytes_per_item < self.max_asset_bytes:
             raise ValueError("YOUTUBE_MAX_TOTAL_BYTES_PER_ITEM must cover one asset")
-        if self.cookies_file is not None and not self.cookies_file.is_file():
-            raise ValueError("YOUTUBE_COOKIES_FILE must reference an existing file")
         return self
 
 
@@ -197,6 +199,7 @@ class SourceAuthSettings(_Settings):
     profile_max_concurrency: int = Field(default=1, ge=1, le=16)
     default_cooldown_seconds: int = Field(default=300, ge=5, le=86400)
     max_cooldown_seconds: int = Field(default=3600, ge=60, le=604800)
+    profile_lease_seconds: int = Field(default=60, ge=5, le=3600)
 
 
 class AppSettings:

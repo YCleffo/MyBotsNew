@@ -32,7 +32,8 @@ COPY src ./src
 COPY alembic.ini ./
 COPY migrations ./migrations
 
-RUN pip install --no-cache-dir . \
+RUN --mount=type=cache,target=/root/.cache/pip \
+    (pip install --retries 5 . || pip install --retries 5 . || pip install --retries 5 .) \
     && node --version \
     && ffmpeg -hide_banner -version \
     && ffprobe -hide_banner -version \

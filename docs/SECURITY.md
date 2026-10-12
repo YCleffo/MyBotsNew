@@ -41,7 +41,7 @@ When downloading remote content from external URLs:
 ## 4. Telegram Callback Authorization & IDOR Prevention
 
 - **Opaque Interaction Tokens**: Inline buttons generate short, cryptographically random tokens stored in `telegram.action_tokens` with an expiration timestamp.
-- **Ownership Verification**: Before executing any callback action ("Описание", "Аудио"), the router verifies that `callback_query.from_user.id` matches the user who originally requested the download. Unauthorized users receive an explicit permission rejection.
+- **Ownership Verification**: Before executing any callback action ("Описание", "Аудио"), the router verifies both the Telegram user and the originating chat. Unauthorized requests are rejected.
 
 ---
 

@@ -188,6 +188,7 @@ async def test_telegram_callback_router_wrong_owner_rejected() -> None:
         token="valid_tok",
         action_kind="description",
         telegram_user_id=999,  # Belongs to Alice
+        chat_id=999,
         expires_at=datetime.now(UTC) + timedelta(hours=1),
     )
 
@@ -201,6 +202,49 @@ async def test_telegram_callback_router_wrong_owner_rejected() -> None:
 
     gateway.send_message.assert_awaited_once_with(
         999,
+        "Действие доступно только пользователю, запросившему файл.",
+        reply_to_message_id=50,
+    )
+
+
+@pytest.mark.asyncio
+async def test_telegram_callback_router_wrong_chat_rejected() -> None:
+    gateway = AsyncMock()
+    router = TelegramUpdateRouter(
+        session_factory=AsyncMock(),
+        gateway=gateway,
+        download_service=AsyncMock(),
+        job_service=AsyncMock(),
+    )
+    cb = TelegramCallbackQuery(
+        id="cb_wrong_chat",
+        from_user=TelegramUser(id=999, is_bot=False, first_name="Alice"),
+        data="act:valid_tok",
+        message=TelegramMessage(
+            message_id=50,
+            chat=TelegramChat(id=777, type="private"),
+            from_user=TelegramUser(id=999, is_bot=False, first_name="Alice"),
+        ),
+    )
+    token_row = TelegramActionTokenRow(
+        id=uuid.uuid4(),
+        token="valid_tok",
+        action_kind="description",
+        telegram_user_id=999,
+        chat_id=999,
+        expires_at=datetime.now(UTC) + timedelta(hours=1),
+    )
+    session = AsyncMock(spec=AsyncSession)
+    result = MagicMock()
+    result.scalar_one_or_none.return_value = token_row
+    session.execute.return_value = result
+
+    await router.handle_callback_query(
+        session, TelegramUpdate(update_id=2, message=None, raw={}, callback_query=cb), cb
+    )
+
+    gateway.send_message.assert_awaited_once_with(
+        777,
         "Действие доступно только пользователю, запросившему файл.",
         reply_to_message_id=50,
     )
@@ -226,6 +270,7 @@ async def test_telegram_callback_description_action_splits_safely() -> None:
         token="desc_tok",
         action_kind="description",
         telegram_user_id=999,
+        chat_id=999,
         media_item_id=item_id,
         expires_at=datetime.now(UTC) + timedelta(hours=1),
     )
@@ -272,6 +317,8 @@ async def test_telegram_callback_audio_action_enqueues_deduplicated_job() -> Non
     gateway = AsyncMock()
     service = AsyncMock()
     jobs = AsyncMock()
+    derivation_id = uuid.uuid4()
+    jobs.enqueue.side_effect = [(MagicMock(id=derivation_id), True), (MagicMock(), True)]
     router = TelegramUpdateRouter(
         session_factory=AsyncMock(),
         gateway=gateway,
@@ -285,6 +332,7 @@ async def test_telegram_callback_audio_action_enqueues_deduplicated_job() -> Non
         token="audio_tok",
         action_kind="audio",
         telegram_user_id=999,
+        chat_id=999,
         media_item_id=item_id,
         expires_at=datetime.now(UTC) + timedelta(hours=1),
     )
@@ -315,6 +363,9 @@ async def test_telegram_callback_audio_action_enqueues_deduplicated_job() -> Non
     await router.handle_callback_query(session, update, cb)
 
     # Enqueued durable job with dedupe_key to prevent double-click stampede
-    jobs.enqueue.assert_awaited_once()
-    kwargs = jobs.enqueue.await_args.kwargs
-    assert kwargs["dedupe_key"] == f"audio:{item_id}"
+    assert jobs.enqueue.await_count == 2
+    derivation_call, delivery_call = jobs.enqueue.await_args_list
+    assert derivation_call.args[1] == "audio_derivation"
+    assert derivation_call.kwargs["dedupe_key"] == f"audio:{item_id}:standard"
+    assert delivery_call.args[1] == "audio_send"
+    assert delivery_call.kwargs["depends_on_job_ids"] == [derivation_id]

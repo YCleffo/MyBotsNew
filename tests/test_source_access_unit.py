@@ -17,6 +17,7 @@ from mybots.sources.access.material import CookieMaterialProvider, compute_profi
 from mybots.sources.access.models import (
     AuthProfileHealth,
     AuthProfileRef,
+    FailureScope,
     ProfileHealthState,
     SourceAccessFailure,
     SourceAccessFailureKind,
@@ -27,6 +28,8 @@ from mybots.sources.access.planner import AuthAttemptPlanner
 from mybots.sources.access.pool import CookieProfileRegistry
 from mybots.sources.access.repository import AuthProfileRepository
 from mybots.sources.access.service import SourceAccessService
+from mybots.sources.backends.yt_dlp import YtDlpExecutionError
+from mybots.sources.youtube.classifier import classify_youtube_error
 
 VALID_NETSCAPE = (
     "# Netscape HTTP Cookie File\n"
@@ -37,6 +40,22 @@ VALID_NETSCAPE = (
 HTTPONLY_NETSCAPE = (
     "# Netscape HTTP Cookie File\n#HttpOnly_.example.com\tTRUE\t/\tTRUE\t2147483647\tsid\tval123\n"
 )
+
+
+def test_youtube_auth_failure_uses_actual_cookie_context() -> None:
+    canary = "MYBOTS_TEST_SECRET_COOKIE_92F7C1"
+    stderr = YtDlpExecutionError(
+        "yt-dlp failed", 1, f"Sign in to confirm your account; cookie={canary}"
+    )
+    anonymous = classify_youtube_error(stderr, authenticated=False)
+    authenticated = classify_youtube_error(stderr, authenticated=True)
+    assert isinstance(anonymous, SourceAccessFailure)
+    assert anonymous.kind == SourceAccessFailureKind.AUTH_REQUIRED
+    assert isinstance(authenticated, SourceAccessFailure)
+    assert authenticated.kind == SourceAccessFailureKind.AUTH_INVALID
+    assert authenticated.scope == FailureScope.PROFILE
+    assert canary not in str(anonymous)
+    assert canary not in str(authenticated)
 
 
 class DummyAsyncSession:
@@ -93,7 +112,7 @@ class InMemoryAuthProfileRepository(AuthProfileRepository):
             cooldown_until = None
         elif quarantine:
             state = ProfileHealthState.QUARANTINED
-            cooldown_until = now + timedelta(seconds=cooldown_seconds * 5)
+            cooldown_until = now + timedelta(seconds=cooldown_seconds)
         else:
             state = ProfileHealthState.COOLDOWN
             cooldown_until = now + timedelta(seconds=cooldown_seconds)
@@ -109,7 +128,13 @@ class InMemoryAuthProfileRepository(AuthProfileRepository):
             last_seen_at=now,
         )
 
-    async def reset_modified_profile(self, session: Any, source_key: str, profile_key: str) -> None:
+    async def reset_modified_profile(
+        self,
+        session: Any,
+        source_key: str,
+        profile_key: str,
+        material_revision: str | None = None,
+    ) -> None:
         now = datetime.now(UTC)
         self.health_records[(source_key, profile_key)] = AuthProfileHealth(
             source_key=source_key,
@@ -519,6 +544,45 @@ async def test_all_profiles_in_cooldown_raises_retryable(tmp_path: Path) -> None
     # Proves requirement 19: durable retry instead of permanent failure when cooldown active
     assert exc_info.value.kind == SourceAccessFailureKind.RATE_LIMITED
     assert exc_info.value.retryable is True
+
+    await repo.record_failure(
+        None,
+        "youtube",
+        id1,
+        SourceAccessFailureKind.CHALLENGE_REQUIRED,
+        planner.calculate_cooldown(2, is_challenge=True),
+        quarantine=True,
+    )
+    with pytest.raises(SourceAccessFailure) as quarantined:
+        await service.execute_access(
+            source_key="youtube",
+            policy=SourceAuthPolicy.ANONYMOUS_THEN_COOKIE_POOL,
+            operation=mock_operation,
+        )
+    assert quarantined.value.kind == SourceAccessFailureKind.RATE_LIMITED
+    assert quarantined.value.retryable is True
+
+
+@pytest.mark.asyncio
+async def test_quarantined_profile_becomes_eligible_after_cooldown(tmp_path: Path) -> None:
+    yt_dir = tmp_path / "youtube"
+    yt_dir.mkdir()
+    (yt_dir / "account.txt").write_text(VALID_NETSCAPE, encoding="utf-8")
+    settings = SourceAuthSettings(cookie_root=tmp_path)
+    registry = CookieProfileRegistry.from_settings(settings, CookieMaterialProvider(tmp_path))
+    profiles = await registry.scan_source("youtube")
+    profile_id = compute_profile_id("youtube", "account.txt")
+    planner = AuthAttemptPlanner(settings)
+    health = AuthProfileHealth(
+        source_key="youtube",
+        profile_id=profile_id,
+        state=ProfileHealthState.QUARANTINED,
+        cooldown_until=datetime.now(UTC) - timedelta(seconds=1),
+    )
+
+    assert planner.select_profile("youtube", profiles, {profile_id: health}) == AuthProfileRef(
+        "youtube", profile_id
+    )
 
 
 # =====================================================================

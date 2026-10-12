@@ -3,15 +3,16 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, cast
 from uuid import UUID
 
 import structlog
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from mybots.core.ids import new_id
+from mybots.core.types import JSONObject
 from mybots.jobs.errors import InvalidJobPayloadError, JobNotFoundError
 from mybots.jobs.models import (
     Job,
@@ -44,7 +45,7 @@ class JobService:
         job_type: str,
         resource_class: JobResourceClass,
         idempotency_key: str,
-        payload: dict[str, Any],
+        payload: Mapping[str, object],
         payload_version: int = 1,
         priority: int = 100,
         owner_user_id: UUID | None = None,
@@ -73,6 +74,8 @@ class JobService:
         except (TypeError, ValueError) as exc:
             raise InvalidJobPayloadError(f"Payload must be JSON serializable: {exc}") from exc
 
+        validated_payload = cast(JSONObject, json.loads(serialized))
+
         job = Job(
             id=new_id(),
             type=job_type,
@@ -86,7 +89,7 @@ class JobService:
             media_item_id=media_item_id,
             parent_job_id=parent_job_id,
             payload_version=payload_version,
-            payload=payload,
+            payload=validated_payload,
             concurrency_key=concurrency_key,
             dedupe_key=dedupe_key,
             max_attempts=max_attempts,

@@ -3,11 +3,12 @@ from __future__ import annotations
 import enum
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any
 from uuid import UUID
 
+from mybots.core.types import JSONObject
 
-def _empty_metadata() -> dict[str, Any]:
+
+def _empty_metadata() -> JSONObject:
     return {}
 
 
@@ -39,7 +40,7 @@ class DeliveryItem:
     position: int
     status: DeliveryItemStatus = DeliveryItemStatus.PENDING
     caption: str | None = None
-    metadata: dict[str, Any] = field(default_factory=_empty_metadata)
+    metadata: JSONObject = field(default_factory=_empty_metadata)
     telegram_message_id: int | None = None
     telegram_file_id: str | None = None
     telegram_file_unique_id: str | None = None

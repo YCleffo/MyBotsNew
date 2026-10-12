@@ -64,6 +64,7 @@ services:
       dockerfile: Dockerfile
     command: ["python", "-m", "mybots.bot"]
     restart: unless-stopped
+    stop_grace_period: 180s
     environment: *app-environment
     extra_hosts:
       - "host.docker.internal:host-gateway"

@@ -667,6 +667,31 @@ async def test_media_group_reentry_does_not_resend(bot_pipeline: BotPipelineFact
 
 @pytest.mark.integration
 @pytest.mark.asyncio
+async def test_missing_local_asset_fails_delivery_without_upload(
+    bot_pipeline: BotPipelineFactory,
+) -> None:
+    fake = FakeTelegram()
+    app = bot_pipeline(
+        lambda _req: httpx.Response(200, headers={"content-type": "image/png"}, content=PNG),
+        fake,
+    )
+    request_id = await app.accept("https://media.example/deleted-before-delivery.png")
+    await app.download_all(request_id)
+    assets = (await app.rows(request_id))["assets"]
+    assert len(assets) == 1
+    app.storage.resolve_path(assets[0].storage_key).unlink()
+
+    delivery_id = await app.queue_delivery(request_id)
+    await app.send_one()
+
+    delivery, items, job = await app.delivery_rows(delivery_id)
+    assert delivery.status == "failed" and job.status == "failed"
+    assert len(items) == 1 and items[0].status == "failed"
+    assert fake.count("sendPhoto") == 0
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
 async def test_failed_download_sends_terminal_failure_response(
     bot_pipeline: BotPipelineFactory,
 ) -> None:

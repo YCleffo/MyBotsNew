@@ -18,7 +18,7 @@ from mybots.db.models.core import (
     UserRow,
     UserSettingsRow,
 )
-from mybots.db.models.delivery import DeliveryItemRow, DeliveryRow
+from mybots.db.models.delivery import DeliveryItemRow, DeliveryRow, TelegramFileCacheRow
 from mybots.db.models.downloads import (
     DownloadRequestItemRow,
     DownloadRequestRow,
@@ -63,6 +63,7 @@ __all__ = [
     "SourceRow",
     "TelegramActionTokenRow",
     "TelegramChatRow",
+    "TelegramFileCacheRow",
     "TelegramIdentityRow",
     "TelegramPollingStateRow",
     "TelegramUpdateRow",

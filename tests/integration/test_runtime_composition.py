@@ -48,9 +48,12 @@ async def test_runtime_registries_are_frozen_and_capability_filtered(
     try:
         assert runtime.source_registry.registered_keys == frozenset({"youtube", "generic_web"})
         assert runtime.fetch_backend_registry.registered_keys == frozenset({"safe_http", "yt_dlp"})
-        assert runtime.job_worker.handler_registry.registered_types == (
-            frozenset({"download", "delivery"}) if telegram_enabled else frozenset({"download"})
-        )
+        expected_handlers = {"download", "asset_acquisition", "audio_derivation"}
+        if telegram_enabled:
+            expected_handlers.update(
+                {"delivery", "telegram_update", "telegram_cleanup", "audio_send"}
+            )
+        assert runtime.job_worker.handler_registry.registered_types == expected_handlers
         dummy = cast(Any, SimpleNamespace(key="invalid", job_type="invalid"))
         with pytest.raises(Exception, match="frozen"):
             runtime.source_registry.register(dummy)
@@ -79,6 +82,7 @@ async def test_runtime_registries_are_frozen_and_capability_filtered(
                         worker_id="no-telegram",
                         lease_seconds=90,
                         allowed_job_types=runtime.job_worker.handler_registry.registered_types,
+                        queue_name=queue,
                     )
                     assert claimed is None
     finally:

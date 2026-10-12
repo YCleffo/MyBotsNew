@@ -10,17 +10,19 @@ import re
 import signal
 import sys
 import tempfile
-from collections.abc import AsyncGenerator, AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 from mybots.core.errors import PermanentJobError
+from mybots.sources.access.models import AuthProfileRef, SourceAuthPolicy
 from mybots.sources.fetch import FetchSpec
 from mybots.storage.http import StreamResponse
 
 if TYPE_CHECKING:
     from mybots.sources.access.pool import CookieProfileRegistry
+    from mybots.sources.access.service import SourceAccessService
 
 
 class YtDlpError(Exception):
@@ -66,13 +68,11 @@ class YtDlpRunner:
         *,
         metadata_timeout: int = 60,
         download_timeout: int = 3600,
-        cookies_file: Path | None = None,
         js_runtime: str = "node",
         python: str = sys.executable,
     ) -> None:
         self.metadata_timeout = metadata_timeout
         self.download_timeout = download_timeout
-        self.cookies_file = cookies_file
         if js_runtime not in {"node", "deno"}:
             raise ValueError("unsupported yt-dlp JavaScript runtime")
         self.js_runtime = js_runtime
@@ -116,9 +116,8 @@ class YtDlpRunner:
             "--js-runtimes",
             self.js_runtime,
         ]
-        effective_cookies = cookies_file or self.cookies_file
-        if effective_cookies is not None:
-            command += ["--cookies", str(effective_cookies)]
+        if cookies_file is not None:
+            command += ["--cookies", str(cookies_file)]
         command += args
         kwargs: dict[str, Any] = (
             {"creationflags": 0x00000200} if os.name == "nt" else {"start_new_session": True}
@@ -132,7 +131,8 @@ class YtDlpRunner:
         )
 
         async def bounded_read(stream: asyncio.StreamReader | None, limit: int) -> bytes:
-            assert stream is not None
+            if stream is None:
+                raise YtDlpExecutionError("Subprocess stream is unavailable", 1, "")
             chunks: list[bytes] = []
             size = 0
             while chunk := await stream.read(65536):
@@ -274,36 +274,80 @@ class YtDlpFetchBackend:
         self,
         runner: YtDlpRunner,
         cookie_registry: CookieProfileRegistry | None = None,
+        source_access: SourceAccessService | None = None,
+        failure_classifier: Callable[[Exception, bool], Exception] | None = None,
     ) -> None:
         self.runner = runner
         self.cookie_registry = cookie_registry
+        self.source_access = source_access
+        self.failure_classifier = failure_classifier
 
     @asynccontextmanager
     async def stream(self, spec: FetchSpec) -> AsyncGenerator[StreamResponse]:
         mode = spec.metadata.get("acquisition_mode")
         if mode not in {"video", "audio", "thumbnail"} or spec.max_bytes is None:
             raise PermanentJobError("Invalid yt-dlp fetch specification", "youtube_fetch_invalid")
+        selector = spec.metadata.get("format_selector")
+        if selector is not None and not isinstance(selector, str):
+            raise PermanentJobError("Invalid yt-dlp format selector", "youtube_fetch_invalid")
 
         with tempfile.TemporaryDirectory(prefix="mybots-ytdlp-media-") as directory:
-            # If spec carries an auth profile and registry is available, lease it
-            if spec.auth_profile is not None and self.cookie_registry is not None:
-                async with self.cookie_registry.lease_profile(spec.auth_profile) as temp_cookies:
-                    path = await self.runner.download(
+
+            async def _do_download(cookies_file: Path | None) -> Path:
+                if spec.max_bytes is None:
+                    raise PermanentJobError("Invalid max_bytes", "invalid_max_bytes")
+                try:
+                    return await self.runner.download(
                         spec.locator,
                         mode=mode,
                         output_dir=Path(directory),
                         max_bytes=spec.max_bytes,
-                        format_selector=spec.metadata.get("format_selector"),
-                        cookies_file=temp_cookies,
+                        format_selector=selector,
+                        cookies_file=cookies_file,
                     )
-            else:
-                path = await self.runner.download(
-                    spec.locator,
-                    mode=mode,
-                    output_dir=Path(directory),
-                    max_bytes=spec.max_bytes,
-                    format_selector=spec.metadata.get("format_selector"),
+                except Exception as exc:
+                    if self.failure_classifier is None:
+                        raise
+                    raise self.failure_classifier(exc, cookies_file is not None) from exc
+
+            if spec.source_key is not None and self.source_access is not None:
+                path, _ = await self.source_access.execute_access(
+                    spec.source_key,
+                    SourceAuthPolicy.ANONYMOUS_THEN_COOKIE_POOL
+                    if spec.auth_profile is None
+                    else SourceAuthPolicy.COOKIE_POOL_ONLY,
+                    _do_download,
+                    preferred_profile_id=spec.auth_profile.profile_id
+                    if spec.auth_profile
+                    else None,
                 )
+            elif spec.auth_profile is not None and self.cookie_registry is not None:
+                try:
+                    async with self.cookie_registry.lease_profile(
+                        spec.auth_profile
+                    ) as temp_cookies:
+                        path = await _do_download(temp_cookies)
+                except (FileNotFoundError, RuntimeError):
+                    # Safely fallback to next eligible profile in pool
+                    profiles = await self.cookie_registry.get_profiles_for_source(
+                        spec.auth_profile.source_key
+                    )
+                    fallback = next(
+                        (
+                            p
+                            for p in profiles
+                            if p.profile_id != spec.auth_profile.profile_id and p.is_usable
+                        ),
+                        None,
+                    )
+                    if fallback is not None:
+                        ref = AuthProfileRef(spec.auth_profile.source_key, fallback.profile_id)
+                        async with self.cookie_registry.lease_profile(ref) as temp_cookies:
+                            path = await _do_download(temp_cookies)
+                    else:
+                        raise
+            else:
+                path = await _do_download(None)
 
             async def chunks() -> AsyncIterator[bytes]:
                 with path.open("rb") as file:

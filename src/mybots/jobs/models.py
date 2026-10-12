@@ -6,11 +6,12 @@ import asyncio
 import enum
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Any
 from uuid import UUID
 
+from mybots.core.types import JSONObject
 
-def _empty_dict() -> dict[str, Any]:
+
+def _empty_dict() -> JSONObject:
     return {}
 
 
@@ -69,8 +70,8 @@ class Job:
     media_item_id: UUID | None = None
     parent_job_id: UUID | None = None
     payload_version: int = 1
-    payload: dict[str, Any] = field(default_factory=_empty_dict)
-    result: dict[str, Any] | None = None
+    payload: JSONObject = field(default_factory=_empty_dict)
+    result: JSONObject | None = None
     concurrency_key: str | None = None
     dedupe_key: str | None = None
     attempt_count: int = 0
@@ -102,7 +103,7 @@ class JobAttempt:
     finished_at: datetime | None = None
     error_code: str | None = None
     error_message: str | None = None
-    metrics: dict[str, Any] = field(default_factory=_empty_dict)
+    metrics: JSONObject = field(default_factory=_empty_dict)
 
 
 @dataclass(slots=True)
@@ -142,7 +143,7 @@ class JobResult:
     """Result returned by a JobHandler."""
 
     success: bool
-    data: dict[str, Any] = field(default_factory=_empty_dict)
+    data: JSONObject = field(default_factory=_empty_dict)
     error_code: str | None = None
     error_message: str | None = None
     retryable: bool = False

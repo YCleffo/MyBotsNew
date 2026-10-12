@@ -3,20 +3,23 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TypeVar
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from mybots.sources.access.models import (
+    AuthProfileHealth,
     AuthProfileRef,
+    FailureScope,
     ProfileHealthState,
     SourceAccessFailure,
     SourceAccessFailureKind,
     SourceAuthPolicy,
 )
 from mybots.sources.access.planner import AuthAttemptPlanner
-from mybots.sources.access.pool import CookieProfileRegistry
+from mybots.sources.access.pool import CookieProfileRegistry, ProfileLeaseBusy
 from mybots.sources.access.repository import AuthProfileRepository
 
 T = TypeVar("T")
@@ -63,7 +66,7 @@ class SourceAccessService:
                 result = await operation(None)
                 return result, None
             except SourceAccessFailure as exc:
-                should_rotate, _, _ = self.planner.classify_rotation_action(exc.kind)
+                should_rotate, _, _ = self.planner.classify_rotation_action(exc.kind, exc.scope)
                 if policy == SourceAuthPolicy.ANONYMOUS_ONLY or not should_rotate:
                     raise
 
@@ -73,6 +76,7 @@ class SourceAccessService:
             raise SourceAccessFailure(
                 SourceAccessFailureKind.AUTH_REQUIRED,
                 f"Authentication required for {source_key} but no cookie profiles are configured",
+                scope=FailureScope.SOURCE,
                 retryable=False,
             )
 
@@ -82,6 +86,7 @@ class SourceAccessService:
 
         attempted_profiles: set[str] = set()
         active_preferred = preferred_profile_id
+        busy_profiles = 0
 
         while True:
             # Filter out profiles already attempted in this request
@@ -94,26 +99,39 @@ class SourceAccessService:
             )
 
             if profile_ref is None:
+                if busy_profiles:
+                    raise SourceAccessFailure(
+                        SourceAccessFailureKind.RATE_LIMITED,
+                        f"Cookie profiles for {source_key} are currently leased",
+                        scope=FailureScope.SOURCE,
+                        retryable=True,
+                        cooldown_seconds=1.0,
+                    )
                 # Check if all eligible profiles are in temporary cooldown
                 cooldowns = [
                     h.cooldown_until
                     for h in health_map.values()
-                    if h.state == ProfileHealthState.COOLDOWN and h.cooldown_until is not None
+                    if h.state
+                    in (
+                        ProfileHealthState.COOLDOWN,
+                        ProfileHealthState.QUARANTINED,
+                    )
+                    and h.cooldown_until is not None
                 ]
                 if cooldowns and len(cooldowns) == len(discovered):
                     min_cooldown = min(cooldowns)
-                    from datetime import UTC, datetime
-
                     wait_seconds = max(1.0, (min_cooldown - datetime.now(UTC)).total_seconds())
                     raise SourceAccessFailure(
                         SourceAccessFailureKind.RATE_LIMITED,
                         f"All cookie profiles for {source_key} are currently cooling down",
+                        scope=FailureScope.SOURCE,
                         retryable=True,
                         cooldown_seconds=wait_seconds,
                     )
                 raise SourceAccessFailure(
                     SourceAccessFailureKind.AUTH_EXPIRED,
                     f"All cookie profiles for {source_key} are exhausted or invalid",
+                    scope=FailureScope.SOURCE,
                     retryable=False,
                 )
 
@@ -131,13 +149,25 @@ class SourceAccessService:
                         )
                 return result, profile_ref
 
+            except ProfileLeaseBusy:
+                busy_profiles += 1
+                continue
+            except FileNotFoundError:
+                # Another process owns this profile, or it disappeared after
+                # discovery. Try the remaining eligible profiles.
+                continue
             except SourceAccessFailure as exc:
                 should_rotate, is_quarantine, is_invalid = self.planner.classify_rotation_action(
-                    exc.kind
+                    exc.kind, exc.scope
                 )
 
+                # A content, transport, or source-wide failure does not implicate
+                # the selected credential and must not change its health.
+                if not should_rotate:
+                    raise
+
                 health = health_map.get(profile_ref.profile_id)
-                consecutive = health.consecutive_failures if health else 0
+                consecutive = (health.consecutive_failures + 1) if health else 1
                 cooldown_seconds = self.planner.calculate_cooldown(
                     consecutive, is_challenge=is_quarantine
                 )
@@ -154,5 +184,26 @@ class SourceAccessService:
                             invalid=is_invalid,
                         )
 
-                if not should_rotate:
-                    raise
+                # Update in-memory health map for subsequent loop iterations
+                now_utc = datetime.now(UTC)
+                new_state = (
+                    ProfileHealthState.INVALID
+                    if is_invalid
+                    else (
+                        ProfileHealthState.QUARANTINED
+                        if is_quarantine
+                        else ProfileHealthState.COOLDOWN
+                    )
+                )
+                health_map[profile_ref.profile_id] = AuthProfileHealth(
+                    source_key=source_key,
+                    profile_id=profile_ref.profile_id,
+                    state=new_state,
+                    consecutive_failures=consecutive,
+                    last_failure_at=now_utc,
+                    last_failure_code=exc.kind.value,
+                    cooldown_until=(
+                        None if is_invalid else now_utc + timedelta(seconds=cooldown_seconds)
+                    ),
+                    last_seen_at=now_utc,
+                )

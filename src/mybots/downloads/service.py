@@ -201,6 +201,7 @@ class DownloadRequestService:
                     idempotency_key=f"dl_item_{it.id}",
                     payload=payload,
                     payload_version=1,
+                    priority=40,
                     owner_user_id=persisted_req.user_id,
                     request_id=persisted_req.id,
                     request_item_id=it.id,
@@ -342,7 +343,10 @@ class DownloadRequestService:
         ):
             await self._delivery_reconciler.reconcile(session, item_row.request_id)
         agg = await self._repo.get_aggregate(session, item_row.request_id)
-        assert agg is not None
+        if agg is None:
+            raise RuntimeError(
+                f"Download request aggregate {item_row.request_id} not found after item transition"
+            )
         return agg
 
     async def recalculate_status(

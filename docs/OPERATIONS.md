@@ -7,7 +7,7 @@ This guide covers setup, Docker containerization, database migrations, cookie mo
 ## 1. Local Environment Setup
 
 ### Prerequisites
-- Python 3.12+ (or Python 3.14)
+- Python 3.12 for the supported runtime and CI; the Windows release gate can run its test suite in the Python 3.12 Docker image when the host uses another version.
 - PostgreSQL 18
 - FFmpeg and ffprobe binaries on `PATH`
 - Node.js (for yt-dlp JS challenge support)
@@ -49,6 +49,7 @@ Operator cookie files are mounted read-only into the application container:
 - Environment Setting: `SOURCE_AUTH_COOKIE_ROOT=/run/mybots/cookies`
 
 If the directory does not exist on the host, the application starts normally and operates in anonymous mode.
+Add or atomically replace Netscape cookie files under a source-key subdirectory, for example `runtime/cookies/youtube/account.txt`. The registry rescans on its configured interval and tracks file metadata revisions in PostgreSQL. Never put cookie contents in `.env` or a job payload.
 
 ---
 
@@ -68,6 +69,7 @@ alembic downgrade -1
 ```
 
 In Docker Compose, the `migrate` service runs once on startup and must complete before `mybots-app` launches.
+The app service has a 180-second stop grace period so SIGTERM can stop claims, wait for active jobs, and close database connections. Jobs still running after their worker grace period are recovered through leases.
 
 ---
 
@@ -90,9 +92,6 @@ pg_restore -U mybots_app -d mybots -v /backup/mybots_20261010_120000.dump
 
 ## 5. Diagnostics & Health Monitoring
 
-The application outputs structured JSON logs. Diagnostic events include:
-- `source_access_attempt`: Records `source_key`, `access_mode` (`anonymous` vs `cookie`), opaque `profile_id`, and `outcome`.
-- `job_claimed` / `job_completed`: Tracks execution duration and status.
-- `callback_answer_failed`: Identifies network issues communicating with Telegram Bot API.
+The application outputs structured JSON logs. Current diagnostic events include `runtime_ready`, `job_worker_started`, `job_succeeded`, `job_retryable_error`, and `callback_answer_failed`. They carry opaque IDs and status fields; profile selection is also visible through persisted `sources.auth_profiles` health metadata.
 
-Sensitive values (bot tokens, passwords, session cookies) are automatically redacted in all structured log lines.
+Sensitive values are handled by the structured log redactor. Operators should still avoid passing secret material in custom log fields or exception text.

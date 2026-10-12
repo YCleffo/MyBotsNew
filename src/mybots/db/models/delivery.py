@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime
-from typing import Any
 
 from sqlalchemy import BigInteger, ForeignKey, Integer, String, Text
 from sqlalchemy.dialects.postgresql import ENUM as PG_ENUM
@@ -10,6 +9,7 @@ from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
+from mybots.core.types import JSONObject
 from mybots.db.models.base import Base
 
 delivery_target_kind_enum = PG_ENUM(
@@ -66,7 +66,7 @@ class DeliveryRow(Base):
     idempotency_key: Mapped[str] = mapped_column(String(160), nullable=False)
     caption: Mapped[str | None] = mapped_column(Text)
     telegram_message_id: Mapped[int | None] = mapped_column(BigInteger)
-    response_metadata: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
+    response_metadata: Mapped[JSONObject] = mapped_column(JSONB, nullable=False, default=dict)
     last_error_code: Mapped[str | None] = mapped_column(String(128))
     last_error_message: Mapped[str | None] = mapped_column(Text)
     telegram_chat_id: Mapped[int | None] = mapped_column(BigInteger)
@@ -91,15 +91,25 @@ class DeliveryItemRow(Base):
     )
     position: Mapped[int] = mapped_column(Integer, nullable=False)
     caption: Mapped[str | None] = mapped_column(Text)
-    metadata_: Mapped[dict[str, Any]] = mapped_column(
-        "metadata", JSONB, nullable=False, default=dict
-    )
+    metadata_: Mapped[JSONObject] = mapped_column("metadata", JSONB, nullable=False, default=dict)
     status: Mapped[str] = mapped_column(String(32), nullable=False)
     telegram_message_id: Mapped[int | None] = mapped_column(BigInteger)
     telegram_file_id: Mapped[str | None] = mapped_column(Text)
     telegram_file_unique_id: Mapped[str | None] = mapped_column(Text)
-    response_metadata: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
+    response_metadata: Mapped[JSONObject] = mapped_column(JSONB, nullable=False, default=dict)
     last_error_code: Mapped[str | None] = mapped_column(String(128))
     last_error_message: Mapped[str | None] = mapped_column(Text)
     sent_at: Mapped[datetime | None] = mapped_column()
+    updated_at: Mapped[datetime] = mapped_column(nullable=False)
+
+
+class TelegramFileCacheRow(Base):
+    """Bot-scoped reusable Telegram file ID for an available media asset."""
+
+    __tablename__ = "telegram_file_cache"
+    __table_args__ = ({"schema": "delivery"},)
+    asset_id: Mapped[uuid.UUID] = mapped_column(
+        PG_UUID(as_uuid=True), ForeignKey("media.assets.id", ondelete="CASCADE"), primary_key=True
+    )
+    file_id: Mapped[str] = mapped_column(Text, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(nullable=False)

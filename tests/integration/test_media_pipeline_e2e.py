@@ -32,10 +32,11 @@ from mybots.db.repositories.downloads import DownloadRepositoryImpl
 from mybots.db.repositories.jobs import JobRepositoryImpl
 from mybots.db.repositories.sources import SourceRepositoryImpl
 from mybots.db.repositories.users import UserRepositoryImpl
-from mybots.downloads.handler import DownloadJobHandler
+from mybots.downloads.handler import AssetAcquisitionJobHandler, DownloadJobHandler
 from mybots.downloads.models import DownloadItemStatus, DownloadRequestCreateInput
 from mybots.downloads.service import DownloadRequestService
 from mybots.jobs.handlers import JobHandlerRegistry
+from mybots.jobs.models import JobResourceClass
 from mybots.jobs.service import JobService
 from mybots.jobs.terminal import JobTerminalReconciler
 from mybots.jobs.worker import JobWorker
@@ -86,7 +87,14 @@ class GenericSourceRepository(SourceRepositoryImpl):
 
 
 class Pipeline:
-    def __init__(self, sessions: Any, temp: Path, responder: Any, total_limit: int = 4096) -> None:
+    def __init__(
+        self,
+        sessions: Any,
+        temp: Path,
+        responder: Any,
+        total_limit: int = 4096,
+        durable_fanout: bool = False,
+    ) -> None:
         self.sessions = sessions
         self.calls: list[str] = []
 
@@ -122,9 +130,12 @@ class Pipeline:
             self.fetch,
             MediaProbe("ffprobe"),
             max_total_bytes_per_item=total_limit,
+            job_service=self.job_service if durable_fanout else None,
         )
         registry = JobHandlerRegistry()
         registry.register(self.handler)
+        if durable_fanout:
+            registry.register(AssetAcquisitionJobHandler(self.handler))
         registry.freeze()
         self.terminal = JobTerminalReconciler(self.downloads, DeliveryRepositoryImpl())
         self.worker = JobWorker(
@@ -160,6 +171,19 @@ class Pipeline:
                     "phase6-e2e",
                     90,
                     allowed_job_types=["download"],
+                    queue_name=self.queue,
+                )
+        assert claimed is not None
+        await self.worker.run_job(*claimed)
+
+    async def run_one_asset(self) -> None:
+        async with self.sessions() as session:
+            async with session.begin():
+                claimed = await self.jobs.claim_next_job(
+                    session,
+                    "phase6-asset",
+                    90,
+                    allowed_job_types=["asset_acquisition"],
                     queue_name=self.queue,
                 )
         assert claimed is not None
@@ -260,6 +284,7 @@ class PipelineFactory(Protocol):
         self,
         responder: Callable[[httpx.Request], Any],
         total_limit: int = 4096,
+        durable_fanout: bool = False,
     ) -> Pipeline: ...
 
 
@@ -275,8 +300,9 @@ async def pipeline(tmp_path: Path) -> AsyncGenerator[PipelineFactory, None]:
         def factory(
             responder: Callable[[httpx.Request], Any],
             total_limit: int = 4096,
+            durable_fanout: bool = False,
         ) -> Pipeline:
-            return Pipeline(sessions, tmp_path, responder, total_limit)
+            return Pipeline(sessions, tmp_path, responder, total_limit, durable_fanout)
 
         yield factory
     finally:
@@ -379,6 +405,53 @@ async def test_collection_order_and_total_budget(pipeline: PipelineFactory) -> N
     assert len([asset for asset in rows["assets"] if asset.state == "available"]) == 2
     assert "https://media.example/3.png" not in app.calls
     assert not list(app.storage.temp_root.glob("mybots-*"))
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_durable_collection_children_complete_independently(
+    pipeline: PipelineFactory,
+) -> None:
+    def respond(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/article":
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/html"},
+                text='<img src="/one.png"><img src="/two.png">',
+            )
+        return httpx.Response(200, headers={"content-type": "image/png"}, content=PNG)
+
+    app = pipeline(respond, durable_fanout=True)
+    request_id, parent_job_id = await app.create("https://media.example/article")
+    await app.run_one()
+    async with app.sessions() as session:
+        parent = await session.get(JobRow, parent_job_id)
+        children = (
+            (
+                await session.execute(
+                    select(JobRow)
+                    .where(JobRow.parent_job_id == parent_job_id)
+                    .order_by(JobRow.created_at, JobRow.id)
+                )
+            )
+            .scalars()
+            .all()
+        )
+    assert parent is not None and parent.status == "succeeded"
+    assert len(children) == 2
+    assert all(
+        child.type == "asset_acquisition" and child.status == "pending" for child in children
+    )
+    assert (await app.rows(request_id))["items"][0].status == "running"
+
+    await app.run_one_asset()
+    assert (await app.rows(request_id))["items"][0].status == "running"
+    await app.run_one_asset()
+    rows = await app.rows(request_id)
+    assert rows["items"][0].status == "completed"
+    assert rows["request"].status == "completed"
+    assert len([asset for asset in rows["assets"] if asset.state == "available"]) == 2
+    assert [link.position for link in rows["links"]] == [1, 2]
 
 
 @pytest.mark.integration
@@ -584,3 +657,44 @@ async def test_terminal_sweep_repairs_running_item_with_safe_error(
     assert rows["items"][0].status == "failed"
     assert rows["items"][0].error_code == "unhandled_exception"
     assert rows["items"][0].error_message == "Download failed"
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_reclaimed_duplicate_download_skips_completed_item(
+    pipeline: PipelineFactory,
+) -> None:
+    app = pipeline(
+        lambda _req: httpx.Response(200, headers={"content-type": "image/png"}, content=PNG)
+    )
+    request_id, _ = await app.create("https://media.example/already-complete.png")
+    await app.run_one()
+    rows = await app.rows(request_id)
+    item_id = rows["items"][0].id
+    assert rows["request"].status == "completed"
+    initial_calls = len(app.calls)
+    assert initial_calls > 0
+
+    async with app.sessions() as session:
+        async with session.begin():
+            duplicate, created = await app.job_service.enqueue(
+                session,
+                "download",
+                JobResourceClass.NETWORK,
+                uuid.uuid4().hex,
+                {"request_item_id": str(item_id)},
+                request_id=request_id,
+                request_item_id=item_id,
+            )
+            assert created
+            duplicate_row = await session.get(JobRow, duplicate.id)
+            assert duplicate_row is not None
+            duplicate_row.queue_name = app.queue
+
+    await app.run_one()
+    rows = await app.rows(request_id)
+    assert rows["request"].status == "completed"
+    assert len(app.calls) == initial_calls
+    async with app.sessions() as session:
+        duplicate_row = await session.get(JobRow, duplicate.id)
+        assert duplicate_row is not None and duplicate_row.status == "succeeded"

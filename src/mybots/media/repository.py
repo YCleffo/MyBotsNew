@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from uuid import UUID
 
@@ -36,7 +37,7 @@ class MediaRepository:
         title: str | None,
         description: str | None,
         author: str | None,
-        metadata: dict[str, object],
+        metadata: Mapping[str, object],
         original: str,
         normalized: str,
         duration_ms: int | None = None,
@@ -131,7 +132,7 @@ class MediaRepository:
         title: str | None,
         description: str | None,
         author: str | None,
-        metadata: dict[str, object],
+        metadata: Mapping[str, object],
     ) -> MediaItemRow:
         stmt = insert(MediaItemRow).values(
             id=new_id(),
@@ -170,7 +171,7 @@ class MediaRepository:
         title: str | None,
         description: str | None,
         author: str | None,
-        metadata: dict[str, object],
+        metadata: Mapping[str, object],
     ) -> MediaCollectionRow:
         stmt = (
             insert(MediaCollectionRow)
@@ -271,14 +272,34 @@ class MediaRepository:
         kind: str,
         media_kind: str,
     ) -> MediaAssetRow:
+        valid_asset_kinds = {
+            "original",
+            "normalized",
+            "remuxed",
+            "transcoded",
+            "audio",
+            "video_note",
+            "thumbnail",
+            "cover",
+            "subtitle",
+            "metadata",
+        }
+        eff_kind = kind if kind in valid_asset_kinds else "original"
+        valid_media_kinds = {"video", "audio", "image", "animation", "document", "unknown"}
+        eff_media_kind = (
+            media_kind
+            if media_kind in valid_media_kinds
+            else ("image" if kind in ("thumbnail", "cover", "image") else "video")
+        )
+
         await session.execute(
             insert(MediaAssetRow)
             .values(
                 id=new_id(),
                 media_item_id=media_item_id,
-                kind=kind,
-                media_kind=media_kind,
-                asset_role=asset_role,
+                kind=eff_kind,
+                media_kind=eff_media_kind,
+                asset_role=asset_role or "original",
                 state="creating",
                 variant_key=variant_key,
                 storage_key=storage_key,

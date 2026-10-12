@@ -2,17 +2,21 @@ import asyncio
 import hashlib
 from collections.abc import AsyncIterator, Mapping
 from pathlib import Path
+from typing import cast
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from mybots.core.errors import PermanentJobError, RetryableJobError
-from mybots.db.models.downloads import DownloadRequestItemRow
-from mybots.db.models.media import MediaAssetRow
+from mybots.core.types import JSONObject
+from mybots.db.models.downloads import DownloadRequestItemRow, DownloadRequestRow
+from mybots.db.models.jobs import JobRow
+from mybots.db.models.media import MediaAssetRow, MediaOriginRow
 from mybots.downloads.models import DownloadAction, DownloadItemStatus
 from mybots.downloads.service import DownloadRequestService
-from mybots.jobs.models import JobExecutionContext, JobResult
+from mybots.jobs.models import JobExecutionContext, JobResourceClass, JobResult
+from mybots.jobs.service import JobService
 from mybots.media.image_probe import ImageProbe
 from mybots.media.probe import (
     MediaInspectionResult,
@@ -21,6 +25,7 @@ from mybots.media.probe import (
     normalize_ffprobe,
 )
 from mybots.media.service import MediaService
+from mybots.sources.access.models import AuthProfileRef, SourceAccessFailure
 from mybots.sources.fetch import FetchBackendRegistry, FetchSpec
 from mybots.sources.models import DownloadContext
 from mybots.sources.registry import SourceRegistry
@@ -53,6 +58,51 @@ class AcquisitionBudget:
             self.consumed_bytes = new_total
 
 
+def _spec_payload(spec: FetchSpec) -> dict[str, object]:
+    """Persist only public fetch intent and an opaque profile reference."""
+    if spec.headers:
+        raise PermanentJobError("Fetch headers cannot be stored in a job", "unsafe_fetch_intent")
+    if spec.expires_at is not None:
+        raise PermanentJobError("Expiring fetch intent cannot be queued", "expiring_fetch_intent")
+    return {
+        "backend_key": spec.backend_key,
+        "locator": spec.locator,
+        "variant_key": spec.variant_key,
+        "metadata": spec.metadata,
+        "max_bytes": spec.max_bytes,
+        "source_key": spec.source_key,
+        "auth_profile": {
+            "source_key": spec.auth_profile.source_key,
+            "profile_id": spec.auth_profile.profile_id,
+        }
+        if spec.auth_profile
+        else None,
+    }
+
+
+def _spec_from_payload(raw: object) -> FetchSpec:
+    if not isinstance(raw, dict):
+        raise PermanentJobError("Missing asset fetch intent", "invalid_asset_job")
+    data = cast(Mapping[str, object], raw)
+    profile = data.get("auth_profile")
+    auth_ref = None
+    if isinstance(profile, dict):
+        profile_data = cast(Mapping[str, object], profile)
+        auth_ref = AuthProfileRef(str(profile_data["source_key"]), str(profile_data["profile_id"]))
+    metadata = data.get("metadata")
+    if not isinstance(metadata, dict):
+        raise PermanentJobError("Invalid asset fetch metadata", "invalid_asset_job")
+    return FetchSpec(
+        backend_key=str(data["backend_key"]),
+        locator=str(data["locator"]),
+        variant_key=str(data["variant_key"]),
+        metadata=cast(JSONObject, metadata),
+        max_bytes=int(str(data["max_bytes"])) if data.get("max_bytes") is not None else None,
+        auth_profile=auth_ref,
+        source_key=str(data["source_key"]) if data.get("source_key") else None,
+    )
+
+
 class DownloadJobHandler:
     job_type = "download"
 
@@ -69,6 +119,7 @@ class DownloadJobHandler:
         image_probe: ImageProbe | None = None,
         max_total_bytes_per_item: int | None = None,
         max_acquisition_concurrency: int = 4,
+        job_service: JobService | None = None,
     ) -> None:
         self.sessions = session_factory
         self.download_service = download_service
@@ -81,9 +132,19 @@ class DownloadJobHandler:
         self.image_probe = image_probe or ImageProbe()
         self.max_total_bytes_per_item = max_total_bytes_per_item
         self.max_acquisition_concurrency = max_acquisition_concurrency
+        self.job_service = job_service
 
     @staticmethod
-    def _job_error(exc: Exception) -> Exception:
+    def job_error(exc: Exception) -> Exception:
+        if isinstance(exc, SourceAccessFailure):
+            code = f"source_access_{exc.kind.value}"
+            if exc.retryable:
+                return RetryableJobError(
+                    "Source is temporarily unavailable",
+                    code,
+                    retry_after_seconds=exc.cooldown_seconds,
+                )
+            return PermanentJobError("Source content is unavailable", code)
         if isinstance(exc, RemoteHttpStatusError) and exc.status_code in {
             408,
             429,
@@ -125,7 +186,7 @@ class DownloadJobHandler:
         except OSError:
             return False
 
-    async def _acquire_single_asset(
+    async def acquire_single_asset(
         self,
         context: JobExecutionContext,
         spec: FetchSpec,
@@ -134,6 +195,8 @@ class DownloadJobHandler:
         kind: str,
         budget: AcquisitionBudget,
         semaphore: asyncio.Semaphore,
+        request_item_id: UUID | None = None,
+        total_limit: int | None = None,
     ) -> None:
         async with semaphore:
             context.raise_if_cancelled()
@@ -144,6 +207,11 @@ class DownloadJobHandler:
                 await budget.add_and_check(size_bytes)
                 inspection = await self._inspect(final_path, kind, None)
             else:
+                if budget.total_limit is not None and budget.consumed_bytes >= budget.total_limit:
+                    raise PermanentJobError(
+                        "Collection exceeds configured total size limit",
+                        "collection_size_limit_exceeded",
+                    )
                 async with self.fetch_backends.require(spec.backend_key).stream(spec) as response:
 
                     async def cancellable_chunks() -> AsyncIterator[bytes]:
@@ -170,6 +238,30 @@ class DownloadJobHandler:
             context.raise_if_cancelled()
             async with self.sessions() as session:
                 async with session.begin():
+                    if request_item_id is not None and total_limit is not None:
+                        # Cross-worker collection budget: lock the request item,
+                        # then count committed sibling assets before finalizing.
+                        await session.execute(
+                            select(DownloadRequestItemRow.id)
+                            .where(DownloadRequestItemRow.id == request_item_id)
+                            .with_for_update()
+                        )
+                        consumed = await session.scalar(
+                            select(func.coalesce(func.sum(MediaAssetRow.size_bytes), 0)).where(
+                                MediaAssetRow.media_item_id.in_(
+                                    select(MediaOriginRow.media_item_id).where(
+                                        MediaOriginRow.request_item_id == request_item_id
+                                    )
+                                ),
+                                MediaAssetRow.state == "available",
+                                MediaAssetRow.id != asset_id,
+                            )
+                        )
+                        if int(consumed or 0) + size_bytes > total_limit:
+                            raise PermanentJobError(
+                                "Collection exceeds configured total size limit",
+                                "collection_size_limit_exceeded",
+                            )
                     await self.media.repository.mark_asset_available(
                         session,
                         asset_id,
@@ -194,6 +286,17 @@ class DownloadJobHandler:
                         error_code="request_item_not_found",
                         error_message="Request item not found",
                     )
+                if item.status == DownloadItemStatus.COMPLETED.value:
+                    return JobResult(True, {"request_item_id": str(item_id), "reused": True})
+                if item.status in {
+                    DownloadItemStatus.FAILED.value,
+                    DownloadItemStatus.CANCELLED.value,
+                }:
+                    return JobResult(
+                        False,
+                        error_code="request_item_terminal",
+                        error_message="Request item is already terminal",
+                    )
                 await self.download_service.transition_item_status(
                     session, item_id, DownloadItemStatus.RUNNING
                 )
@@ -217,10 +320,10 @@ class DownloadJobHandler:
                 DownloadContext(item_id, original_url, normalized_url, action)
             )
         except Exception as exc:
-            raise self._job_error(exc) from exc
+            raise self.job_error(exc) from exc
         context.raise_if_cancelled()
 
-        reservations: list[tuple[FetchSpec, str, UUID, str]] = []
+        reservations: list[tuple[FetchSpec, str, UUID, str, UUID]] = []
         consumed_bytes = 0
         total_limit = resolved.max_total_bytes
         if total_limit is None:
@@ -263,48 +366,79 @@ class DownloadJobHandler:
                         )
                         if variant is None or variant.fetch_spec is None:
                             raise ValueError("resolved item has no fetchable variant")
+                        m_kind = (
+                            "image"
+                            if variant.kind in ("image", "thumbnail", "cover")
+                            else ("audio" if variant.kind == "audio" else "video")
+                        )
                         key = f"assets/{media_item_id}/{variant.fetch_spec.variant_key}"
                         asset = await self.media.repository.reserve_asset(
                             session,
                             media_item_id,
                             variant.fetch_spec.variant_key,
                             key,
-                            variant.asset_role,
-                            variant.asset_role,
+                            variant.asset_role or "original",
                             variant.kind,
+                            m_kind,
                         )
                         valid_available = self._asset_file_is_valid(asset)
                         if not valid_available:
                             if asset.state == "available":
                                 await self.media.repository.mark_asset_creating(session, asset.id)
-                            reservations.append((variant.fetch_spec, key, asset.id, variant.kind))
+                            reservations.append(
+                                (variant.fetch_spec, key, asset.id, variant.kind, media_item_id)
+                            )
 
-        # Fetch/store is outside DB with bounded parallel fan-out; every asset finalization is a short TX.
+        # Production fan-out: child jobs have independent leases, retries, and
+        # attempt histories. The graph and all children commit atomically.
+        if self.job_service is not None and reservations:
+            async with self.sessions() as session:
+                async with session.begin():
+                    request = await session.get(DownloadRequestRow, item.request_id)
+                    for spec, storage_key, asset_id, kind, media_item_id in reservations:
+                        child, _ = await self.job_service.enqueue(
+                            session,
+                            "asset_acquisition",
+                            JobResourceClass.NETWORK,
+                            f"asset:{item_id}:{asset_id}",
+                            {
+                                "request_item_id": str(item_id),
+                                "asset_id": str(asset_id),
+                                "storage_key": storage_key,
+                                "kind": kind,
+                                "spec": _spec_payload(spec),
+                                "total_limit": total_limit,
+                            },
+                            priority=60,
+                            owner_user_id=request.user_id if request else None,
+                            request_id=item.request_id,
+                            request_item_id=item_id,
+                            media_item_id=media_item_id,
+                            parent_job_id=context.job.id,
+                            max_attempts=context.job.max_attempts,
+                        )
+                        child_row = await session.get(JobRow, child.id)
+                        if child_row is not None:
+                            child_row.queue_name = context.job.queue_name
+            return JobResult(True, {"request_item_id": str(item_id), "children": len(reservations)})
+
+        # Legacy isolated handler mode remains useful for low-level media tests.
         if reservations:
             budget = AcquisitionBudget(consumed_bytes, total_limit)
-            semaphore = asyncio.Semaphore(self.max_acquisition_concurrency)
-            tasks = [
-                asyncio.create_task(
-                    self._acquire_single_asset(
+            semaphore = asyncio.Semaphore(1)
+            for spec, storage_key, asset_id, kind, _media_item_id in reservations:
+                context.raise_if_cancelled()
+                try:
+                    await self.acquire_single_asset(
                         context, spec, storage_key, asset_id, kind, budget, semaphore
                     )
-                )
-                for spec, storage_key, asset_id, kind in reservations
-            ]
-            try:
-                await asyncio.gather(*tasks)
-            except Exception as exc:
-                for task in tasks:
-                    if not task.done():
-                        task.cancel()
-                await asyncio.gather(*tasks, return_exceptions=True)
-                mapped = self._job_error(exc)
-                if isinstance(mapped, PermanentJobError):
-                    async with self.sessions() as session:
-                        async with session.begin():
-                            for _spec, _key, remaining_id, _kind in reservations:
-                                await self.media.repository.mark_asset_failed(session, remaining_id)
-                raise mapped from exc
+                except Exception as exc:
+                    mapped = self.job_error(exc)
+                    if isinstance(mapped, PermanentJobError):
+                        async with self.sessions() as session:
+                            async with session.begin():
+                                await self.media.repository.mark_asset_failed(session, asset_id)
+                    raise mapped from exc
 
         # TX final: DownloadRequestService recomputes the parent aggregate.
         async with self.sessions() as session:
@@ -321,3 +455,42 @@ class DownloadJobHandler:
             raise PermanentJobError(
                 "Collection exceeds configured total size limit", "collection_size_limit_exceeded"
             )
+
+
+class AssetAcquisitionJobHandler:
+    """Execute one independently durable media-asset acquisition."""
+
+    job_type = "asset_acquisition"
+
+    def __init__(self, download_handler: DownloadJobHandler) -> None:
+        self.download_handler = download_handler
+
+    async def execute(
+        self, context: JobExecutionContext, payload: Mapping[str, object]
+    ) -> JobResult:
+        try:
+            asset_id = UUID(str(payload["asset_id"]))
+            item_id = UUID(str(payload["request_item_id"]))
+            storage_key = str(payload["storage_key"])
+            kind = str(payload["kind"])
+            spec = _spec_from_payload(payload["spec"])
+            total_limit = (
+                int(str(payload["total_limit"])) if payload.get("total_limit") is not None else None
+            )
+        except (KeyError, TypeError, ValueError) as exc:
+            raise PermanentJobError("Invalid asset job payload", "invalid_asset_job") from exc
+        try:
+            await self.download_handler.acquire_single_asset(
+                context,
+                spec,
+                storage_key,
+                asset_id,
+                kind,
+                AcquisitionBudget(0, None),
+                asyncio.Semaphore(1),
+                request_item_id=item_id,
+                total_limit=total_limit,
+            )
+        except Exception as exc:
+            raise self.download_handler.job_error(exc) from exc
+        return JobResult(True, {"asset_id": str(asset_id)})

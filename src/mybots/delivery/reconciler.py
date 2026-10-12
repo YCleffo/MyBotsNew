@@ -82,6 +82,7 @@ class DeliveryReconciler:
                     JobResourceClass.TELEGRAM,
                     f"delivery:{delivery.id}",
                     {"delivery_id": str(delivery.id), "message_only": "failed"},
+                    priority=20,
                     owner_user_id=delivery.user_id,
                     request_id=delivery.download_request_id,
                 )
@@ -95,12 +96,6 @@ class DeliveryReconciler:
             first_item = assets[0][1]
             first_asset = assets[0][0]
 
-            # Load domain request and source information
-            request_row = (
-                await session.get(DownloadRequestRow, delivery.download_request_id)
-                if delivery.download_request_id
-                else None
-            )
             source_row = (
                 await session.get(SourceRow, first_item.source_id) if first_item.source_id else None
             )
@@ -119,14 +114,47 @@ class DeliveryReconciler:
                 for index, (asset, _item, _req_pos, _res_pos, _act) in enumerate(assets, 1)
             ]
 
+            # Resolve exact item origin URL, avoiding user raw_input text
+            item_original_url = ""
+            origin_row = (
+                (
+                    await session.execute(
+                        select(MediaOriginRow).where(MediaOriginRow.media_item_id == first_item.id)
+                    )
+                )
+                .scalars()
+                .first()
+            )
+            if (
+                origin_row is not None
+                and origin_row.origin_ref
+                and origin_row.origin_ref.startswith(("http://", "https://"))
+            ):
+                item_original_url = origin_row.origin_ref
+            elif delivery.download_request_id:
+                req_item = (
+                    (
+                        await session.execute(
+                            select(DownloadRequestItemRow)
+                            .where(
+                                DownloadRequestItemRow.request_id == delivery.download_request_id
+                            )
+                            .order_by(DownloadRequestItemRow.position.asc())
+                        )
+                    )
+                    .scalars()
+                    .first()
+                )
+                if req_item is not None:
+                    item_original_url = req_item.original_url
+            if not item_original_url:
+                item_original_url = first_item.canonical_url or ""
+
             presentation = ResultPresentationBuilder.build(
                 request_id=delivery.download_request_id or delivery.id,
                 source_key=source_row.key if source_row else "web",
                 source_title=source_row.title if source_row else None,
-                original_url=(
-                    request_row.raw_input if request_row and request_row.raw_input else ""
-                )
-                or (first_item.canonical_url or ""),
+                original_url=item_original_url,
                 title=first_item.title,
                 description=first_item.description,
                 author=first_item.author_name,
@@ -205,7 +233,7 @@ class DeliveryReconciler:
 
             job_payload: dict[str, object] = {
                 "delivery_id": str(delivery.id),
-                "partial": request_status == "partially_completed",
+                "partial": request_status in {"partially_completed", "failed"},
             }
             if actions_payload:
                 job_payload["actions"] = actions_payload
@@ -216,6 +244,7 @@ class DeliveryReconciler:
                 JobResourceClass.TELEGRAM,
                 f"delivery:{delivery.id}",
                 job_payload,
+                priority=20,
                 owner_user_id=delivery.user_id,
                 request_id=delivery.download_request_id,
             )

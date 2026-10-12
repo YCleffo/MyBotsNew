@@ -8,7 +8,7 @@ The development trajectory for MyBots is structured into sequential milestones:
 - Generic source access layer: anonymous-first, cookie pools, profile health durability, rotation, and resolve-to-fetch affinity.
 - Result presentation engine with dynamic source labeling and interactive Telegram actions ("Описание", "Аудио").
 - Durable jobs engine with resource class isolation, atomic deduplication, and anti-stampede concurrency locking.
-- Bounded parallel collection acquisition fan-out with per-asset retry and parent cancellation propagation.
+- Durable per-asset collection acquisition jobs with per-asset retry and a shared size budget.
 - Zero forbidden type suppressions, strict Pyright typing, and consolidated release gate.
 
 ---

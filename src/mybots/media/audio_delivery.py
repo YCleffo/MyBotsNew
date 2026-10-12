@@ -1,0 +1,130 @@
+"""Durable Telegram audio delivery, independent of CPU derivation."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from datetime import UTC, datetime
+from typing import cast
+from uuid import UUID
+
+from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from mybots.core.errors import PermanentJobError, RetryableJobError
+from mybots.db.models.delivery import TelegramFileCacheRow
+from mybots.db.models.media import MediaAssetRow
+from mybots.jobs.models import JobExecutionContext, JobResult
+from mybots.storage.service import StorageService
+from mybots.telegram.errors import TelegramApiError, TelegramTransportError
+from mybots.telegram.gateway import TelegramGateway
+
+
+class AudioDeliveryJobHandler:
+    job_type = "audio_send"
+
+    def __init__(
+        self,
+        session_factory: async_sessionmaker[AsyncSession],
+        gateway: TelegramGateway,
+        storage: StorageService,
+    ) -> None:
+        self.sessions = session_factory
+        self.gateway = gateway
+        self.storage = storage
+
+    async def execute(
+        self, context: JobExecutionContext, payload: Mapping[str, object]
+    ) -> JobResult:
+        try:
+            media_item_id = UUID(str(payload["media_item_id"]))
+            chat_id = int(str(payload["chat_id"]))
+            quality = str(payload.get("quality_profile", "standard"))
+        except (KeyError, TypeError, ValueError) as exc:
+            raise PermanentJobError(
+                "Invalid audio delivery payload", "invalid_audio_delivery"
+            ) from exc
+
+        context.raise_if_cancelled()
+        async with self.sessions() as session:
+            asset = (
+                (
+                    await session.execute(
+                        select(MediaAssetRow)
+                        .where(
+                            MediaAssetRow.media_item_id == media_item_id,
+                            MediaAssetRow.media_kind == "audio",
+                            MediaAssetRow.state == "available",
+                        )
+                        .order_by((MediaAssetRow.variant_key == f"audio:{quality}").desc())
+                    )
+                )
+                .scalars()
+                .first()
+            )
+            if asset is None:
+                raise RetryableJobError("Audio derivative is not available", "audio_not_ready")
+            cached = await session.get(TelegramFileCacheRow, asset.id)
+            asset_id, storage_key = asset.id, asset.storage_key
+            file_id = cached.file_id if cached is not None else None
+
+        response: object | None = None
+        if file_id:
+            try:
+                response = await self.gateway.send_audio_by_file_id(chat_id, file_id)
+            except TelegramApiError as exc:
+                if exc.status_code != 400:
+                    raise self._telegram_error(exc) from exc
+                # Telegram rejected an obsolete cached file ID. Upload the file.
+
+        if response is None:
+            path = self.storage.resolve_path(storage_key)
+            if not path.is_file():
+                raise RetryableJobError("Audio file is missing", "audio_file_missing")
+            context.raise_if_cancelled()
+            try:
+                response = await self.gateway.send_audio(chat_id, path)
+            except (TelegramApiError, TelegramTransportError) as exc:
+                raise self._telegram_error(exc) from exc
+
+        actual_file_id = self._file_id(response)
+        if actual_file_id:
+            async with self.sessions() as session:
+                async with session.begin():
+                    await session.execute(
+                        pg_insert(TelegramFileCacheRow)
+                        .values(
+                            asset_id=asset_id,
+                            file_id=actual_file_id,
+                            updated_at=datetime.now(UTC),
+                        )
+                        .on_conflict_do_update(
+                            index_elements=["asset_id"],
+                            set_={
+                                "file_id": actual_file_id,
+                                "updated_at": datetime.now(UTC),
+                            },
+                        )
+                    )
+        return JobResult(True, {"asset_id": str(asset_id)})
+
+    @staticmethod
+    def _file_id(response: object) -> str | None:
+        if not isinstance(response, dict):
+            return None
+        result = cast(Mapping[str, object], response)
+        audio = result.get("audio")
+        if not isinstance(audio, dict):
+            return None
+        value = cast(Mapping[str, object], audio).get("file_id")
+        return value if isinstance(value, str) and value else None
+
+    @staticmethod
+    def _telegram_error(exc: TelegramApiError | TelegramTransportError) -> Exception:
+        if isinstance(exc, TelegramApiError) and exc.permanent:
+            return PermanentJobError("Telegram rejected audio delivery", "telegram_audio_rejected")
+        return RetryableJobError(
+            "Telegram audio delivery is temporarily unavailable",
+            "telegram_audio_retryable",
+            retry_after_seconds=exc.retry_after if isinstance(exc, TelegramApiError) else None,
+        )

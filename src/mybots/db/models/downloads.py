@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime
-from typing import Any
 
 from sqlalchemy import BigInteger, ForeignKey, Integer, String, Text
 from sqlalchemy.dialects.postgresql import ENUM as PG_ENUM
@@ -12,6 +11,7 @@ from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
+from mybots.core.types import JSONObject
 from mybots.db.models.base import Base
 
 download_request_status_enum = PG_ENUM(
@@ -113,7 +113,7 @@ class DownloadRequestItemRow(Base):
     normalized_url: Mapped[str | None] = mapped_column(Text, nullable=True)
     url_hash: Mapped[str] = mapped_column(String(64), nullable=False)
     external_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
-    options: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
+    options: Mapped[JSONObject] = mapped_column(JSONB, nullable=False, default=dict)
     error_code: Mapped[str | None] = mapped_column(String(128), nullable=True)
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(nullable=False)

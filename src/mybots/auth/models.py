@@ -4,10 +4,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any
 from uuid import UUID
 
 from mybots.core.models import User
+from mybots.core.types import JSONObject
 
 
 @dataclass(frozen=True, slots=True)
@@ -34,8 +34,8 @@ class TelegramWebAppInitData:
     hash: str
     user: TelegramWebAppUser
     query_id: str | None = None
-    receiver: Any | None = None
-    chat: Any | None = None
+    receiver: JSONObject | None = None
+    chat: JSONObject | None = None
     chat_type: str | None = None
     chat_instance: str | None = None
     start_param: str | None = None

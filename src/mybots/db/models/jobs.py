@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime
-from typing import Any
 
 from sqlalchemy import ForeignKey, Integer, SmallInteger, String, Text
 from sqlalchemy.dialects.postgresql import ENUM as PG_ENUM
@@ -12,6 +11,7 @@ from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
+from mybots.core.types import JSONObject
 from mybots.db.models.base import Base
 
 job_status_enum = PG_ENUM(
@@ -86,8 +86,8 @@ class JobRow(Base):
         nullable=True,
     )
     payload_version: Mapped[int] = mapped_column(SmallInteger, nullable=False, default=1)
-    payload: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
-    result: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
+    payload: Mapped[JSONObject] = mapped_column(JSONB, nullable=False, default=dict)
+    result: Mapped[JSONObject | None] = mapped_column(JSONB, nullable=True)
     idempotency_key: Mapped[str] = mapped_column(String(160), nullable=False)
     concurrency_key: Mapped[str | None] = mapped_column(String(160), nullable=True)
     dedupe_key: Mapped[str | None] = mapped_column(String(160), nullable=True)
@@ -143,4 +143,4 @@ class JobAttemptRow(Base):
     finished_at: Mapped[datetime | None] = mapped_column(nullable=True)
     error_code: Mapped[str | None] = mapped_column(String(128), nullable=True)
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
-    metrics: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
+    metrics: Mapped[JSONObject] = mapped_column(JSONB, nullable=False, default=dict)

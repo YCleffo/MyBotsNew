@@ -7,7 +7,7 @@ MyBots is a modular, production-grade media service engineered for reliable, hig
 ```mermaid
 graph TD
     A[Telegram User] -->|URL or Action| B[Telegram Ingress / Polling]
-    B -->|Durable Append| C[(telegram.inbox_updates)]
+    B -->|Durable Append| C[(telegram.updates)]
     C -->|Dispatch| D[Telegram Router]
     D -->|Enqueue Job| E[(jobs.jobs Engine)]
     E -->|Claim with Lock| F[Job Workers]
@@ -15,7 +15,7 @@ graph TD
     G -->|Access Orchestration| H[Source Access Layer]
     H -->|Anonymous First / Cookies| I[Remote Source Platform]
     G -->|Persist Metadata| J[(media Schema)]
-    F -->|Parallel Fan-Out| K[Asset Acquisition]
+    F -->|Persist child jobs| K[Asset Acquisition]
     K -->|Store Media Files| L[Durable File Storage]
     F -->|Format Presentation| M[Result Presentation Builder]
     M -->|Enqueue Delivery| N[Delivery Reconciler]
@@ -27,8 +27,8 @@ graph TD
 ## 1. Pipeline Stages & Architectural Flow
 
 ### 1.1 Ingress & Durable Inbox
-- Updates received via Long Polling (`TelegramPollingClient`) or Webhook are recorded synchronously into PostgreSQL table `telegram.inbox_updates`.
-- Update state and offset tracking ensure exactly-once dispatch semantics and survival across process restarts.
+- Telegram polling updates are recorded in PostgreSQL table `telegram.updates` before routing.
+- Durable update state and offset tracking allow processing after a restart. External Bot API calls may be repeated if a process stops after Telegram accepts a request but before the local transaction commits.
 
 ### 1.2 Durable Jobs Engine
 - PostgreSQL 18 acts as the single, reliable queuing engine via tables `jobs.jobs` and `jobs.job_attempts`.
@@ -36,7 +36,7 @@ graph TD
 - **Resource Isolation**: Independent worker partitions guarantee that slow background network operations cannot starve latency-critical operations (Telegram deliveries, callbacks, cleanup).
 - **Concurrency & Deduplication**:
   - `dedupe_key`: Atomically deduplicates enqueues when an active job is already queued or running (e.g., repeated clicks on "Аудио").
-  - `concurrency_key`: Employs transactional PostgreSQL advisory locks to guarantee that jobs sharing an execution resource (e.g. specific account lease) never execute concurrently.
+  - `concurrency_key`: Restricts job execution concurrency; Source Access has its own distributed profile lease.
   - `priority`: Ascending integer sorting ensures urgent user actions are serviced before batch acquisition.
 
 ### 1.3 Generic Source Registry & Adapters
@@ -45,18 +45,16 @@ graph TD
 
 ### 1.4 Generic Source Access Layer
 - Authenticated requests are orchestrated by `SourceAccessService`, `AuthAttemptPlanner`, and `CookieProfileRegistry`.
-- **Anonymous-First**: All requests attempt unauthenticated access first. Cookie pools are touched only when typed remote barriers mandate authentication.
+- **Anonymous-First**: Adapters with `ANONYMOUS_THEN_COOKIE_POOL` attempt unauthenticated access first. `COOKIE_POOL_ONLY` adapters use credentials immediately.
 - **Health State & Restart Durability**: Profile health (`HEALTHY`, `COOLDOWN`, `QUARANTINED`, `INVALID`) is tracked durably in PostgreSQL schema `sources.auth_profiles`.
 - **Secret Isolation**: Cookie bodies and raw filesystem paths never enter the database, job payloads, logs, or user interfaces.
 - **Resolve-to-Fetch Affinity**: When metadata is resolved with a specific profile, subsequent asset acquisition favors the same profile to guarantee access continuity.
 
 ### 1.5 Media Graph & Asset Acquisition Fan-Out
 - Content resolution produces a media graph persisting canonical items, origins, collections, and deliverable assets.
-- For collections (e.g. multi-item galleries, carousels, playlists), `DownloadJobHandler` executes a **bounded parallel acquisition fan-out**:
-  - Concurrency is throttled via an asynchronous semaphore (`max_acquisition_concurrency`).
-  - Total collection download size is enforced dynamically using `AcquisitionBudget`.
-  - Parent job cancellation immediately terminates child download tasks.
-  - Partial retries download only missing or failed assets, reusing already downloaded files.
+- For collections, `DownloadJobHandler` persists the media graph and enqueues one `asset_acquisition` job per asset. Network workers claim child jobs independently.
+- A database lock enforces the total collection size as children finish. Job retries reuse completed assets, and terminal reconciliation aggregates partial success or failure into the request item.
+- Audio callbacks enqueue CPU derivation and dependent Telegram send jobs. Telegram file IDs are cached per asset in `delivery.telegram_file_cache`.
 
 ### 1.6 Result Presentation & Delivery
 - `ResultPresentationBuilder` transforms persisted media graph entities into a unified `ResultPresentation` DTO.
@@ -83,4 +81,5 @@ Strict layer separation is maintained across the repository:
    - Core domain models carry only opaque identifiers (`AuthProfileRef`, `token`), never secret strings, cookie jar objects, or filesystem paths.
 
 For details on Telegram Mini App client authentication and session isolation, see [WebApp Authentication Specification](WEBAPP_AUTH.md).
+The remaining dynamic external data boundaries are inventoried in [Production `Any` audit](TYPING_AUDIT.md).
 

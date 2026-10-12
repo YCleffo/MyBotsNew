@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import uuid
 from datetime import UTC, datetime
-from typing import Any
 
 from sqlalchemy import select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -237,7 +236,8 @@ class UserRepository:
         )
         await session.execute(stmt)
         row = await session.get(UserSettingsRow, user_id)
-        assert row is not None
+        if row is None:
+            raise RuntimeError(f"User settings row {user_id} not found after insert")
         return _settings_from_row(row)
 
     async def get_settings(
@@ -299,7 +299,7 @@ class UserRepository:
         self,
         session: AsyncSession,
         user_id: uuid.UUID,
-        **kwargs: Any,
+        **kwargs: object,
     ) -> None:
         kwargs["updated_at"] = _now()
         await session.execute(

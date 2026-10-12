@@ -13,14 +13,18 @@ Every release candidate must pass the consolidated release gate:
 ```
 
 The gate enforces:
-1. **Repository Hygiene**: Excludes untracked secrets, uncommitted temporary files, and trailing whitespace (`git diff --check`).
-2. **Forbidden Suppressions Gate**: Zero instances of `# type: ignore` and `# pyright: ignore` across the repository.
-3. **Linting & Code Quality**: `ruff check .` passes with zero violations.
-4. **Formatting Check**: `ruff format --check .` passes.
+1. **Repository Hygiene**: Checks tracked cookie material, local `.env` secret values in source files, source archive contents, and whitespace (`git diff --check`).
+2. **Forbidden Suppressions Gate**: Zero `type: ignore`, `pyright: ignore`, or `# noqa` in Python sources, tests, and migrations.
+3. **Linting & Code Quality**: `ruff check src tests migrations scripts/release_gate.py` passes.
+4. **Formatting Check**: `ruff format --check src tests migrations scripts/release_gate.py` passes.
 5. **Strict Static Typing**: `pyright` strict analysis passes with 0 errors and 0 warnings across `src`, `tests`, and `migrations`.
 6. **Offline Unit Tests**: All unit tests execute and pass without external network or database dependencies.
-7. **Database Migrations Rehearsal**: Verifies `0014 -> HEAD` upgrade and `fresh -> HEAD` deployment against disposable test databases.
-8. **Integration & E2E Suites**: Runs database-backed pipeline tests when `MYBOTS_TEST_DATABASE_URL` is provided.
+7. **Database Migrations Rehearsal**: Verifies fresh, published 0017, 0016, 0015, 0014, and populated synthetic 0005 upgrades to HEAD against separate disposable databases.
+8. **Integration & E2E Suites**: Creates a disposable PostgreSQL database and runs all tests marked `not live` by default.
+9. **Docker**: Builds the production image, checks startup diagnostics, one-shot runtime, clean SIGTERM shutdown, read-only cookie mount, and absence of cookie material in the image.
+10. **Local latency**: Measures p95 for durable inbox acceptance, enqueue-to-claim, callback database validation, and final asset availability to delivery job creation on the disposable database. The local targets are enforced; external source and Telegram network latency are excluded.
+
+`-Fast` runs a smaller developer subset. `-Live` opts in to external source tests; `-Live -TelegramLive` opts in to Telegram tests when configured. On Windows with a non-3.12 host interpreter, migrations and the default suite run in Python 3.12 containers on the compose PostgreSQL network; the gate uses the database container's local `psql` for creation and verification. The host Git hygiene tests run separately because Git is absent from the production image. On CI's Python 3.12 host, the same gate runs migrations and tests directly.
 
 ---
 
@@ -37,8 +41,8 @@ The gate enforces:
 - Exercises transactional job claiming, concurrency locking, deduplication, and database repositories.
 
 ### 2.3 End-to-End Pipeline Tests
-- Location: `tests/e2e/`
-- Validates the entire flow from Telegram update ingestion to media delivery using a simulated local Bot API gateway.
+- Location: `tests/e2e/` and integration pipeline tests.
+- Exercises persisted media and delivery flows with controlled external boundaries.
 
 ### 2.4 Live External Network Tests (Opt-In)
 - Location: `tests/live/`

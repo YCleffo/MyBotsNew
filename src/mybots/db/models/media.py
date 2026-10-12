@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime
-from typing import Any
 
 from sqlalchemy import ForeignKey, String, Text
 from sqlalchemy.dialects.postgresql import ENUM as PG_ENUM
@@ -12,6 +11,7 @@ from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
+from mybots.core.types import JSONObject
 from mybots.db.models.base import Base
 
 media_kind_enum = PG_ENUM(
@@ -70,9 +70,7 @@ class MediaItemRow(Base):
     author_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
     duration_ms: Mapped[int | None] = mapped_column(nullable=True)
     published_at: Mapped[datetime | None] = mapped_column(nullable=True)
-    metadata_: Mapped[dict[str, Any]] = mapped_column(
-        "metadata", JSONB, nullable=False, default=dict
-    )
+    metadata_: Mapped[JSONObject] = mapped_column("metadata", JSONB, nullable=False, default=dict)
     created_at: Mapped[datetime] = mapped_column(nullable=False)
     updated_at: Mapped[datetime] = mapped_column(nullable=False)
 
@@ -100,9 +98,7 @@ class MediaOriginRow(Base):
     normalized_ref: Mapped[str | None] = mapped_column(Text, nullable=True)
     origin_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
     resolved_position: Mapped[int | None] = mapped_column(nullable=True)
-    metadata_: Mapped[dict[str, Any]] = mapped_column(
-        "metadata", JSONB, nullable=False, default=dict
-    )
+    metadata_: Mapped[JSONObject] = mapped_column("metadata", JSONB, nullable=False, default=dict)
     observed_at: Mapped[datetime] = mapped_column(nullable=False)
     created_at: Mapped[datetime] = mapped_column(nullable=False)
 
@@ -135,7 +131,7 @@ class MediaAssetRow(Base):
     bitrate_bps: Mapped[int | None] = mapped_column(nullable=True)
     size_bytes: Mapped[int | None] = mapped_column(nullable=True)
     sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
-    ffprobe: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
+    ffprobe: Mapped[JSONObject] = mapped_column(JSONB, nullable=False, default=dict)
     created_at: Mapped[datetime] = mapped_column(nullable=False)
     available_at: Mapped[datetime | None] = mapped_column(nullable=True)
     deleted_at: Mapped[datetime | None] = mapped_column(nullable=True)
@@ -160,9 +156,7 @@ class MediaCollectionRow(Base):
     title: Mapped[str | None] = mapped_column(Text, nullable=True)
     description: Mapped[str | None] = mapped_column(Text, nullable=True)
     author_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
-    metadata_: Mapped[dict[str, Any]] = mapped_column(
-        "metadata", JSONB, nullable=False, default=dict
-    )
+    metadata_: Mapped[JSONObject] = mapped_column("metadata", JSONB, nullable=False, default=dict)
     created_at: Mapped[datetime] = mapped_column(nullable=False)
     updated_at: Mapped[datetime] = mapped_column(nullable=False)
 
@@ -183,6 +177,4 @@ class MediaCollectionItemRow(Base):
     )
     position: Mapped[int] = mapped_column(nullable=False)
     role: Mapped[str | None] = mapped_column(String(32), nullable=True)
-    metadata_: Mapped[dict[str, Any]] = mapped_column(
-        "metadata", JSONB, nullable=False, default=dict
-    )
+    metadata_: Mapped[JSONObject] = mapped_column("metadata", JSONB, nullable=False, default=dict)

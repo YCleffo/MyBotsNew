@@ -203,6 +203,15 @@ foreach ($relativePathRaw in $relativePaths) {
     }
 
     $relativePath = $relativePathRaw.Trim()
+    $archiveRelativePath = $relativePath.Replace('\', '/')
+
+    # Git can list already tracked files even when .gitignore excludes them.
+    # Keep operator runtime material out of every source archive explicitly.
+    if ($archiveRelativePath -match '^(runtime|data)/' -or
+        ($archiveRelativePath -match '(^|/)\.env($|\.)' -and
+         $archiveRelativePath -notmatch '(^|/)\.env\.example$')) {
+        continue
+    }
 
     $nativeRelativePath = $relativePath.Replace(
         '/',
@@ -254,6 +263,10 @@ foreach ($relativePathRaw in $relativePaths) {
     $fileInfo = Get-Item `
         -LiteralPath $fullPath `
         -Force
+
+    if (($fileInfo.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+        throw "Source archive refuses symlink: $relativePath"
+    }
 
 
     $files.Add(

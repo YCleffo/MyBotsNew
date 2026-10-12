@@ -5,8 +5,9 @@ from __future__ import annotations
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, Protocol
+from typing import Protocol
 
+from mybots.core.types import JSONObject
 from mybots.sources.access.models import AuthProfileRef
 from mybots.storage.http import SafeHttpClient, StreamResponse
 
@@ -15,7 +16,7 @@ def _empty_headers() -> dict[str, str]:
     return {}
 
 
-def _empty_metadata() -> dict[str, Any]:
+def _empty_metadata() -> JSONObject:
     return {}
 
 
@@ -26,9 +27,10 @@ class FetchSpec:
     variant_key: str
     headers: dict[str, str] = field(default_factory=_empty_headers)
     expires_at: datetime | None = None
-    metadata: dict[str, Any] = field(default_factory=_empty_metadata)
+    metadata: JSONObject = field(default_factory=_empty_metadata)
     max_bytes: int | None = None
     auth_profile: AuthProfileRef | None = None
+    source_key: str | None = None
 
 
 class FetchBackend(Protocol):

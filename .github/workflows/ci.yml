@@ -39,16 +39,6 @@ jobs:
         run: sudo apt-get update && sudo apt-get install --yes ffmpeg
       - run: python -m pip install --upgrade pip
       - run: pip install -e ".[dev]"
-      - run: ruff check .
-      - run: ruff format --check .
-      - run: pyright
-      - name: Verify zero forbidden type suppressions
-        run: |
-          python -c "import sys, pathlib; py_files = list(pathlib.Path('src').rglob('*.py')) + list(pathlib.Path('tests').rglob('*.py')); bad = [str(f) for f in py_files if 'type: ignore' in f.read_text('utf-8') or 'pyright: ignore' in f.read_text('utf-8')]; (print(f'Forbidden type ignore found in: {bad}'), sys.exit(1)) if bad else None"
-      - name: Verify secret cookie git hygiene
-        run: |
-          python -c "import subprocess, sys; res = subprocess.run(['git', 'ls-files', 'runtime/cookies'], capture_output=True, text=True); (print('Tracked cookie files found!'), sys.exit(1)) if res.stdout.strip() else None"
-      - run: alembic upgrade head
-      - run: pytest -m "not live"
-      - name: Docker build release gate
-        run: docker build -t mybots:ci -f Dockerfile .
+      - name: Canonical mandatory offline release gate
+        shell: pwsh
+        run: ./scripts/test.ps1

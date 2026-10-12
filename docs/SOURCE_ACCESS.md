@@ -28,7 +28,7 @@ runtime/cookies/
 2. **Arbitrary Filenames**: File names and extensions have no business meaning and may be named arbitrarily.
 3. **No Subdirectories**: Only regular files directly inside the source directory are scanned; nested directories are ignored.
 4. **Symlink Prohibition**: Symlinks are strictly rejected to prevent directory traversal and unauthorized file exposure.
-5. **Security Bounds**: File size must not exceed `SOURCE_AUTH_MAX_COOKIE_FILE_BYTES` (default 2 MB).
+5. **Security Bounds**: File size must not exceed `SOURCE_AUTH_MAX_COOKIE_FILE_BYTES` (default 262144 bytes). The reader rejects symlinks and checks the opened file's identity before copying bounded content.
 
 ---
 
@@ -121,7 +121,7 @@ When selecting an eligible profile:
 1. **Affinity First**: If a `preferred_profile_id` was established during resolution and is eligible, it is selected.
 2. **Healthy Priority**: `HEALTHY` profiles are preferred over `UNKNOWN`.
 3. **Fair Load Balancing**: Distributes requests across accounts with the lowest consecutive failures and least recent usage.
-4. **Concurrency Guard**: Each profile is bounded by a semaphore (`SOURCE_AUTH_PROFILE_MAX_CONCURRENCY`, default `1`), preventing multiple concurrent requests from overloading a single user account.
+4. **Concurrency Guard**: Each profile has a process semaphore (`SOURCE_AUTH_PROFILE_MAX_CONCURRENCY`, default `1`) and a PostgreSQL lease with a heartbeat (`SOURCE_AUTH_PROFILE_LEASE_SECONDS`, default `60`). Separate workers cannot use the same profile at once; a crashed worker's lease expires.
 
 ---
 
@@ -131,7 +131,7 @@ When selecting an eligible profile:
 Operators can update cookie files without restarting the application:
 1. Place the new Netscape file into `runtime/cookies/{source_key}/{filename}`.
 2. Within `SOURCE_AUTH_RESCAN_SECONDS` (default 30 seconds), the engine discovers the new file.
-3. If replacing an existing file, modifying its contents triggers re-validation and resets failure counters.
+3. If replacing an existing file, changing its material revision triggers re-validation and resets failure counters, including after a process restart. Replace the file atomically and keep the source directory private to the operator.
 
 ### Troubleshooting
 - **All profiles cooling down**: The system raises a retryable failure with backoff until the earliest expiration.

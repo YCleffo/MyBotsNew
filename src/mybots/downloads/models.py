@@ -5,8 +5,9 @@ from __future__ import annotations
 import enum
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any
 from uuid import UUID
+
+from mybots.core.types import JSONObject
 
 
 class DownloadAction(enum.StrEnum):
@@ -97,7 +98,7 @@ class DownloadRequestItem:
     normalized_url: str | None
     url_hash: str
     external_id: str | None
-    options: dict[str, Any]
+    options: JSONObject
     error_code: str | None
     error_message: str | None
     created_at: datetime

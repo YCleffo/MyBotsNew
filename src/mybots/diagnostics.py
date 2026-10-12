@@ -73,7 +73,9 @@ async def diagnose() -> dict[str, object]:
             "telegram_api": {
                 "configured_base_url": settings.telegram.bot_api_base_url,
                 "local_mode": settings.telegram.bot_api_local_mode,
-                "bot_token_configured": settings.telegram.bot_token is not None,
+                "bot_token_configured": bool(
+                    settings.telegram.bot_token and settings.telegram.bot_token.get_secret_value()
+                ),
             },
         }
         return report

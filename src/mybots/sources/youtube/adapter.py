@@ -146,6 +146,7 @@ class YouTubeAdapter:
                     metadata={"acquisition_mode": "thumbnail"},
                     max_bytes=self.settings.max_asset_bytes,
                     auth_profile=auth_profile,
+                    source_key=self.key,
                 )
             else:
                 mode = "audio" if action == "audio" else "video"
@@ -157,6 +158,7 @@ class YouTubeAdapter:
                     metadata={"acquisition_mode": mode, "format_selector": selector},
                     max_bytes=self.settings.max_asset_bytes,
                     auth_profile=auth_profile,
+                    source_key=self.key,
                 )
             variants.append(
                 MediaVariant(
@@ -199,7 +201,7 @@ class YouTubeAdapter:
                     cookies_file=cookies_path,
                 )
             except Exception as exc:
-                raise classify_youtube_error(exc) from exc
+                raise classify_youtube_error(exc, authenticated=cookies_path is not None) from exc
 
         used_profile: AuthProfileRef | None = None
         if self.access_service is not None:
