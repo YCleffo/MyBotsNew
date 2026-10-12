@@ -407,6 +407,7 @@ def docker_smoke(env: dict[str, str], name: str, port: int, *, image_built: bool
         [*prefix, image, "test", "!", "-e", "/run/mybots/cookies"],
     )
     with tempfile.TemporaryDirectory(prefix="mybots-cookie-mount-") as cookie_dir:
+        os.chmod(cookie_dir, 0o755)
         run(
             "Docker cookie mount is read-only",
             [
