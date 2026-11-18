@@ -40,6 +40,18 @@ class SourceAccessService:
         self.planner = planner
         self.sessions = session_factory
 
+    async def record_source_rate_limit(self, source_key: str, seconds: float | None) -> float:
+        duration = max(
+            1.0,
+            min(
+                seconds or self.planner.default_cooldown_seconds,
+                self.planner.max_cooldown_seconds,
+            ),
+        )
+        async with self.sessions.begin() as session:
+            await self.repository.extend_source_cooldown(session, source_key, duration)
+        return duration
+
     async def execute_access(
         self,
         source_key: str,
@@ -47,6 +59,7 @@ class SourceAccessService:
         operation: Callable[[Path | None], Awaitable[T]],
         *,
         preferred_profile_id: str | None = None,
+        persist_source_cooldown: bool = False,
     ) -> tuple[T, AuthProfileRef | None]:
         """Execute an operation using anonymous-first strategy and resilient profile rotation.
 
@@ -57,13 +70,39 @@ class SourceAccessService:
            If anonymous fails with a typed auth barrier (AUTH_REQUIRED, PRIVATE_OR_RESTRICTED),
            rotates through eligible profiles in the source cookie pool.
         """
+
+        async def attempt(cookies: Path | None) -> T:
+            if persist_source_cooldown:
+                async with self.sessions() as session:
+                    remaining = await self.repository.source_cooldown_remaining(session, source_key)
+                if remaining:
+                    raise SourceAccessFailure(
+                        SourceAccessFailureKind.RATE_LIMITED,
+                        "Source is cooling down",
+                        scope=FailureScope.SOURCE,
+                        retryable=True,
+                        cooldown_seconds=remaining,
+                    )
+            try:
+                return await operation(cookies)
+            except SourceAccessFailure as exc:
+                if (
+                    persist_source_cooldown
+                    and exc.scope == FailureScope.SOURCE
+                    and exc.kind == SourceAccessFailureKind.RATE_LIMITED
+                ):
+                    exc.cooldown_seconds = await self.record_source_rate_limit(
+                        source_key, exc.cooldown_seconds
+                    )
+                raise
+
         # Step 1: Anonymous attempt
         if policy in (
             SourceAuthPolicy.ANONYMOUS_ONLY,
             SourceAuthPolicy.ANONYMOUS_THEN_COOKIE_POOL,
         ):
             try:
-                result = await operation(None)
+                result = await attempt(None)
                 return result, None
             except SourceAccessFailure as exc:
                 should_rotate, _, _ = self.planner.classify_rotation_action(exc.kind, exc.scope)
@@ -140,7 +179,7 @@ class SourceAccessService:
 
             try:
                 async with self.registry.lease_profile(profile_ref) as temp_copy:
-                    result = await operation(temp_copy)
+                    result = await attempt(temp_copy)
 
                 async with self.sessions() as session:
                     async with session.begin():

@@ -4,6 +4,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 from urllib.parse import urlsplit
+from uuid import UUID
 
 from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -193,6 +194,7 @@ class SourceAuthSettings(_Settings):
     model_config = SettingsConfigDict(env_prefix="SOURCE_AUTH_", env_file=".env", extra="ignore")
 
     cookie_root: Path = Path("runtime/cookies")
+    instagram_allowed_user_ids: frozenset[UUID] = frozenset()
     rescan_seconds: int = Field(default=30, ge=1, le=3600)
     max_profiles_per_source: int = Field(default=50, ge=1, le=500)
     max_cookie_file_bytes: int = Field(default=256 * 1024, ge=128, le=10 * 1024 * 1024)

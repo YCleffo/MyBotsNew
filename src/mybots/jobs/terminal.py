@@ -28,6 +28,14 @@ _SAFE_DOWNLOAD_ERRORS = {
     "job_timeout": "Download timed out",
     "source_not_supported": "No source adapter supports this URL",
     "request_item_not_found": "Request item was not found",
+    "source_access_auth_required": "The source requires sign-in",
+    "source_access_auth_expired": "The source session has expired",
+    "source_access_private_or_restricted": "Source access is restricted",
+    "source_access_not_found": "The publication is unavailable",
+    "source_access_rate_limited": "The source is rate limiting requests",
+    "source_access_challenge_required": "The source requires account verification",
+    "source_access_network": "Could not reach the source",
+    "source_audio_unavailable": "No audio track is available",
 }
 
 

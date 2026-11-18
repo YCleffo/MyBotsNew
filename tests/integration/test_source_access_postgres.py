@@ -6,6 +6,7 @@ import asyncio
 import os
 import uuid
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import pytest
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -13,8 +14,85 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from mybots.db.repositories.jobs import JobRepositoryImpl
 from mybots.jobs.models import JobResourceClass
 from mybots.jobs.service import JobService
-from mybots.sources.access.models import ProfileHealthState, SourceAccessFailureKind
+from mybots.sources.access.models import (
+    FailureScope,
+    ProfileHealthState,
+    SourceAccessFailure,
+    SourceAccessFailureKind,
+    SourceAuthPolicy,
+)
+from mybots.sources.access.planner import AuthAttemptPlanner
+from mybots.sources.access.pool import CookieProfileRegistry
 from mybots.sources.access.repository import AuthProfileRepository
+from mybots.sources.access.service import SourceAccessService
+from mybots.sources.backends.yt_dlp import YtDlpExecutionError
+from mybots.sources.instagram.extractor import classify_error
+
+
+@pytest.mark.integration
+async def test_instagram_cooldown_and_challenge_survive_new_service(tmp_path: Path) -> None:
+    url = os.getenv("MYBOTS_TEST_DATABASE_URL")
+    if not url:
+        pytest.skip("Disposable PostgreSQL is required")
+    engine = create_async_engine(url)
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    repository = AuthProfileRepository()
+    source = f"test_{uuid.uuid4().hex[:12]}"
+    root = tmp_path / source
+    root.mkdir()
+    for name in ("a", "b"):
+        (root / f"{name}.txt").write_text(
+            "# Netscape HTTP Cookie File\n"
+            ".instagram.com\tTRUE\t/\tTRUE\t2147483647\tfixture\t" + name + "\n",
+            encoding="ascii",
+        )
+
+    def new_service() -> SourceAccessService:
+        pool = CookieProfileRegistry(tmp_path, repository=repository, session_factory=sessions)
+        return SourceAccessService(pool, repository, AuthAttemptPlanner(), sessions)
+
+    calls: list[bool] = []
+
+    async def private_then_challenge(cookies: Path | None) -> str:
+        calls.append(cookies is not None)
+        if len(calls) < 3:
+            message = "This is a private post" if cookies is None else "challenge_required"
+            raise classify_error(
+                YtDlpExecutionError("failed", 1, message), authenticated=cookies is not None
+            )
+        assert cookies is not None
+        return "permitted"
+
+    policy = SourceAuthPolicy.ANONYMOUS_THEN_COOKIE_POOL
+    service = new_service()
+    try:
+        result, profile = await service.execute_access(
+            source, policy, private_then_challenge, persist_source_cooldown=True
+        )
+        assert result == "permitted" and profile is not None and calls == [False, True, True]
+        async with sessions() as session:
+            states = await repository.get_health_map(session, source)
+        assert states[profile.profile_id].state == ProfileHealthState.HEALTHY
+        assert {state.state for state in states.values()} == {
+            ProfileHealthState.HEALTHY,
+            ProfileHealthState.QUARANTINED,
+        }
+
+        async def rate_limited(cookies: Path | None) -> str:
+            assert cookies is None
+            raise classify_error(YtDlpExecutionError("failed", 1, "HTTP Error 429"))
+
+        with pytest.raises(SourceAccessFailure) as first:
+            await service.execute_access(source, policy, rate_limited, persist_source_cooldown=True)
+        assert first.value.scope == FailureScope.SOURCE
+        with pytest.raises(SourceAccessFailure) as after_restart:
+            await new_service().execute_access(
+                source, policy, private_then_challenge, persist_source_cooldown=True
+            )
+        assert 0 < (after_restart.value.cooldown_seconds or 0) <= 60
+        assert calls == [False, True, True]
+    finally:
+        await engine.dispose()
 
 
 @pytest.mark.integration

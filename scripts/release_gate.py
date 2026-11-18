@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import os
 import re
 import shutil
@@ -19,13 +20,17 @@ from urllib.parse import quote
 import asyncpg
 
 from mybots.config import PostgresSettings
+from mybots.db.health import EXPECTED_ALEMBIC_REVISION
 
 ROOT = Path(__file__).resolve().parent.parent
 
 
 def docker_network_args() -> list[str]:
     if os.name == "nt":
-        return ["--network", os.getenv("MYBOTS_TEST_DOCKER_NETWORK", "mybots_default")]
+        network = os.getenv("MYBOTS_TEST_DOCKER_NETWORK")
+        if not network or network == "mybots_default":
+            raise RuntimeError("Set MYBOTS_TEST_DOCKER_NETWORK to the isolated test network")
+        return ["--network", network]
     return ["--add-host", "host.docker.internal:host-gateway"]
 
 
@@ -40,6 +45,15 @@ def local_psql(settings: PostgresSettings, database: str, sql: str) -> str:
     ).stdout.strip()
     if not container:
         raise RuntimeError("Compose PostgreSQL container is not running")
+    network = docker_network_args()[1]
+    attached = subprocess.run(
+        ["docker", "inspect", "-f", "{{json .NetworkSettings.Networks}}", container],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    if network not in json.loads(attached):
+        raise RuntimeError("Compose PostgreSQL is outside the isolated test network")
     return subprocess.run(
         [
             "docker",
@@ -143,27 +157,32 @@ def check_secret_scan() -> None:
     print(f"Secret scan: checked {checked} source files against local secret values", flush=True)
 
 
-def check_source_archive() -> None:
-    print("\n== Source archive hygiene ==", flush=True)
+def create_source_archive(archive: Path) -> None:
     shell = shutil.which("pwsh") or shutil.which("powershell")
     if shell is None:
         raise RuntimeError("PowerShell is required for source archive gate")
+    subprocess.run(
+        [
+            shell,
+            "-NoProfile",
+            "-File",
+            "scripts/create-project-zip.ps1",
+            "-OutputPath",
+            str(archive),
+            "-Full",
+        ],
+        cwd=ROOT,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+
+def check_source_archive() -> None:
+    print("\n== Source archive hygiene ==", flush=True)
     with tempfile.TemporaryDirectory(prefix="mybots-source-archive-") as directory:
         archive = Path(directory) / "mybots-source.zip"
-        subprocess.run(
-            [
-                shell,
-                "-NoProfile",
-                "-File",
-                "scripts/create-project-zip.ps1",
-                "-OutputPath",
-                str(archive),
-            ],
-            cwd=ROOT,
-            check=True,
-            capture_output=True,
-            text=True,
-        )
+        create_source_archive(archive)
         with zipfile.ZipFile(archive) as handle:
             names = handle.namelist()
         unsafe = [
@@ -221,7 +240,7 @@ async def verify_migration(
     )
     try:
         revision = await connection.fetchval("SELECT version_num FROM alembic_version")
-        if revision != "0018_source_access_hardening":
+        if revision != EXPECTED_ALEMBIC_REVISION:
             raise RuntimeError(f"Migration rehearsal ended at {revision}")
         if not await connection.fetchval(
             "SELECT EXISTS (SELECT 1 FROM information_schema.tables "
@@ -271,7 +290,7 @@ def gate_verify_migration(
         asyncio.run(verify_migration(settings, name, host, port, populated=populated))
         return
     revision = local_psql(settings, name, "SELECT version_num FROM alembic_version")
-    if revision != "0018_source_access_hardening":
+    if revision != EXPECTED_ALEMBIC_REVISION:
         raise RuntimeError(f"Migration rehearsal ended at {revision}")
     exists = local_psql(
         settings, name, "SELECT to_regclass('delivery.telegram_file_cache') IS NOT NULL"
@@ -299,6 +318,59 @@ def gate_seed_rehearsal(settings: PostgresSettings, name: str, host: str, port: 
         "INSERT INTO core.users (id, display_name) VALUES "
         "('00000000-0000-4000-8000-000000000005', 'gate-sentinel')",
     )
+
+
+def check_historical_sources(
+    settings: PostgresSettings, name: str, host: str, port: int, *, seed: bool
+) -> None:
+    if seed:
+        sql = """
+            INSERT INTO sources.sources (id, key, title, adapter_key, enabled, sort_order)
+            VALUES
+                ('019c3000-0000-7000-8000-000000000019', 'instagram', 'Historical', 'dummy_test', true, 0),
+                ('019c3000-0000-7000-8000-000000000020', 'old_disabled', 'Historical', 'dummy_test_2', false, 1);
+            INSERT INTO media.media_items (id, source_id, external_id)
+            VALUES ('019c3000-0000-7000-8000-000000000021', '019c3000-0000-7000-8000-000000000019',
+                    'historical-gate-test');
+        """
+    else:
+        sql = """
+            SELECT (
+                EXISTS (SELECT 1 FROM sources.sources WHERE adapter_key = 'instagram' AND enabled)
+                AND EXISTS (
+                    SELECT 1 FROM media.media_items m JOIN sources.sources s ON m.source_id = s.id
+                    WHERE m.external_id = 'historical-gate-test' AND s.key = 'instagram'
+                        AND s.adapter_key = 'dummy_test' AND s.enabled
+                )
+                AND EXISTS (SELECT 1 FROM sources.sources WHERE adapter_key = 'dummy_test_2' AND NOT enabled)
+            )::int
+        """
+
+    if os.name == "nt":
+        result = local_psql(settings, name, sql)
+    else:
+
+        async def query() -> str:
+            connection = await asyncpg.connect(
+                host=host,
+                port=port,
+                user=settings.user,
+                password=settings.password.get_secret_value(),
+                database=name,
+            )
+            try:
+                if seed:
+                    await connection.execute(sql)
+                    return ""
+                return str(await connection.fetchval(sql))
+            finally:
+                await connection.close()
+
+        result = asyncio.run(query())
+    if not seed and result != "1":
+        raise RuntimeError(
+            "Migration did not preserve historical sources and their media reference"
+        )
 
 
 def run_migration(revision: str, env: dict[str, str], name: str, port: int, label: str) -> None:
@@ -332,6 +404,7 @@ def run_migration(revision: str, env: dict[str, str], name: str, port: int, labe
 
 def migration_rehearsals(settings: PostgresSettings) -> None:
     for revision in (
+        "0018_source_access_hardening",
         "0017_asset_role",
         "0016_telegram_action_tokens",
         "0015_source_auth_profiles",
@@ -342,12 +415,17 @@ def migration_rehearsals(settings: PostgresSettings) -> None:
         host, port = gate_database_action(settings, name, create=True)
         env = gate_environment(settings, name, host, port)
         populated = revision.startswith("0005_")
+        historical = revision.startswith("0018_")
         try:
             run_migration(revision, env, name, port, f"Migration baseline {revision}")
             if populated:
                 gate_seed_rehearsal(settings, name, host, port)
+            if historical:
+                check_historical_sources(settings, name, host, port, seed=True)
             run_migration("head", env, name, port, f"Migration {revision} to HEAD")
             gate_verify_migration(settings, name, host, port, populated=populated)
+            if historical:
+                check_historical_sources(settings, name, host, port, seed=False)
         finally:
             gate_database_action(settings, name, create=False)
             print(f"Removed disposable migration database {name}", flush=True)
@@ -471,7 +549,7 @@ def docker_shutdown_smoke(env: dict[str, str], docker_env: list[str], image: str
 
 def offline_tests(env: dict[str, str], settings: PostgresSettings, name: str) -> None:
     """Run on the CI Python version when the host uses another interpreter."""
-    if sys.version_info[:2] == (3, 12):
+    if sys.version_info[:2] == (3, 12) and os.name != "nt":
         run(
             "Mandatory offline tests",
             [sys.executable, "-m", "pytest", "-q", "-m", "not live"],
@@ -492,39 +570,50 @@ def offline_tests(env: dict[str, str], settings: PostgresSettings, name: str) ->
         f"postgresql+asyncpg://{quote(settings.user)}:"
         f"{quote(settings.password.get_secret_value())}@postgres:5432/{name}"
     )
-    run(
-        "Mandatory offline tests on target Python 3.12",
-        [
-            "docker",
-            "run",
-            "--rm",
-            "--network",
-            os.getenv("MYBOTS_TEST_DOCKER_NETWORK", "mybots_default"),
-            "-u",
-            "root",
-            "-v",
-            f"{ROOT}:/app",
-            "-w",
-            "/app",
-            "-e",
-            "POSTGRES_USER",
-            "-e",
-            "POSTGRES_PASSWORD",
-            "-e",
-            "POSTGRES_HOST",
-            "-e",
-            "POSTGRES_PORT",
-            "-e",
-            "POSTGRES_DB",
-            "-e",
-            "MYBOTS_TEST_DATABASE_URL",
-            image,
-            "bash",
-            "-lc",
-            "pip install -q -e '.[dev]' && python -m pytest -q -m 'not live' --disable-warnings && python -m scripts.benchmark_gate",
-        ],
-        env=container_env,
-    )
+    with tempfile.TemporaryDirectory(prefix="mybots-offline-source-") as directory:
+        snapshot = Path(directory)
+        archive = snapshot / "source.zip"
+        checkout = snapshot / "checkout"
+        create_source_archive(archive)
+        with zipfile.ZipFile(archive) as handle:
+            handle.extractall(checkout)
+        run(
+            "Mandatory offline tests on target Python 3.12",
+            [
+                "docker",
+                "run",
+                "--rm",
+                "--network",
+                os.getenv("MYBOTS_TEST_DOCKER_NETWORK", "mybots-test_default"),
+                "-u",
+                "root",
+                "--mount",
+                f"type=bind,source={checkout},target=/app",
+                "-w",
+                "/app",
+                "-e",
+                "POSTGRES_USER",
+                "-e",
+                "POSTGRES_PASSWORD",
+                "-e",
+                "POSTGRES_HOST",
+                "-e",
+                "POSTGRES_PORT",
+                "-e",
+                "POSTGRES_DB",
+                "-e",
+                "MYBOTS_TEST_DATABASE_URL",
+                "-e",
+                "TELEGRAM_BOT_TOKEN=",
+                "-e",
+                "APP_ENV=test",
+                image,
+                "bash",
+                "-lc",
+                "pip install -q -e '.[dev]' && python -m pytest -q -m 'not live' --disable-warnings && python -m scripts.benchmark_gate",
+            ],
+            env=container_env,
+        )
     # The production image intentionally excludes Git. Exercise the two
     # repository hygiene tests with the host Git instead of accepting skips.
     run(

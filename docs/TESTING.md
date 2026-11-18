@@ -19,12 +19,12 @@ The gate enforces:
 4. **Formatting Check**: `ruff format --check src tests migrations scripts/release_gate.py` passes.
 5. **Strict Static Typing**: `pyright` strict analysis passes with 0 errors and 0 warnings across `src`, `tests`, and `migrations`.
 6. **Offline Unit Tests**: All unit tests execute and pass without external network or database dependencies.
-7. **Database Migrations Rehearsal**: Verifies fresh, published 0017, 0016, 0015, 0014, and populated synthetic 0005 upgrades to HEAD against separate disposable databases.
+7. **Database Migrations Rehearsal**: Verifies fresh upgrades, populated 0018 with conflicting historical sources, published 0017 through 0014, and populated synthetic 0005 upgrades to HEAD.
 8. **Integration & E2E Suites**: Creates a disposable PostgreSQL database and runs all tests marked `not live` by default.
 9. **Docker**: Builds the production image, checks startup diagnostics, one-shot runtime, clean SIGTERM shutdown, read-only cookie mount, and absence of cookie material in the image.
 10. **Local latency**: Measures p95 for durable inbox acceptance, enqueue-to-claim, callback database validation, and final asset availability to delivery job creation on the disposable database. The local targets are enforced; external source and Telegram network latency are excluded.
 
-`-Fast` runs a smaller developer subset. `-Live` opts in to external source tests; `-Live -TelegramLive` opts in to Telegram tests when configured. On Windows with a non-3.12 host interpreter, migrations and the default suite run in Python 3.12 containers on the compose PostgreSQL network; the gate uses the database container's local `psql` for creation and verification. The host Git hygiene tests run separately because Git is absent from the production image. On CI's Python 3.12 host, the same gate runs migrations and tests directly.
+`-Fast` runs a smaller developer subset. `-Live` opts in to external source tests. `-Live -TelegramLive` opts in to Telegram tests when configured. On Windows, use a separate Compose PostgreSQL project and test credentials. Set `COMPOSE_FILE`, `COMPOSE_PROJECT_NAME`, and `MYBOTS_TEST_DOCKER_NETWORK` to the test project and its network. Migrations and the default suite run in Python 3.12 containers using a source-only snapshot. The gate verifies that the selected PostgreSQL service belongs to the test network before creating databases. The host runs Git hygiene tests separately. CI runs migrations and tests directly on Python 3.12.
 
 ---
 
@@ -58,6 +58,9 @@ The gate enforces:
 | :--- | :--- |
 | `MYBOTS_TEST_DATABASE_URL` | PostgreSQL connection string for integration/E2E tests (e.g. `postgresql+asyncpg://mybots_app:secret@localhost:55432/mybots_test`) |
 | `MYBOTS_YOUTUBE_LIVE_TEST_URL`| Real YouTube video URL for opt-in live extractor verification |
+| `MYBOTS_INSTAGRAM_LIVE_TEST_URL` | Public Instagram post, Reel or carousel for the anonymous resolver and media fetch smoke |
 | `MYBOTS_TELEGRAM_BOT_TOKEN` | Bot API token for live delivery testing |
 | `MYBOTS_TELEGRAM_CHAT_ID` | Telegram chat ID for receiving test delivery artifacts |
 | `SOURCE_AUTH_COOKIE_ROOT` | Custom path to local cookie directory during development |
+
+Set `MYBOTS_INSTAGRAM_LIVE_TEST_URL` and run `python -m pytest tests/live/test_instagram_live.py` to check Instagram without a database or Telegram. Use a small public publication. The test inspects the downloaded media and uses ffprobe for video.

@@ -42,7 +42,7 @@ class TelegramBotApiClient:
         try:
             response = await self._client.post(self._url(method), json=payload or {})
         except httpx.HTTPError as exc:
-            raise TelegramTransportError(type(exc).__name__) from exc
+            raise self._transport_error(exc) from None
         return self._decode(response)
 
     async def call_multipart(
@@ -51,8 +51,13 @@ class TelegramBotApiClient:
         try:
             response = await self._client.post(self._url(method), data=data, files=files)
         except httpx.HTTPError as exc:
-            raise TelegramTransportError(type(exc).__name__) from exc
+            raise self._transport_error(exc) from None
         return self._decode(response)
+
+    @staticmethod
+    def _transport_error(exc: httpx.HTTPError) -> TelegramTransportError:
+        before_send = isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout))
+        return TelegramTransportError(type(exc).__name__, outcome_unknown=not before_send)
 
     def _decode(self, response: httpx.Response) -> Any:
         try:
@@ -60,12 +65,13 @@ class TelegramBotApiClient:
         except ValueError:
             decoded = {}
         body = cast(dict[str, Any], decoded) if isinstance(decoded, dict) else {}
+        if "ok" not in body and (response.is_success or response.status_code >= 500):
+            raise TelegramTransportError("unconfirmed API response", outcome_unknown=True)
         if response.is_error or not body.get("ok", False):
             parameters = cast(dict[str, Any], body.get("parameters", {}))
             retry_after = parameters.get("retry_after")
-            description = str(body.get("description", "request failed"))
             raise TelegramApiError(
-                response.status_code, description, int(retry_after) if retry_after else None
+                response.status_code, "request failed", int(retry_after) if retry_after else None
             )
         return body.get("result")
 

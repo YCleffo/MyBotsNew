@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 import uuid
 from typing import TYPE_CHECKING
 
@@ -65,6 +66,7 @@ class JobWorker:
         self._main_task: asyncio.Task[None] | None = None
         self._active_tasks: set[asyncio.Task[None]] = set()
         self._semaphore = asyncio.Semaphore(max_concurrency)
+        self._last_database_tick: float | None = None
 
     @property
     def worker_id(self) -> str:
@@ -89,6 +91,15 @@ class JobWorker:
     def is_saturated(self) -> bool:
         """True when all worker concurrency slots are occupied."""
         return self._semaphore.locked()
+
+    def is_ready(self) -> bool:
+        freshness_limit = max(self._poll_interval, self._heartbeat_seconds) * 3 + 5
+        return (
+            self._main_task is not None
+            and not self._main_task.done()
+            and self._last_database_tick is not None
+            and time.monotonic() - self._last_database_tick <= freshness_limit
+        )
 
     async def start(self) -> None:
         """Start the worker claim loop."""
@@ -154,6 +165,7 @@ class JobWorker:
                                 resource_classes=self._resource_classes,
                                 per_user_concurrency=self._per_user_concurrency,
                             )
+                    self._last_database_tick = time.monotonic()
                 except Exception as exc:
                     log.exception("job_claim_failed", error=str(exc))
                     self._semaphore.release()
@@ -368,6 +380,7 @@ class JobWorker:
                             lease_token=lease_token,
                             extension_seconds=self._lease_seconds,
                         )
+                self._last_database_tick = time.monotonic()
                 consecutive_failures = 0
                 if cancel_requested:
                     log.info("heartbeat_detected_cancel_request", job_id=str(job_id))

@@ -2,12 +2,16 @@ from __future__ import annotations
 
 import asyncio
 import signal
+from contextlib import suppress
+from hashlib import sha256
+
+from sqlalchemy import text
 
 from mybots.bootstrap import Runtime
 from mybots.telegram.client import TelegramBotApiClient
 from mybots.telegram.gateway import TelegramGateway
 from mybots.telegram.ingress import TelegramIngress
-from mybots.telegram.polling import TelegramPollingService
+from mybots.telegram.polling import POLL_HEARTBEAT, TelegramPollingService
 
 
 async def run() -> None:
@@ -23,35 +27,65 @@ async def run() -> None:
             timeout_seconds=runtime.settings.telegram.request_timeout_seconds,
         )
     )
-    ingress = TelegramIngress(runtime.session_factory, runtime.job_service)
-    poller = TelegramPollingService(
-        gateway,
-        ingress.accept,
-        initial_offset=await ingress.initial_offset(),
-        timeout_seconds=runtime.settings.telegram.poll_timeout_seconds,
-    )
     try:
-        await poller.check_readiness()
-        stop = asyncio.Event()
-        loop = asyncio.get_running_loop()
-        for sig in (signal.SIGINT, signal.SIGTERM):
+        lock_key = int.from_bytes(
+            sha256(token.get_secret_value().encode()).digest()[:8], "big", signed=True
+        )
+        async with runtime.engine.connect() as connection:
             try:
-                loop.add_signal_handler(sig, stop.set)
-            except NotImplementedError:
-                pass
-        task = asyncio.create_task(poller.run())
-        stop_task = asyncio.create_task(stop.wait())
-        try:
-            done, _pending = await asyncio.wait(
-                {task, stop_task}, return_when=asyncio.FIRST_COMPLETED
-            )
-            if task in done:
-                await task  # propagate a permanent polling error to the process supervisor
-            else:
-                poller.stop()
-                await task
-        finally:
-            stop_task.cancel()
+                claimed, backend_pid = (
+                    await connection.execute(
+                        text("SELECT pg_try_advisory_lock(:key), pg_backend_pid()"),
+                        {"key": lock_key},
+                    )
+                ).one()
+                await connection.commit()
+                if not claimed:
+                    raise RuntimeError("Another instance owns Telegram polling for this bot")
+                POLL_HEARTBEAT.unlink(missing_ok=True)
+
+                async def verify_owner() -> None:
+                    pid = await connection.scalar(text("SELECT pg_backend_pid()"))
+                    await connection.commit()
+                    if pid != backend_pid:
+                        raise RuntimeError("Telegram polling ownership connection changed")
+
+                ingress = TelegramIngress(runtime.session_factory, runtime.job_service)
+                poller = TelegramPollingService(
+                    gateway,
+                    ingress.accept,
+                    initial_offset=await ingress.initial_offset(),
+                    timeout_seconds=runtime.settings.telegram.poll_timeout_seconds,
+                    verify_owner=verify_owner,
+                    heartbeat=POLL_HEARTBEAT,
+                    workers_ready=lambda: all(worker.is_ready() for worker in runtime.job_workers),
+                )
+                stop = asyncio.Event()
+                loop = asyncio.get_running_loop()
+                for sig in (signal.SIGINT, signal.SIGTERM):
+                    try:
+                        loop.add_signal_handler(sig, stop.set)
+                    except NotImplementedError:
+                        pass
+                task = asyncio.create_task(poller.run())
+                stop_task = asyncio.create_task(stop.wait())
+                try:
+                    done, _pending = await asyncio.wait(
+                        {task, stop_task}, return_when=asyncio.FIRST_COMPLETED
+                    )
+                    if task in done:
+                        await task
+                finally:
+                    stop_task.cancel()
+                    poller.stop()
+                    task.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await task
+                    POLL_HEARTBEAT.unlink(missing_ok=True)
+            finally:
+                # Advisory locks are session-scoped. Close the physical connection
+                # rather than returning a locked connection to the engine pool.
+                await connection.invalidate()
     finally:
         await gateway.close()
         await runtime.close()

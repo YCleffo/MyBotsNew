@@ -235,6 +235,15 @@ class JobRepositoryImpl:
             .where(JobDependencyRow.job_id == JobRow.id)
             .where(DepJob.status != JobStatus.SUCCEEDED.value)
         )
+        running = aliased(JobRow)
+        active_for_owner = (
+            select(func.count())
+            .select_from(running)
+            .where(running.owner_user_id == JobRow.owner_user_id)
+            .where(running.status == JobStatus.RUNNING.value, running.lease_until > now)
+            .correlate(JobRow)
+            .scalar_subquery()
+        )
 
         query = (
             select(JobRow)
@@ -242,6 +251,7 @@ class JobRepositoryImpl:
             .where(JobRow.available_at <= now)
             .where((JobRow.lease_until.is_(None)) | (JobRow.lease_until < now))
             .where(~unmet_dep_subq.exists())
+            .where(JobRow.owner_user_id.is_(None) | (active_for_owner < per_user_concurrency))
         )
 
         if allowed_job_types is not None:

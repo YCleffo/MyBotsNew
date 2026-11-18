@@ -5,7 +5,8 @@ from __future__ import annotations
 import hashlib
 import os
 import tempfile
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import BinaryIO
@@ -44,19 +45,25 @@ class StorageService:
         return Path(name)
 
     def finalize(self, temporary_path: Path, storage_key: str) -> StoredObject:
-        destination = self._path(storage_key)
         temporary_path = temporary_path.resolve()
         if self.temp_root not in temporary_path.parents:
             raise StorageError("temporary file is outside the temporary root")
-        destination.parent.mkdir(parents=True, exist_ok=True)
         digest = hashlib.sha256()
         size = 0
         with temporary_path.open("rb") as source:
             for chunk in iter(lambda: source.read(1024 * 1024), b""):
                 digest.update(chunk)
                 size += len(chunk)
-        os.replace(temporary_path, destination)
+        self.publish(temporary_path, storage_key)
         return StoredObject(storage_key, size, digest.hexdigest())
+
+    def publish(self, temporary_path: Path, storage_key: str) -> None:
+        temporary_path = temporary_path.resolve()
+        if self.temp_root not in temporary_path.parents:
+            raise StorageError("temporary file is outside the temporary root")
+        destination = self._path(storage_key)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        os.replace(temporary_path, destination)
 
     def write_stream(self, chunks: BinaryIO, storage_key: str) -> StoredObject:
         temporary = self.temporary_path()
@@ -79,6 +86,14 @@ class StorageService:
     async def write_async_stream(
         self, chunks: AsyncIterator[bytes], storage_key: str
     ) -> StoredObject:
+        async with self.stage_async_stream(chunks) as (temporary, size, digest):
+            self.publish(temporary, storage_key)
+            return StoredObject(storage_key, size, digest)
+
+    @asynccontextmanager
+    async def stage_async_stream(
+        self, chunks: AsyncIterator[bytes]
+    ) -> AsyncGenerator[tuple[Path, int, str]]:
         temporary = self.temporary_path()
         digest = hashlib.sha256()
         size = 0
@@ -88,10 +103,6 @@ class StorageService:
                     digest.update(chunk)
                     size += len(chunk)
                     target.write(chunk)
-            destination = self._path(storage_key)
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            os.replace(temporary, destination)
-            return StoredObject(storage_key, size, digest.hexdigest())
-        except BaseException:
+            yield temporary, size, digest.hexdigest()
+        finally:
             temporary.unlink(missing_ok=True)
-            raise

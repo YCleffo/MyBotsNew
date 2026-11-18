@@ -15,7 +15,8 @@ from typing import Any, Protocol
 import httpx
 import pytest
 from pydantic import SecretStr
-from sqlalchemy import select
+from sqlalchemy import select, update
+from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from mybots.db.models.delivery import DeliveryItemRow, DeliveryRow
@@ -33,7 +34,8 @@ from mybots.telegram.client import TelegramBotApiClient
 from mybots.telegram.delivery import TelegramDeliveryPlanner
 from mybots.telegram.gateway import TelegramGateway
 from mybots.telegram.ingress import TelegramIngress
-from mybots.telegram.models import parse_update
+from mybots.telegram.models import TelegramUpdate, parse_update
+from mybots.telegram.polling import TelegramPollingService
 from mybots.telegram.processor import TelegramUpdateJobHandler
 from mybots.telegram.router import TelegramUpdateRouter
 from tests.integration.test_media_pipeline_e2e import PNG, Pipeline, create_mp4_fixture
@@ -44,12 +46,16 @@ class FakeTelegram:
         self.updates: list[dict[str, Any]] = []
         self.calls: list[tuple[str, bytes]] = []
         self.failures: dict[str, list[int]] = {}
+        self.lose_response: set[str] = set()
         self.next_message_id = 1000
 
     def respond(self, request: httpx.Request) -> httpx.Response:
         method = request.url.path.rsplit("/", 1)[-1]
         body = request.content
         self.calls.append((method, body))
+        if method in self.lose_response:
+            self.lose_response.remove(method)
+            raise httpx.ReadTimeout("simulated lost response", request=request)
         if self.failures.get(method):
             status = self.failures[method].pop(0)
             if status != 200:
@@ -122,6 +128,7 @@ class BotPipeline(Pipeline):
                 self.gateway,
                 self.storage,
                 TelegramDeliveryPlanner(max_upload_bytes=max_upload_bytes),
+                self.job_service,
             )
         )
         registry.freeze()
@@ -168,11 +175,17 @@ class BotPipeline(Pipeline):
             assert len(jobs) == 1
         async with self.sessions() as session:
             async with session.begin():
+                await session.execute(
+                    update(JobRow)
+                    .where(JobRow.idempotency_key == f"telegram_update:default:{update_id}")
+                    .values(queue_name=self.queue)
+                )
                 claimed = await self.jobs.claim_next_job(
                     session,
                     "telegram-update-e2e",
                     90,
                     allowed_job_types=["telegram_update"],
+                    queue_name=self.queue,
                 )
         assert claimed is not None
         await self.update_worker.run_job(*claimed)
@@ -317,6 +330,8 @@ async def test_full_image_update_download_delivery(bot_pipeline: BotPipelineFact
     assert delivery.status == "sent" and job.status == "succeeded"
     assert len(items) == 1 and items[0].status == "sent"
     assert fake.count("sendPhoto") == 1
+    upload = next(body for method, body in fake.calls if method == "sendPhoto")
+    assert b'name="caption"' in upload and b'name="text"' not in upload
     async with app.sessions() as session:
         assert (
             len(
@@ -580,6 +595,172 @@ async def test_three_urls_and_cancel(bot_pipeline: BotPipelineFactory) -> None:
             )
         ).scalar_one()
         assert delivery.status == "cancelled"
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("size", [100, 1000])
+async def test_polling_burst_persists_backlog_and_checkpoint(
+    bot_pipeline: BotPipelineFactory, size: int
+) -> None:
+    fake = FakeTelegram()
+    app = bot_pipeline(lambda _req: httpx.Response(404), fake)
+    bot_key = uuid.uuid4().hex
+    base = 10**12 + uuid.uuid4().int % 10**12
+    fake.updates = [
+        {
+            "update_id": base + i,
+            "message": {
+                "message_id": i + 1,
+                "chat": {"id": (i % 10) + 1, "type": "private"},
+                "from": {"id": (i % 10) + 1, "is_bot": False, "first_name": "Burst"},
+                "text": "https://media.example/file.png",
+            },
+        }
+        for i in reversed(range(size))
+    ]
+    fake.updates.extend(fake.updates[::11])
+    ingress = TelegramIngress(app.sessions, app.job_service, bot_key=bot_key)
+
+    async def accept(update: TelegramUpdate) -> None:
+        await ingress.accept(update)
+        if update.update_id == base + size - 1:
+            poller.stop()
+
+    poller = TelegramPollingService(app.gateway, accept, initial_offset=base)
+    await asyncio.wait_for(poller.run(), timeout=60)
+    async with app.sessions() as session:
+        rows = (
+            (
+                await session.execute(
+                    select(TelegramUpdateRow).where(
+                        TelegramUpdateRow.update_id >= base,
+                        TelegramUpdateRow.update_id < base + size,
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        backlog = (
+            (
+                await session.execute(
+                    select(JobRow).where(
+                        JobRow.idempotency_key.like(f"telegram_update:{bot_key}:%")
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+    assert len(rows) == len(backlog) == size
+    assert all(row.status == "received" for row in rows)
+    assert all(job.status == "pending" for job in backlog)
+    restarted = TelegramIngress(app.sessions, app.job_service, bot_key=bot_key)
+    assert await restarted.initial_offset() == base + size
+    await restarted.accept(parse_update(fake.updates[0]))
+    assert await restarted.initial_offset() == base + size
+
+
+@pytest.mark.integration
+async def test_polling_retries_without_advancing_offset_when_postgres_fails(
+    bot_pipeline: BotPipelineFactory,
+) -> None:
+    url = os.getenv("MYBOTS_TEST_DATABASE_URL")
+    assert url is not None
+    unavailable = create_async_engine(make_url(url).set(database=f"absent_{uuid.uuid4().hex}"))
+    fake = FakeTelegram()
+    app = bot_pipeline(lambda _req: httpx.Response(404), fake)
+    bot_key = uuid.uuid4().hex
+    update_id = 2 * 10**12 + uuid.uuid4().int % 10**12
+    fake.updates = [{"update_id": update_id}]
+    healthy = TelegramIngress(app.sessions, app.job_service, bot_key=bot_key)
+    broken = TelegramIngress(async_sessionmaker(unavailable), app.job_service, bot_key=bot_key)
+    seen: list[int] = []
+
+    async def accept(update: TelegramUpdate) -> None:
+        seen.append(update.update_id)
+        if len(seen) == 1:
+            await broken.accept(update)
+        await healthy.accept(update)
+        poller.stop()
+
+    poller = TelegramPollingService(app.gateway, accept, initial_offset=update_id)
+    try:
+        await asyncio.wait_for(poller.run(), timeout=10)
+        assert seen == [update_id, update_id]
+        assert fake.count("getUpdates") == 2
+        assert await healthy.initial_offset() == update_id + 1
+    finally:
+        await unavailable.dispose()
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_command_answer_is_durable_across_retry(bot_pipeline: BotPipelineFactory) -> None:
+    fake = FakeTelegram()
+    fake.failures["sendMessage"] = [503]
+    app = bot_pipeline(lambda _req: httpx.Response(404), fake)
+    update_id = uuid.uuid4().int % 1_000_000_000_000
+    update = parse_update(
+        {
+            "update_id": update_id,
+            "message": {
+                "message_id": 41,
+                "chat": {"id": 777, "type": "private"},
+                "from": {"id": 888, "is_bot": False, "first_name": "Test"},
+                "text": "/help",
+            },
+        }
+    )
+    await app.router.handle(update)
+    await app.router.handle(update)
+    assert fake.count("sendMessage") == 0
+    async with app.sessions.begin() as session:
+        delivery = (
+            await session.execute(
+                select(DeliveryRow).where(
+                    DeliveryRow.idempotency_key == f"telegram_response:default:{update_id}"
+                )
+            )
+        ).scalar_one()
+        assert delivery.job_id is not None
+        job = await session.get(JobRow, delivery.job_id)
+        assert job is not None
+        job.queue_name = app.queue
+    await app.send_one()
+    assert (await app.delivery_rows(delivery.id))[2].status == "retry_wait"
+    await app.retry_now(job.id)
+    await app.send_one()
+    saved, _items, sent_job = await app.delivery_rows(delivery.id)
+    assert saved.status == "sent" and saved.telegram_message_id is not None
+    assert sent_job.status == "succeeded" and fake.count("sendMessage") == 2
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_ambiguous_media_group_is_recorded_without_resending(
+    bot_pipeline: BotPipelineFactory,
+) -> None:
+    fake = FakeTelegram()
+    fake.lose_response.add("sendMediaGroup")
+    app = bot_pipeline(
+        lambda _req: httpx.Response(200, headers={"content-type": "image/png"}, content=PNG), fake
+    )
+    request_id = await app.accept(
+        "https://media.example/first.png https://media.example/second.png"
+    )
+    await app.download_all(request_id)
+    delivery_id = await app.queue_delivery(request_id)
+    await app.send_one()
+    delivery, items, job = await app.delivery_rows(delivery_id)
+    assert delivery.last_error_code == "telegram_send_ambiguous" and job.status == "failed"
+    assert all(item.telegram_message_id is None and item.send_started_at for item in items)
+    async with app.sessions.begin() as session:
+        row = await session.get_one(JobRow, job.id)
+        row.status = "pending"
+        row.available_at = datetime.now(UTC)
+    await app.send_one()
+    assert fake.count("sendMediaGroup") == 1
 
 
 @pytest.mark.integration

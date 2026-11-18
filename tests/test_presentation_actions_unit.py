@@ -94,6 +94,26 @@ def test_result_presentation_long_description_truncation() -> None:
     assert presentation.description == long_desc
 
 
+def test_html_caption_preserves_visible_limit_and_original_url() -> None:
+    title = "Кино 🎬 & рисование"
+    description = 'цитата " & > <'
+    presentation = ResultPresentationBuilder.build(
+        request_id=uuid.uuid4(),
+        source_key="instagram",
+        source_title="IG & фото",
+        original_url="https://www.instagram.com/p/Example/?a=1&b=2",
+        canonical_url="https://www.instagram.com/p/Example/",
+        title=title,
+        description=description,
+    )
+    limit = len(f"Источник: IG & фото {title} {description}")
+    caption, truncated = presentation.build_telegram_html_caption(max_caption_length=limit)
+    assert not truncated
+    assert 'href="https://www.instagram.com/p/Example/?a=1&amp;b=2"' in caption
+    assert "🎬 &amp; рисование" in caption
+    assert "&quot; &amp; &gt; &lt;" in caption
+
+
 @pytest.mark.asyncio
 async def test_telegram_callback_router_answers_immediately() -> None:
     gateway = AsyncMock()

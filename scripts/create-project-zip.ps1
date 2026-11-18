@@ -1,533 +1,296 @@
 [CmdletBinding()]
 param(
     [string]$OutputPath,
-    [switch]$Force
+    [string]$RepositoryPath,
+    [switch]$Force,
+    [ValidateSet('Fastest', 'Optimal')]
+    [string]$Compression = 'Fastest',
+    [switch]$IncludeIgnoredStats,
+    [switch]$Full,
+    [switch]$IncludeAssets
 )
 
 Set-StrictMode -Version Latest
-$ErrorActionPreference = "Stop"
+$ErrorActionPreference = 'Stop'
 
-Add-Type -AssemblyName System.IO.Compression
-Add-Type -AssemblyName System.IO.Compression.FileSystem
+$git = Get-Command git -CommandType Application -ErrorAction SilentlyContinue |
+    Select-Object -First 1
+if ($null -eq $git) {
+    throw 'Git was not found in PATH.'
+}
 
+function Invoke-GitCapture {
+    param([string]$WorkingDirectory, [string[]]$Arguments)
 
-# ============================================================
-# Helpers
-# ============================================================
+    # All arguments come from fixed option lists. Paths go in WorkingDirectory.
+    $startInfo = [Diagnostics.ProcessStartInfo]::new()
+    $startInfo.FileName = $git.Source
+    $startInfo.Arguments = (@('--no-optional-locks') + $Arguments) -join ' '
+    $startInfo.WorkingDirectory = $WorkingDirectory
+    $startInfo.UseShellExecute = $false
+    $startInfo.CreateNoWindow = $true
+    $startInfo.RedirectStandardOutput = $true
+    $startInfo.RedirectStandardError = $true
+    $startInfo.StandardOutputEncoding = [Text.Encoding]::UTF8
+    $startInfo.StandardErrorEncoding = [Text.Encoding]::UTF8
+
+    $process = [Diagnostics.Process]::new()
+    $process.StartInfo = $startInfo
+    try {
+        if (-not $process.Start()) {
+            throw 'Failed to start Git.'
+        }
+        $stderr = $process.StandardError.ReadToEndAsync()
+        $stdout = $process.StandardOutput.ReadToEnd()
+        $process.WaitForExit()
+        $message = $stderr.GetAwaiter().GetResult()
+        if ($process.ExitCode -ne 0) {
+            throw "Git exited with code $($process.ExitCode). $($message.Trim())"
+        }
+        return $stdout
+    }
+    finally {
+        $process.Dispose()
+    }
+}
 
 function Format-ByteSize {
-    param(
-        [Parameter(Mandatory = $true)]
-        [long]$Bytes
-    )
+    param([long]$Bytes)
 
-    if ($Bytes -ge 1GB) {
-        return "{0:N2} GB" -f ($Bytes / 1GB)
-    }
-
-    if ($Bytes -ge 1MB) {
-        return "{0:N2} MB" -f ($Bytes / 1MB)
-    }
-
-    if ($Bytes -ge 1KB) {
-        return "{0:N2} KB" -f ($Bytes / 1KB)
-    }
-
+    if ($Bytes -ge 1GB) { return '{0:N2} GB' -f ($Bytes / 1GB) }
+    if ($Bytes -ge 1MB) { return '{0:N2} MB' -f ($Bytes / 1MB) }
+    if ($Bytes -ge 1KB) { return '{0:N2} KB' -f ($Bytes / 1KB) }
     return "$Bytes B"
 }
 
+$assetCategories = [ordered]@{
+    'Fonts' = @('.ttf', '.otf', '.woff', '.woff2', '.eot', '.pfb', '.pfm')
+    'Images and SVG icons' = @(
+        '.svg', '.png', '.jpg', '.jpeg', '.jfif', '.gif', '.webp',
+        '.avif', '.bmp', '.ico', '.icns', '.tif', '.tiff', '.heic', '.psd'
+    )
+    'Audio and video' = @(
+        '.mp3', '.ogg', '.oga', '.wav', '.flac', '.aac', '.m4a', '.opus',
+        '.mp4', '.m4v', '.webm', '.mov', '.avi', '.mkv', '.wmv'
+    )
+    'Archives and binaries' = @(
+        '.zip', '.rar', '.7z', '.tar', '.gz', '.bz2', '.xz',
+        '.exe', '.dll', '.so', '.dylib', '.pdb', '.obj', '.o',
+        '.bin', '.apk', '.aab', '.jar', '.class', '.pyc', '.wasm'
+    )
+}
+$generatedDirectories = '(^|/)(node_modules|vendor|build|dist|coverage|\.next|\.nuxt|\.turbo|\.cache|\.venv|__pycache__|\.pytest_cache|\.ruff_cache|playwright-report|test-results)(/|$)'
 
-# ============================================================
-# Check Git
-# ============================================================
+function Get-ArchiveSkipReason {
+    param([string]$RelativePath)
 
-$git = Get-Command git -CommandType Application -ErrorAction SilentlyContinue
+    # Tracked files can bypass Git's ignore rules.
+    if ($RelativePath -match '^(runtime|data)/' -or
+        ($RelativePath -match '(^|/)\.env($|\.)' -and
+         $RelativePath -notmatch '(^|/)\.env\.example$') -or
+        $RelativePath -match '(^|/)(cookies[^/]*\.txt|[^/]*\.session(-journal)?)$') {
+        return 'Operator files'
+    }
+    if ($IncludeAssets) { return }
+    if ($RelativePath -match $generatedDirectories) {
+        return 'Generated and dependency directories'
+    }
 
-if (-not $git) {
-    throw @"
-Git was not found in PATH.
-
-Check:
-
-    git --version
-"@
+    $extension = [IO.Path]::GetExtension($RelativePath)
+    foreach ($category in $assetCategories.Keys) {
+        if ($assetCategories[$category] -contains $extension) {
+            return $category
+        }
+    }
 }
 
-
-# ============================================================
-# Locate repository
-# ============================================================
-
-$startDirectory = if ($PSScriptRoot) {
-    $PSScriptRoot
+if ([string]::IsNullOrWhiteSpace($RepositoryPath)) {
+    $RepositoryPath = Join-Path $PSScriptRoot '..'
 }
-else {
-    (Get-Location).Path
-}
-
-Write-Host ""
-Write-Host "Resolving Git repository..." -ForegroundColor Cyan
-
-$repoRoot = & git -C $startDirectory rev-parse --show-toplevel 2>$null
-
-if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($repoRoot)) {
-    throw "Unable to locate Git repository."
-}
-
-$repoRoot = [IO.Path]::GetFullPath($repoRoot.Trim())
-
-if (-not (Test-Path -LiteralPath $repoRoot -PathType Container)) {
-    throw "Repository does not exist: $repoRoot"
-}
-
-$projectName = Split-Path $repoRoot -Leaf
-
-
-# ============================================================
-# Resolve output archive
-# ============================================================
+$candidateRoot = (Resolve-Path -LiteralPath $RepositoryPath).Path
+$gitRoot = Invoke-GitCapture $candidateRoot @('rev-parse', '--show-toplevel')
+$root = [IO.Path]::GetFullPath($gitRoot.TrimEnd([char]13, [char]10))
+$projectName = Split-Path $root -Leaf
 
 if ([string]::IsNullOrWhiteSpace($OutputPath)) {
-    $timestamp = Get-Date -Format "yyyyMMdd-HHmmss"
-
-    $OutputPath = Join-Path `
-        $repoRoot `
-        "$projectName-$timestamp.zip"
+    $OutputPath = "$projectName-$(Get-Date -Format 'yyyyMMdd-HHmmss').zip"
 }
-elseif (-not [IO.Path]::IsPathRooted($OutputPath)) {
-    $OutputPath = Join-Path $repoRoot $OutputPath
+if (-not [IO.Path]::IsPathRooted($OutputPath)) {
+    $OutputPath = Join-Path $root $OutputPath
 }
-
 $archivePath = [IO.Path]::GetFullPath($OutputPath)
-
 $archiveDirectory = [IO.Path]::GetDirectoryName($archivePath)
-
-if (-not (Test-Path -LiteralPath $archiveDirectory)) {
-    New-Item `
-        -ItemType Directory `
-        -Path $archiveDirectory `
-        -Force |
-    Out-Null
-}
-
 if (Test-Path -LiteralPath $archivePath) {
+    if (-not (Test-Path -LiteralPath $archivePath -PathType Leaf)) {
+        throw "Archive output is not a file at $archivePath"
+    }
     if (-not $Force) {
-        throw @"
-Archive already exists:
-
-    $archivePath
-
-Use -Force to overwrite it.
-"@
-    }
-
-    Remove-Item `
-        -LiteralPath $archivePath `
-        -Force
-}
-
-
-# ============================================================
-# Read files from Git
-#
-# Git itself applies:
-#
-#   .gitignore
-#   nested .gitignore
-#   .git/info/exclude
-#   global Git excludes
-#
-# --cached
-#     tracked files
-#
-# --others
-#     untracked files
-#
-# --exclude-standard
-#     apply normal Git ignore rules
-# ============================================================
-
-Write-Host ""
-Write-Host "Repository: $repoRoot"
-Write-Host ""
-Write-Host "Reading files using Git ignore rules..." `
-    -ForegroundColor Cyan
-
-Push-Location $repoRoot
-
-try {
-    $relativePaths = @(
-        & git `
-            -c core.quotePath=false `
-            ls-files `
-            --cached `
-            --others `
-            --exclude-standard
-    )
-
-    if ($LASTEXITCODE -ne 0) {
-        throw "git ls-files failed with exit code $LASTEXITCODE."
+        throw "Archive already exists at $archivePath. Use -Force to replace it."
     }
 }
-finally {
-    Pop-Location
-}
 
-
-if ($relativePaths.Count -eq 0) {
-    throw "Git returned no files to archive."
-}
-
-
-# ============================================================
-# Validate physical files
-# ============================================================
-
-$files = [System.Collections.Generic.List[object]]::new()
-
-$totalCandidates = $relativePaths.Count
-$currentCandidate = 0
-
-$rootPrefix = $repoRoot.TrimEnd(
-    [IO.Path]::DirectorySeparatorChar,
-    [IO.Path]::AltDirectorySeparatorChar
-) + [IO.Path]::DirectorySeparatorChar
-
-
-foreach ($relativePathRaw in $relativePaths) {
-
-    $currentCandidate++
-
-    if ([string]::IsNullOrWhiteSpace($relativePathRaw)) {
-        continue
-    }
-
-    $relativePath = $relativePathRaw.Trim()
-    $archiveRelativePath = $relativePath.Replace('\', '/')
-
-    # Git can list already tracked files even when .gitignore excludes them.
-    # Keep operator runtime material out of every source archive explicitly.
-    if ($archiveRelativePath -match '^(runtime|data)/' -or
-        ($archiveRelativePath -match '(^|/)\.env($|\.)' -and
-         $archiveRelativePath -notmatch '(^|/)\.env\.example$')) {
-        continue
-    }
-
-    $nativeRelativePath = $relativePath.Replace(
-        '/',
-        [IO.Path]::DirectorySeparatorChar
-    )
-
-    $fullPath = [IO.Path]::GetFullPath(
-        (Join-Path $repoRoot $nativeRelativePath)
-    )
-
-
-    # --------------------------------------------------------
-    # Security: path must remain inside repository
-    # --------------------------------------------------------
-
-    if (-not $fullPath.StartsWith(
-            $rootPrefix,
-            [StringComparison]::OrdinalIgnoreCase
-        )) {
-        throw "Unsafe path returned by Git: $relativePath"
-    }
-
-
-    # --------------------------------------------------------
-    # Never add archive currently being created
-    # --------------------------------------------------------
-
-    if ($fullPath.Equals(
-            $archivePath,
-            [StringComparison]::OrdinalIgnoreCase
-        )) {
-        continue
-    }
-
-
-    # --------------------------------------------------------
-    # A tracked file may currently be deleted from worktree
-    # --------------------------------------------------------
-
-    if (-not (
-            Test-Path `
-                -LiteralPath $fullPath `
-                -PathType Leaf
-        )) {
-        continue
-    }
-
-
-    $fileInfo = Get-Item `
-        -LiteralPath $fullPath `
-        -Force
-
-    if (($fileInfo.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
-        throw "Source archive refuses symlink: $relativePath"
-    }
-
-
-    $files.Add(
-        [PSCustomObject]@{
-            FullName     = $fileInfo.FullName
-            RelativePath = $relativePath
-            Length       = [long]$fileInfo.Length
+Write-Host "Repository $root"
+$mode = 'Current Git changes'
+$relativePaths = [Collections.Generic.List[string]]::new()
+$status = @()
+if (-not $Full) {
+    $status = (Invoke-GitCapture $root @(
+        'status', '--porcelain=v1', '-z', '--untracked-files=all'
+    )).Split([char[]]@([char]0), [StringSplitOptions]::RemoveEmptyEntries)
+    for ($index = 0; $index -lt $status.Count; $index++) {
+        $record = $status[$index]
+        if ($record.Length -lt 4 -or $record[2] -ne ' ') {
+            throw 'Git returned an invalid porcelain record.'
         }
-    )
-
-
-    $percent = [math]::Round(
-        ($currentCandidate / $totalCandidates) * 100
-    )
-
-    Write-Progress `
-        -Id 1 `
-        -Activity "Scanning project files" `
-        -Status "$currentCandidate / $totalCandidates" `
-        -CurrentOperation $relativePath `
-        -PercentComplete $percent
+        $state = $record.Substring(0, 2)
+        $path = $record.Substring(3)
+        if ($state -match '[RC]') {
+            $index++
+            if ($index -ge $status.Count) {
+                throw 'Git returned an incomplete rename or copy record.'
+            }
+        }
+        if ($state.Contains('D')) {
+            Write-Host "Deleted path skipped $path" -ForegroundColor DarkYellow
+        }
+        else {
+            $relativePaths.Add($path)
+        }
+    }
 }
 
-
-Write-Progress `
-    -Id 1 `
-    -Activity "Scanning project files" `
-    -Completed
-
-
-if ($files.Count -eq 0) {
-    throw "No physical files found to archive."
+if ($Full -or $status.Count -eq 0) {
+    $mode = if ($Full) { 'Full Git-visible project' } else { 'Full Git-visible project (clean worktree)' }
+    $listing = Invoke-GitCapture $root @('ls-files', '--cached', '--others', '--exclude-standard', '-z')
+    $relativePaths.AddRange($listing.Split([char[]]@([char]0), [StringSplitOptions]::RemoveEmptyEntries))
 }
+Write-Host "Selection $mode" -ForegroundColor Cyan
 
-
-# ============================================================
-# Calculate source size
-# ============================================================
-
+$separator = [IO.Path]::DirectorySeparatorChar
+$comparison = if ($separator -eq '\') { [StringComparison]::OrdinalIgnoreCase } else { [StringComparison]::Ordinal }
+$rootPrefix = $root.TrimEnd($separator, [IO.Path]::AltDirectorySeparatorChar) + $separator
+$seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+$checkedDirectories = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+$files = [Collections.Generic.List[object]]::new()
+$excluded = @{}
 [long]$totalBytes = 0
+foreach ($path in $relativePaths) {
+    if (-not $seen.Add($path)) { continue }
 
-foreach ($file in $files) {
+    $fullPath = [IO.Path]::GetFullPath((Join-Path $root $path.Replace('/', $separator)))
+    if ($path.Contains('\') -or -not $fullPath.StartsWith($rootPrefix, $comparison)) {
+        throw "Unsafe path returned by Git: $path"
+    }
+    if ($fullPath.Equals($archivePath, $comparison) -or
+        $path -match '(^|/)\.mybots-archive-[0-9a-f]{32}\.tmp$') { continue }
+
+    $reason = Get-ArchiveSkipReason $path
+    if ($reason) {
+        $excluded[$reason] = 1 + $excluded[$reason]
+        continue
+    }
+    if (-not (Test-Path -LiteralPath $fullPath -PathType Leaf)) { continue }
+
+    $file = Get-Item -LiteralPath $fullPath -Force
+    if ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+        throw "Source archive refuses symlink: $path"
+    }
+    $directory = $file.Directory
+    while ($directory.FullName.StartsWith($rootPrefix, $comparison) -and
+           $checkedDirectories.Add($directory.FullName)) {
+        if ($directory.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            throw "Source archive refuses symlinked directory: $path"
+        }
+        $directory = $directory.Parent
+    }
+
+    # Netscape profiles may use arbitrary names outside the default cookie root.
+    $probe = [byte[]]::new(256)
+    $stream = [IO.File]::OpenRead($file.FullName)
+    try {
+        $read = $stream.Read($probe, 0, $probe.Length)
+        $header = [Text.Encoding]::ASCII.GetString($probe, 0, $read)
+    }
+    finally {
+        $stream.Dispose()
+    }
+    if ($header -match '(?m)^# (Netscape )?HTTP Cookie File') {
+        $excluded['Cookie material'] = 1 + $excluded['Cookie material']
+        continue
+    }
+
+    $files.Add([PSCustomObject]@{ File = $file; RelativePath = $path })
     $totalBytes += $file.Length
 }
 
+if ($files.Count -eq 0) {
+    Write-Host 'No files selected. Nothing to archive.' -ForegroundColor Yellow
+    return
+}
 
-Write-Host ""
-Write-Host "Files selected by Git: $($files.Count)" `
-    -ForegroundColor Green
+Write-Host "Files $($files.Count) | Source size $(Format-ByteSize $totalBytes)"
+Write-Host "Assets included $([bool]$IncludeAssets)"
+foreach ($category in ($excluded.Keys | Sort-Object)) {
+    Write-Host "Excluded $($excluded[$category]) from $category"
+}
 
-Write-Host "Source size: $(Format-ByteSize $totalBytes)"
-Write-Host ""
+if ($IncludeIgnoredStats) {
+    try {
+        $ignored = Invoke-GitCapture $root @('ls-files', '--others', '--ignored', '--exclude-standard', '-z')
+        Write-Host "Ignored by Git $($ignored.Split([char[]]@([char]0), [StringSplitOptions]::RemoveEmptyEntries).Count) files"
+    }
+    catch {
+        Write-Host 'Ignored-file statistics unavailable.' -ForegroundColor DarkYellow
+    }
+}
 
-
-# ============================================================
-# Create ZIP directly
-#
-# No staging directory required.
-# ============================================================
-
-Write-Host "Creating archive..." -ForegroundColor Cyan
-
+Add-Type -AssemblyName System.IO.Compression
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$level = [IO.Compression.CompressionLevel]$Compression
+[void][IO.Directory]::CreateDirectory($archiveDirectory)
+$tempPath = Join-Path $archiveDirectory ('.mybots-archive-' + [guid]::NewGuid().ToString('N') + '.tmp')
 $stopwatch = [Diagnostics.Stopwatch]::StartNew()
 
-$stream = $null
-$archive = $null
-
 try {
-
-    $stream = [IO.File]::Open(
-        $archivePath,
-        [IO.FileMode]::CreateNew,
-        [IO.FileAccess]::Write,
-        [IO.FileShare]::None
-    )
-
-    $archive = New-Object System.IO.Compression.ZipArchive(
-        $stream,
-        [IO.Compression.ZipArchiveMode]::Create,
-        $false
-    )
-
-
-    $index = 0
-    [long]$processedBytes = 0
-
-    foreach ($file in $files) {
-
-        $index++
-
-        $zipPath = $file.RelativePath.Replace('\', '/')
-
-
-        if ($totalBytes -gt 0) {
-
-            $percent = [math]::Min(
-                100,
-                [math]::Round(
-                    ($processedBytes / $totalBytes) * 100
-                )
+    $zip = [IO.Compression.ZipFile]::Open($tempPath, [IO.Compression.ZipArchiveMode]::Create)
+    try {
+        for ($index = 0; $index -lt $files.Count; $index++) {
+            $entry = $files[$index]
+            if ($index % 100 -eq 0 -or $index -eq $files.Count - 1) {
+                Write-Progress -Activity "Creating $projectName archive" -Status "$($index + 1) / $($files.Count) files" -PercentComplete (100 * $index / $files.Count)
+            }
+            [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
+                $zip, $entry.File.FullName, $entry.RelativePath, $level
             )
-
         }
-        else {
+    }
+    finally {
+        $zip.Dispose()
+    }
 
-            $percent = [math]::Min(
-                100,
-                [math]::Round(
-                    ($index / $files.Count) * 100
-                )
-            )
-
+    $zip = [IO.Compression.ZipFile]::OpenRead($tempPath)
+    try {
+        if ($zip.Entries.Count -ne $files.Count) {
+            throw "Archive verification failed. Expected $($files.Count) entries, found $($zip.Entries.Count)."
         }
-
-
-        Write-Progress `
-            -Id 1 `
-            -Activity "Creating $projectName archive" `
-            -Status (
-            "$index / $($files.Count) files | " +
-            "$(Format-ByteSize $processedBytes) / " +
-            "$(Format-ByteSize $totalBytes)"
-        ) `
-            -CurrentOperation $file.RelativePath `
-            -PercentComplete $percent
-
-
-        [IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
-            $archive,
-            $file.FullName,
-            $zipPath,
-            [IO.Compression.CompressionLevel]::Optimal
-        ) | Out-Null
-
-
-        $processedBytes += $file.Length
     }
-}
-catch {
-
-    if ($archive) {
-        $archive.Dispose()
-        $archive = $null
+    finally {
+        $zip.Dispose()
     }
 
-    if ($stream) {
-        $stream.Dispose()
-        $stream = $null
+    if ($Force -and [IO.File]::Exists($archivePath)) {
+        [IO.File]::Replace($tempPath, $archivePath, [NullString]::Value)
     }
-
-    if (Test-Path -LiteralPath $archivePath) {
-        Remove-Item `
-            -LiteralPath $archivePath `
-            -Force `
-            -ErrorAction SilentlyContinue
+    else {
+        [IO.File]::Move($tempPath, $archivePath)
     }
-
-    throw
 }
 finally {
-
-    if ($archive) {
-        $archive.Dispose()
-    }
-
-    if ($stream) {
-        $stream.Dispose()
-    }
-
-    Write-Progress `
-        -Id 1 `
-        -Activity "Creating archive" `
-        -Completed
+    [IO.File]::Delete($tempPath)
+    Write-Progress -Activity "Creating $projectName archive" -Completed
 }
-
 
 $stopwatch.Stop()
-
-
-# ============================================================
-# Verify ZIP
-# ============================================================
-
-if (-not (
-        Test-Path `
-            -LiteralPath $archivePath `
-            -PathType Leaf
-    )) {
-    throw "Archive was not created."
-}
-
-
 $archiveInfo = Get-Item -LiteralPath $archivePath
-
-if ($archiveInfo.Length -eq 0) {
-    throw "Created archive is empty."
-}
-
-
-$verificationArchive = [IO.Compression.ZipFile]::OpenRead(
-    $archivePath
-)
-
-try {
-    $archiveEntryCount = $verificationArchive.Entries.Count
-}
-finally {
-    $verificationArchive.Dispose()
-}
-
-
-if ($archiveEntryCount -ne $files.Count) {
-    throw @"
-Archive verification failed.
-
-Expected entries: $($files.Count)
-Actual entries:   $archiveEntryCount
-"@
-}
-
-
-# ============================================================
-# Result
-# ============================================================
-
-Write-Host ""
-Write-Host "============================================" `
-    -ForegroundColor DarkGray
-
-Write-Host "Archive created successfully!" `
-    -ForegroundColor Green
-
-Write-Host "============================================" `
-    -ForegroundColor DarkGray
-
-Write-Host ""
-
-Write-Host "Project: $projectName"
-Write-Host "Path:    $archivePath"
-Write-Host "Files:   $archiveEntryCount"
-Write-Host "Size:    $(Format-ByteSize $archiveInfo.Length)"
-Write-Host "Time:    $([math]::Round($stopwatch.Elapsed.TotalSeconds, 1)) sec"
-
-Write-Host ""
-
-Write-Host "File selection:" -ForegroundColor Cyan
-Write-Host "  git ls-files --cached --others --exclude-standard"
-
-Write-Host ""
-
-Write-Host "Ignore rules are taken automatically from:" `
-    -ForegroundColor Cyan
-
-Write-Host "  .gitignore"
-Write-Host "  nested .gitignore files"
-Write-Host "  .git/info/exclude"
-Write-Host "  global Git excludes"
-
-Write-Host ""
-
-Write-Host "Archive verified successfully." `
-    -ForegroundColor Green
-
-Write-Host ""
+Write-Host "Archive created and verified at $($archiveInfo.FullName)" -ForegroundColor Green
+Write-Host "Files $($files.Count) | Size $(Format-ByteSize $archiveInfo.Length) | Compression $Compression | Time $([math]::Round($stopwatch.Elapsed.TotalSeconds, 1)) sec"

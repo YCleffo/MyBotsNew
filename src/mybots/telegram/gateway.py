@@ -267,11 +267,11 @@ class TelegramGateway:
         message_thread_id: int | None,
         extra: dict[str, Any] | None = None,
     ) -> Any:
-        payload = self._message_payload(chat_id, caption, reply_to_message_id, message_thread_id)
+        payload = self._message_payload(chat_id, None, reply_to_message_id, message_thread_id)
         if isinstance(payload.get("reply_parameters"), dict):
             payload["reply_parameters"] = json.dumps(payload["reply_parameters"])
-        if caption is None:
-            payload.pop("text", None)
+        if caption is not None:
+            payload["caption"] = caption
         if extra:
             payload.update(extra)
         with path.open("rb") as handle:

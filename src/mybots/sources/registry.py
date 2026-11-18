@@ -3,7 +3,7 @@
 Design rules:
   - Adapters are registered in Python code only; never loaded from DB strings.
   - The DB row's ``adapter_key`` is matched against registered adapter keys.
-  - A DB row whose ``adapter_key`` has no registered Python class is rejected.
+  - Unknown DB rows are reported separately and never participate in routing.
   - ``importlib.import_module`` is NEVER called with DB-provided values.
   - Test adapters can be registered without monkey-patching globals.
 
@@ -22,11 +22,16 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+import structlog
+
 from mybots.core.errors import SourceNotSupportedError, SourceRegistryError
 from mybots.sources.models import Source
 
 if TYPE_CHECKING:
     from mybots.sources.contracts import SourceAdapter
+
+
+log = structlog.get_logger(__name__)
 
 
 class SourceRegistry:
@@ -83,41 +88,47 @@ class SourceRegistry:
 
     # ── Validation against DB rows ────────────────────────────────────────────
 
+    def unknown_sources(self, sources: list[Source]) -> list[Source]:
+        return [source for source in sources if source.adapter_key not in self._adapters]
+
+    def report_mismatches(self, sources: list[Source]) -> None:
+        unknown = self.unknown_sources(sources)
+        if unknown:
+            log.warning(
+                "source_registry_mismatch",
+                unknown_count=len(unknown),
+                unknown_enabled_count=sum(row.enabled for row in unknown),
+                source_ids=[str(row.id) for row in unknown],
+            )
+
     def validate_sources(self, sources: list[Source]) -> None:
         """Validate that all DB source rows reference registered adapters.
 
         Raises ``SourceRegistryError`` for any unknown adapter_key.
         This prevents the DB from triggering arbitrary code paths.
         """
-        for source in sources:
-            if source.adapter_key not in self._adapters:
-                raise SourceRegistryError(
-                    f"Source {source.key!r} references unknown adapter_key "
-                    f"{source.adapter_key!r}.  Register the adapter in code first."
-                )
+        if unknown := self.unknown_sources(sources):
+            source = unknown[0]
+            raise SourceRegistryError(
+                f"Source {source.key!r} references unknown adapter_key {source.adapter_key!r}."
+            )
+
+    def _eligible_sources(self, sources: list[Source]) -> list[Source]:
+        return sorted(
+            (row for row in sources if row.enabled and row.adapter_key in self._adapters),
+            key=lambda row: (row.adapter_key == "generic_web", row.sort_order, row.key),
+        )
 
     def enabled_adapters_for(self, sources: list[Source]) -> list[SourceAdapter]:
-        """Return registered adapters for the list of enabled DB sources.
-
-        Validates adapter_key presence; raises ``SourceRegistryError`` on mismatch.
-        """
-        self.validate_sources(sources)
-        result: list[SourceAdapter] = []
-        for source in sources:
-            if source.enabled:
-                adapter = self._adapters[source.adapter_key]
-                result.append(adapter)
-        return result
+        """Return registered adapters for enabled sources in routing order."""
+        return [self._adapters[source.adapter_key] for source in self._eligible_sources(sources)]
 
     def match_source(self, url: str, sources: list[Source]) -> tuple[Source, SourceAdapter] | None:
         """Find the matching DB source and its code adapter for a URL.
 
-        Only enabled sources are considered, evaluated in ascending ``sort_order``.
-        Validates that all provided sources reference registered adapters.
+        Only enabled, registered sources participate. Generic Web is the fallback.
         """
-        self.validate_sources(sources)
-        ordered_sources = sorted([s for s in sources if s.enabled], key=lambda s: s.sort_order)
-        for source in ordered_sources:
+        for source in self._eligible_sources(sources):
             adapter = self._adapters[source.adapter_key]
             if adapter.match(url):
                 return source, adapter

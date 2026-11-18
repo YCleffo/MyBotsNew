@@ -67,7 +67,10 @@ class AuthAttemptPlanner:
                 health = health_map.get(preferred_profile_id)
                 eligible = True
                 if health is not None:
-                    if health.state in (ProfileHealthState.INVALID, ProfileHealthState.QUARANTINED):
+                    if health.state == ProfileHealthState.INVALID or (
+                        health.state == ProfileHealthState.QUARANTINED
+                        and health.cooldown_until is None
+                    ):
                         eligible = False
                     elif health.cooldown_until is not None and health.cooldown_until > current_time:
                         eligible = False
@@ -83,7 +86,9 @@ class AuthAttemptPlanner:
 
             health = health_map.get(profile.profile_id)
             if health is not None:
-                if health.state == ProfileHealthState.INVALID:
+                if health.state == ProfileHealthState.INVALID or (
+                    health.state == ProfileHealthState.QUARANTINED and health.cooldown_until is None
+                ):
                     continue
                 if health.cooldown_until is not None and health.cooldown_until > current_time:
                     continue

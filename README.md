@@ -2,6 +2,8 @@
 
 Production-grade Telegram media service designed for long-term scalability and independent source adapters. Users submit media URLs via Telegram; the engine detects the source platform, attempts anonymous retrieval first, automatically falls back to managed cookie pools when authenticated access is required, acquires media in maximum available quality, stores artifacts durably, and delivers rich result cards with interactive actions.
 
+Instagram supports Reels, photo and video posts, and ordered mixed carousels. Individual video Stories require an authorized operator session. See [Source Access & Cookies](docs/SOURCE_ACCESS.md) for setup and [Testing](docs/TESTING.md) for the optional Instagram smoke.
+
 ## Quick Start
 
 ```powershell
@@ -11,11 +13,13 @@ Production-grade Telegram media service designed for long-term scalability and i
 # 2. Configure environment (.env)
 Copy-Item .env.example .env
 
-# 3. Start PostgreSQL and application services
-docker compose up -d
+# 3. Initialize a new database and start the bot
+docker compose up -d --wait postgres
+docker compose --profile maintenance run --rm --build migrate
+docker compose up -d --build mybots-app
 ```
 
-To run the local bot worker directly:
+For an existing database, follow the controlled migration and rollback procedure in [Operations](docs/OPERATIONS.md). To run the local bot worker directly:
 
 ```powershell
 python -m mybots.bot

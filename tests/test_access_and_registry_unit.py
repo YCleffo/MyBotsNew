@@ -294,7 +294,7 @@ def test_source_registry_unknown_db_adapter_key_rejected() -> None:
 
 def test_source_registry_deterministic_ordering() -> None:
     registry = SourceRegistry()
-    generic = DummyAdapter("generic", ["https://"])
+    generic = DummyAdapter("generic_web", ["https://"])
     specific = DummyAdapter("specific", ["https://specific.com/"])
     registry.register(generic)
     registry.register(specific)
@@ -317,9 +317,9 @@ def test_source_registry_deterministic_ordering() -> None:
             id=new_id(),
             key="gen",
             title="Generic",
-            adapter_key="generic",
+            adapter_key="generic_web",
             enabled=True,
-            sort_order=50,
+            sort_order=0,
             capabilities={},
             public_config={},
             created_at=now,
@@ -327,6 +327,15 @@ def test_source_registry_deterministic_ordering() -> None:
         ),
     ]
 
+    from dataclasses import replace
+
+    db_sources.append(
+        replace(db_sources[1], id=new_id(), key="legacy", adapter_key="dummy_test", sort_order=-1)
+    )
     matched = registry.match_source("https://specific.com/video", db_sources)
     assert matched is not None
     assert matched[0].key == "spec"
+    assert [row.key for row in registry.unknown_sources(db_sources)] == ["legacy"]
+    assert registry.enabled_adapters_for(db_sources) == [specific, generic]
+    fallback = registry.match_source("https://example.com/photo.png", db_sources)
+    assert fallback is not None and fallback[0].key == "gen"

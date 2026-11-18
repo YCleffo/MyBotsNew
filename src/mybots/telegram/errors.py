@@ -23,9 +23,10 @@ class TelegramApiError(TelegramError):
 
     @property
     def permanent(self) -> bool:
-        return self.status_code in {400, 401, 403, 404}
+        return self.status_code in {400, 401, 403, 404, 409}
 
 
 class TelegramTransportError(TelegramError):
-    def __init__(self, detail: str) -> None:
+    def __init__(self, detail: str, *, outcome_unknown: bool = False) -> None:
         super().__init__(f"Telegram transport error: {detail}", code="telegram_transport")
+        self.outcome_unknown = outcome_unknown

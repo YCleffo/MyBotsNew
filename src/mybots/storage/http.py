@@ -5,7 +5,8 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import socket
-from collections.abc import AsyncGenerator, AsyncIterator, Iterable
+import ssl
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Protocol
@@ -160,7 +161,11 @@ class SafeHttpClient:
 
     @asynccontextmanager
     async def fetch_stream(
-        self, url: str, *, max_bytes: int | None = None
+        self,
+        url: str,
+        *,
+        max_bytes: int | None = None,
+        validate_destination: Callable[[str], None] | None = None,
     ) -> AsyncGenerator[StreamResponse, None]:
         limit = max_bytes or self.max_bytes
         current = url
@@ -172,6 +177,8 @@ class SafeHttpClient:
                 transport=self.transport or PinnedAsyncHTTPTransport(self.resolver),
             ) as client:
                 for _ in range(self.max_redirects + 1):
+                    if validate_destination is not None:
+                        validate_destination(current)
                     validate_url(current, self.resolver)
                     async with client.stream("GET", current) as response:
                         if response.is_redirect:
@@ -207,7 +214,7 @@ class SafeHttpClient:
                             bounded(),
                         )
                         return
-        except httpx.TransportError as exc:
+        except (httpx.TransportError, ssl.SSLError) as exc:
             raise NetworkTransportError("remote transport failed") from exc
         raise RedirectLimitError("redirect limit exceeded")
 

@@ -18,6 +18,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from mybots.core.errors import RetryableJobError
+from mybots.db.models.delivery import DeliveryItemRow
 from mybots.db.models.downloads import DownloadRequestItemRow, DownloadRequestRow
 from mybots.db.models.jobs import JobRow
 from mybots.db.models.media import (
@@ -32,6 +33,7 @@ from mybots.db.repositories.downloads import DownloadRepositoryImpl
 from mybots.db.repositories.jobs import JobRepositoryImpl
 from mybots.db.repositories.sources import SourceRepositoryImpl
 from mybots.db.repositories.users import UserRepositoryImpl
+from mybots.delivery.reconciler import DeliveryReconciler
 from mybots.downloads.handler import AssetAcquisitionJobHandler, DownloadJobHandler
 from mybots.downloads.models import DownloadItemStatus, DownloadRequestCreateInput
 from mybots.downloads.service import DownloadRequestService
@@ -40,14 +42,20 @@ from mybots.jobs.models import JobResourceClass
 from mybots.jobs.service import JobService
 from mybots.jobs.terminal import JobTerminalReconciler
 from mybots.jobs.worker import JobWorker
+from mybots.media.ffmpeg import FfmpegRunner
 from mybots.media.probe import MediaProbe
 from mybots.media.repository import MediaRepository
 from mybots.media.service import MediaService
+from mybots.sources.backends.yt_dlp import YtDlpRunner
 from mybots.sources.fetch import FetchBackendRegistry, SafeHttpFetchBackend
 from mybots.sources.generic_web.adapter import GenericWebAdapter
+from mybots.sources.instagram.adapter import InstagramAdapter
+from mybots.sources.instagram.extractor import InstagramExtractor
+from mybots.sources.instagram.fetch import InstagramFetchBackend
 from mybots.sources.registry import SourceRegistry
 from mybots.storage.http import SafeHttpClient
 from mybots.storage.service import StorageService
+from tests.test_instagram_unit import FixtureRunner, photo, video
 
 PNG = base64.b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/lXcAAAAASUVORK5CYII="
@@ -81,9 +89,14 @@ class PublicResolver:
         return ["8.8.8.8"]
 
 
-class GenericSourceRepository(SourceRepositoryImpl):
+class PipelineSourceRepository(SourceRepositoryImpl):
+    def __init__(self, source_key: str) -> None:
+        self.source_key = source_key
+
     async def list_all(self, session: Any) -> Any:
-        return [source for source in await super().list_all(session) if source.key == "generic_web"]
+        return [
+            source for source in await super().list_all(session) if source.key == self.source_key
+        ]
 
 
 class Pipeline:
@@ -94,6 +107,7 @@ class Pipeline:
         responder: Any,
         total_limit: int = 4096,
         durable_fanout: bool = False,
+        instagram_runner: YtDlpRunner | None = None,
     ) -> None:
         self.sessions = sessions
         self.calls: list[str] = []
@@ -106,15 +120,22 @@ class Pipeline:
             max_bytes=4096, resolver=PublicResolver(), transport=httpx.MockTransport(respond)
         )
         self.sources = SourceRegistry()
-        self.adapter = GenericWebAdapter(http_client=self.http, max_asset_bytes=4096)
-        self.sources.register(self.adapter)
-        self.sources.freeze()
         self.fetch = FetchBackendRegistry()
-        self.fetch.register(SafeHttpFetchBackend(self.http))
+        self.adapter = GenericWebAdapter(http_client=self.http, max_asset_bytes=4096)
+        if instagram_runner is None:
+            self.sources.register(self.adapter)
+            self.fetch.register(SafeHttpFetchBackend(self.http))
+            source_key = "generic_web"
+        else:
+            instagram = InstagramExtractor(instagram_runner)
+            self.sources.register(InstagramAdapter(instagram, self.http))
+            self.fetch.register(InstagramFetchBackend(instagram, self.http, FfmpegRunner()))
+            source_key = "instagram"
+        self.sources.freeze()
         self.fetch.freeze()
         self.jobs = JobRepositoryImpl()
         self.job_service = JobService(self.jobs)
-        self.source_repository = GenericSourceRepository()
+        self.source_repository = PipelineSourceRepository(source_key)
         self.downloads = DownloadRequestService(
             DownloadRepositoryImpl(), self.sources, self.source_repository, self.job_service
         )
@@ -285,6 +306,7 @@ class PipelineFactory(Protocol):
         responder: Callable[[httpx.Request], Any],
         total_limit: int = 4096,
         durable_fanout: bool = False,
+        instagram_runner: YtDlpRunner | None = None,
     ) -> Pipeline: ...
 
 
@@ -301,12 +323,105 @@ async def pipeline(tmp_path: Path) -> AsyncGenerator[PipelineFactory, None]:
             responder: Callable[[httpx.Request], Any],
             total_limit: int = 4096,
             durable_fanout: bool = False,
+            instagram_runner: YtDlpRunner | None = None,
         ) -> Pipeline:
-            return Pipeline(sessions, tmp_path, responder, total_limit, durable_fanout)
+            return Pipeline(
+                sessions, tmp_path, responder, total_limit, durable_fanout, instagram_runner
+            )
 
         yield factory
     finally:
         await engine.dispose()
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("missing_photo", [False, True])
+async def test_instagram_carousel_durable_pipeline(
+    pipeline: PipelineFactory, tmp_path: Path, missing_photo: bool
+) -> None:
+    movie = tmp_path / "clip.mp4"
+    await create_mp4_fixture(movie, "blue")
+    shortcode = uuid.uuid4().hex[:12]
+    info = {
+        "id": shortcode,
+        "_type": "playlist",
+        "description": "Carousel caption",
+        "entries": [
+            photo(f"{shortcode}-a", "first"),
+            video(f"{shortcode}-b", acodec="none"),
+            photo(f"{shortcode}-c", "last"),
+        ],
+    }
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/clip.mp4":
+            return httpx.Response(
+                200, headers={"content-type": "video/mp4"}, content=movie.read_bytes()
+            )
+        if missing_photo and request.url.path == "/last.jpg":
+            return httpx.Response(404)
+        return httpx.Response(200, headers={"content-type": "image/png"}, content=PNG)
+
+    app = pipeline(
+        respond, durable_fanout=True, instagram_runner=FixtureRunner(info, info, info, info)
+    )
+    url = f"https://www.instagram.com/p/{shortcode}/"
+    request_id, _job_id = await app.create(url)
+    await app.run_one()
+    rows = await app.rows(request_id)
+    assert rows["request"].status == "running"
+    for _ in range(3):
+        await app.run_one_asset()
+    rows = await app.rows(request_id)
+    assert rows["request"].status == ("failed" if missing_photo else "completed")
+    assert rows["collections"][0].kind == "carousel"
+    ordered_links = sorted(rows["links"], key=lambda link: link.position)
+    assets_by_item = {asset.media_item_id: asset for asset in rows["assets"]}
+    assert [assets_by_item[link.media_item_id].media_kind for link in ordered_links] == [
+        "image",
+        "video",
+        "image",
+    ]
+    assert [assets_by_item[link.media_item_id].state for link in ordered_links] == [
+        "available",
+        "available",
+        "failed" if missing_photo else "available",
+    ]
+    repository = DeliveryRepositoryImpl()
+    async with app.sessions() as session:
+        async with session.begin():
+            delivery = await repository.create_intent(
+                session,
+                user_id=rows["request"].user_id,
+                chat_id=None,
+                telegram_chat_id=123,
+                reply_to_message_id=None,
+                message_thread_id=None,
+                download_request_id=request_id,
+            )
+            assert (
+                await DeliveryReconciler(repository, app.job_service).reconcile(session, request_id)
+                == 1
+            )
+            delivered = (
+                (
+                    await session.execute(
+                        select(DeliveryItemRow)
+                        .where(DeliveryItemRow.delivery_id == delivery.id)
+                        .order_by(DeliveryItemRow.position)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            assert len(delivered) == (2 if missing_photo else 3)
+            assert "Carousel caption" in (delivered[0].caption or "")
+            assert all(item.caption is None for item in delivered[1:])
+            delivery_job = await session.scalar(
+                select(JobRow).where(JobRow.request_id == request_id, JobRow.type == "delivery")
+            )
+            assert delivery_job is not None
+            assert "actions" not in delivery_job.payload
 
 
 @pytest.mark.integration
@@ -510,6 +625,55 @@ async def test_collection_image_image_video(pipeline: PipelineFactory, tmp_path:
     ) == (1, 1, 3, 3, 3, 3)
     assert [link.position for link in rows["links"]] == [1, 2, 3]
     assert all(asset.state == "available" for asset in rows["assets"])
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_fanout_rolls_back_graph_with_first_child_on_failure(
+    pipeline: PipelineFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def respond(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/fanout":
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/html"},
+                text='<img src="/first.png"><img src="/second.png">',
+            )
+        return httpx.Response(200, headers={"content-type": "image/png"}, content=PNG)
+
+    app = pipeline(respond, durable_fanout=True)
+    request_id, parent = await app.create("https://media.example/fanout")
+    original_enqueue = app.job_service.enqueue
+
+    async def fail_first_child(*args: Any, **kwargs: Any) -> Any:
+        result = await original_enqueue(*args, **kwargs)
+        if args[1] == "asset_acquisition":
+            raise RetryableJobError("Fault after child enqueue", "fixture_crash")
+        return result
+
+    with monkeypatch.context() as injected:
+        injected.setattr(app.job_service, "enqueue", fail_first_child)
+        await app.run_one()
+    rows = await app.rows(request_id)
+    assert not (rows["media"] or rows["origins"] or rows["assets"] or rows["collections"])
+    async with app.sessions() as session:
+        assert not (
+            await session.scalars(
+                select(JobRow).where(
+                    JobRow.request_id == request_id, JobRow.type == "asset_acquisition"
+                )
+            )
+        ).all()
+
+    await app.retry_now(parent)
+    await app.run_one()
+    await app.run_one_asset()
+    await app.run_one_asset()
+    completed = await app.rows(request_id)
+    assert completed["request"].status == "completed"
+    assert len(completed["assets"]) == 2 and all(
+        asset.state == "available" for asset in completed["assets"]
+    )
 
 
 @pytest.mark.integration

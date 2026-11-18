@@ -40,6 +40,15 @@ class ResultAsset:
     duration_ms: int | None
     filename: str
     position: int
+    has_audio: bool | None = None
+
+    @property
+    def supports_audio(self) -> bool:
+        return (
+            self.media_kind == "video"
+            and self.asset_role in {"original", "remuxed"}
+            and self.has_audio is not False
+        )
 
 
 def _default_metadata() -> JSONObject:
@@ -110,35 +119,27 @@ class ResultPresentation:
     ) -> tuple[str, bool]:
         """Build a formatted Telegram HTML caption with a clickable source link."""
         link_url = source_url_for_link or self.original_url
-        escaped_label = html.escape(self.source_label)
-        source_link = f'<a href="{html.escape(link_url)}">{escaped_label}</a>'
-        source_line = f"Источник: {source_link}"
-
+        prefix = "Источник: "
+        label_limit = max_caption_length - len(prefix)
+        if label_limit < 1:
+            raise ValueError("Caption limit leaves no room for the source link")
+        label = self.source_label[:label_limit]
+        source_link = f'<a href="{html.escape(link_url)}">{html.escape(label)}</a>'
+        visible_length = len(prefix) + len(label)
         clean_title, clean_description = normalize_for_caption(self.title, self.description)
-        parts: list[str] = [source_line]
+        parts = [f"{prefix}{source_link}"]
+        remaining = max_caption_length - visible_length
+        if clean_title and len(clean_title) + 1 > remaining:
+            if remaining >= 2:
+                parts.append(html.escape(clean_title[: remaining - 2].rstrip() + "…"))
+            return " ".join(parts), bool(clean_description)
         if clean_title:
             parts.append(html.escape(clean_title))
-
-        full = " ".join(p for p in parts if p)
-        description_truncated = False
-
-        if clean_description:
-            escaped_desc = html.escape(clean_description)
-            candidate = f"{full} {escaped_desc}"
-            if len(candidate) <= max_caption_length:
-                full = candidate
-            else:
-                description_truncated = True
-
-        if len(full) > max_caption_length:
-            # Safe truncation preserving HTML tags
-            plain_title = clean_title or ""
-            target_limit = max_caption_length - len(source_line) - 5
-            truncated_title = html.escape(plain_title[:target_limit].rstrip() + "…")
-            full = f"{source_line} {truncated_title}".strip()
-            description_truncated = True
-
-        return full, description_truncated
+            remaining -= len(clean_title) + 1
+        if clean_description and len(clean_description) + 1 <= remaining:
+            parts.append(html.escape(clean_description))
+            return " ".join(parts), False
+        return " ".join(parts), bool(clean_description)
 
     @property
     def has_description(self) -> bool:
@@ -147,9 +148,7 @@ class ResultPresentation:
     @property
     def has_deliverable_audio(self) -> bool:
         """True when a primary video asset has an audio stream."""
-        return any(
-            a.media_kind == "video" and a.asset_role in {"original", "remuxed"} for a in self.assets
-        )
+        return any(asset.supports_audio for asset in self.assets)
 
 
 class ResultPresentationBuilder:
@@ -175,9 +174,7 @@ class ResultPresentationBuilder:
         asset_tuple = tuple(assets or [])
         display_label = source_label_fallback(source_key, source_title)
 
-        has_audio = any(
-            a.media_kind == "video" and a.asset_role in {"original", "remuxed"} for a in asset_tuple
-        )
+        has_audio = any(asset.supports_audio for asset in asset_tuple)
         has_desc = bool(normalize_for_caption(None, description)[1])
 
         actions: list[ResultAction] = []

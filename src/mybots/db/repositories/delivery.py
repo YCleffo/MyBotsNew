@@ -64,9 +64,12 @@ class DeliveryRepositoryImpl:
         telegram_chat_id: int,
         reply_to_message_id: int | None,
         message_thread_id: int | None,
-        download_request_id: UUID,
+        download_request_id: UUID | None = None,
+        idempotency_key: str | None = None,
     ) -> Delivery:
-        key = f"telegram_request:{download_request_id}:{telegram_chat_id}"
+        if idempotency_key is None and download_request_id is None:
+            raise ValueError("A delivery requires a request or an idempotency key")
+        key = idempotency_key or f"telegram_request:{download_request_id}:{telegram_chat_id}"
         await session.execute(
             insert(DeliveryRow)
             .values(
@@ -190,10 +193,59 @@ class DeliveryRepositoryImpl:
                 telegram_file_id=file_data.get("file_id") if file_data else None,
                 telegram_file_unique_id=file_data.get("file_unique_id") if file_data else None,
                 response_metadata=response,
+                send_started_at=None,
                 sent_at=now(),
                 updated_at=now(),
             )
         )
+
+    async def begin_media_send(
+        self, session: AsyncSession, delivery_id: UUID, assets: list[UUID]
+    ) -> bool:
+        started = (
+            (
+                await session.execute(
+                    update(DeliveryItemRow)
+                    .where(
+                        DeliveryItemRow.delivery_id == delivery_id,
+                        DeliveryItemRow.asset_id.in_(assets),
+                        DeliveryItemRow.send_started_at.is_(None),
+                        DeliveryItemRow.status.in_(["pending", "sending"]),
+                    )
+                    .values(send_started_at=now(), updated_at=now())
+                    .returning(DeliveryItemRow.asset_id)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        return len(started) == len(assets)
+
+    async def reset_media_send(
+        self, session: AsyncSession, delivery_id: UUID, assets: list[UUID]
+    ) -> None:
+        await session.execute(
+            update(DeliveryItemRow)
+            .where(
+                DeliveryItemRow.delivery_id == delivery_id,
+                DeliveryItemRow.asset_id.in_(assets),
+                DeliveryItemRow.status != "sent",
+            )
+            .values(send_started_at=None, updated_at=now())
+        )
+
+    async def begin_text_send(self, session: AsyncSession, delivery_id: UUID) -> bool:
+        started = await session.scalar(
+            update(DeliveryRow)
+            .where(
+                DeliveryRow.id == delivery_id,
+                DeliveryRow.status == "sending",
+                DeliveryRow.last_error_code.is_distinct_from("telegram_send_started"),
+            )
+            .values(last_error_code="telegram_send_started", updated_at=now())
+            .returning(DeliveryRow.id)
+        )
+        return started is not None
 
     async def mark_item_failed(
         self, session: AsyncSession, delivery_id: UUID, asset_id: UUID, code: str, message: str
@@ -210,11 +262,20 @@ class DeliveryRepositoryImpl:
             )
         )
 
-    async def mark_sent(self, session: AsyncSession, delivery_id: UUID) -> None:
+    async def mark_sent(
+        self, session: AsyncSession, delivery_id: UUID, *, telegram_message_id: int | None = None
+    ) -> None:
         await session.execute(
             update(DeliveryRow)
             .where(DeliveryRow.id == delivery_id)
-            .values(status="sent", sent_at=now(), updated_at=now())
+            .values(
+                status="sent",
+                sent_at=now(),
+                updated_at=now(),
+                telegram_message_id=telegram_message_id,
+                last_error_code=None,
+                last_error_message=None,
+            )
         )
 
     async def mark_failed(

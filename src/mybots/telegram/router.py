@@ -11,8 +11,8 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from mybots.core.models import ChatType, TelegramIdentityInput
 from mybots.core.text import normalize_text
-from mybots.db.models.downloads import DownloadRequestRow
-from mybots.db.models.media import MediaAssetRow, MediaItemRow
+from mybots.db.models.downloads import DownloadRequestItemRow, DownloadRequestRow
+from mybots.db.models.media import MediaAssetRow, MediaCollectionRow, MediaItemRow, MediaOriginRow
 from mybots.db.models.telegram import TelegramActionTokenRow, TelegramUpdateRow
 from mybots.db.repositories.delivery import DeliveryRepositoryImpl
 from mybots.db.repositories.users import UserRepository
@@ -70,8 +70,6 @@ class TelegramUpdateRouter:
         await self.process_persisted(update.update_id)
 
     async def process_persisted(self, update_id: int) -> None:
-        response: str | None = None
-        message: TelegramMessage | None = None
         callback_info: tuple[TelegramUpdate, TelegramCallbackQuery] | None = None
         async with self._session_factory() as session:
             async with session.begin():
@@ -91,6 +89,18 @@ class TelegramUpdateRouter:
                         return
                     user, chat = await self._resolve_identity(session, message)
                     response = await self._dispatch(session, update, message, user.id, chat.id)
+                    if response is not None:
+                        await self._delivery.enqueue_telegram_text(
+                            session,
+                            self._jobs,
+                            key=f"telegram_response:{self._bot_key}:{update_id}",
+                            user_id=user.id,
+                            chat_id=chat.id,
+                            telegram_chat_id=message.chat.id,
+                            reply_to_message_id=message.message_id,
+                            message_thread_id=message.message_thread_id,
+                            text=response,
+                        )
                     await self._updates.mark_processed(session, update.update_id)
 
         if callback_info is not None:
@@ -101,22 +111,6 @@ class TelegramUpdateRouter:
             async with self._session_factory() as session:
                 async with session.begin():
                     await self._updates.mark_processed(session, update_id)
-            return
-
-        if response is not None and message is not None:
-            try:
-                await self._gateway.send_message(
-                    message.chat.id,
-                    response,
-                    reply_to_message_id=message.message_id,
-                    message_thread_id=message.message_thread_id,
-                )
-            except Exception as exc:
-                log.warning(
-                    "telegram_ack_failed",
-                    update_id=update_id,
-                    error=type(exc).__name__,
-                )
 
     async def handle_callback_query(
         self,
@@ -159,8 +153,29 @@ class TelegramUpdateRouter:
                     return None, None, None, None, 0, None
                 desc = None
                 if tok.action_kind == "description" and tok.media_item_id is not None:
-                    it = await s.get(MediaItemRow, tok.media_item_id)
-                    desc = it.description if it and it.description else None
+                    if tok.request_id is not None:
+                        desc = await s.scalar(
+                            select(MediaCollectionRow.description)
+                            .join(
+                                DownloadRequestItemRow,
+                                DownloadRequestItemRow.id == MediaCollectionRow.request_item_id,
+                            )
+                            .join(
+                                MediaOriginRow,
+                                MediaOriginRow.request_item_id == DownloadRequestItemRow.id,
+                            )
+                            .where(
+                                DownloadRequestItemRow.request_id == tok.request_id,
+                                MediaOriginRow.media_item_id == tok.media_item_id,
+                            )
+                            .order_by(
+                                DownloadRequestItemRow.position, MediaOriginRow.resolved_position
+                            )
+                            .limit(1)
+                        )
+                    if desc is None:
+                        item = await s.get(MediaItemRow, tok.media_item_id)
+                        desc = item.description if item else None
                 audio_asset_id = None
                 if tok.action_kind == "audio" and tok.media_item_id is not None:
                     audio_asset = (

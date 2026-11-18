@@ -37,6 +37,7 @@ from mybots.jobs.worker import JobWorker
 from mybots.logging import configure_logging
 from mybots.media.audio_delivery import AudioDeliveryJobHandler
 from mybots.media.derivation import AudioDerivationJobHandler
+from mybots.media.ffmpeg import FfmpegRunner
 from mybots.media.probe import MediaProbe
 from mybots.media.repository import MediaRepository
 from mybots.media.service import MediaService
@@ -48,6 +49,9 @@ from mybots.sources.access.service import SourceAccessService
 from mybots.sources.backends.yt_dlp import YtDlpFetchBackend, YtDlpRunner
 from mybots.sources.fetch import FetchBackendRegistry, SafeHttpFetchBackend
 from mybots.sources.generic_web import GenericWebAdapter
+from mybots.sources.instagram.adapter import InstagramAdapter
+from mybots.sources.instagram.extractor import InstagramExtractor
+from mybots.sources.instagram.fetch import InstagramFetchBackend
 from mybots.sources.registry import SourceRegistry
 from mybots.sources.youtube.adapter import YouTubeAdapter
 from mybots.sources.youtube.classifier import classify_youtube_error
@@ -147,6 +151,8 @@ class Runtime:
                     access_service=source_access_service,
                 )
             )
+            instagram = InstagramExtractor(yt_dlp_runner, source_access_service)
+            source_registry.register(InstagramAdapter(instagram, safe_http_client))
             source_registry.register(
                 GenericWebAdapter(
                     max_items=settings.downloads.generic_web_max_resolved_items,
@@ -157,9 +163,16 @@ class Runtime:
                 )
             )
             source_registry.freeze()
+            async with session_factory() as session:
+                source_registry.report_mismatches(await source_repo.list_all(session))
 
             fetch_backend_registry = FetchBackendRegistry()
             fetch_backend_registry.register(SafeHttpFetchBackend(safe_http_client))
+            fetch_backend_registry.register(
+                InstagramFetchBackend(
+                    instagram, safe_http_client, FfmpegRunner(settings.media.ffmpeg_bin)
+                )
+            )
             fetch_backend_registry.register(
                 YtDlpFetchBackend(
                     yt_dlp_runner,
@@ -201,6 +214,7 @@ class Runtime:
                 MediaProbe(settings.media.ffprobe_bin),
                 max_total_bytes_per_item=settings.downloads.generic_web_max_total_bytes_per_item,
                 job_service=job_service,
+                instagram_allowed_user_ids=settings.source_auth.instagram_allowed_user_ids,
             )
             job_handler_registry.register(download_handler)
             job_handler_registry.register(AssetAcquisitionJobHandler(download_handler))
@@ -240,6 +254,7 @@ class Runtime:
                         TelegramDeliveryPlanner(
                             max_upload_bytes=settings.telegram.max_upload_bytes
                         ),
+                        job_service,
                     )
                 )
                 delivery_reconciler = DeliveryReconciler(delivery_repo, job_service)

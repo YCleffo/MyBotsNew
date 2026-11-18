@@ -1,6 +1,7 @@
 import asyncio
 import hashlib
 from collections.abc import AsyncIterator, Mapping
+from contextlib import AsyncExitStack
 from pathlib import Path
 from typing import cast
 from uuid import UUID
@@ -37,6 +38,11 @@ from mybots.storage.http import (
     SafeHttpError,
 )
 from mybots.storage.service import StorageService
+
+
+def _file_sha256(path: Path) -> str:
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
 class AcquisitionBudget:
@@ -120,6 +126,7 @@ class DownloadJobHandler:
         max_total_bytes_per_item: int | None = None,
         max_acquisition_concurrency: int = 4,
         job_service: JobService | None = None,
+        instagram_allowed_user_ids: frozenset[UUID] = frozenset(),
     ) -> None:
         self.sessions = session_factory
         self.download_service = download_service
@@ -133,6 +140,13 @@ class DownloadJobHandler:
         self.max_total_bytes_per_item = max_total_bytes_per_item
         self.max_acquisition_concurrency = max_acquisition_concurrency
         self.job_service = job_service
+        self.instagram_allowed_user_ids = instagram_allowed_user_ids
+
+    async def instagram_auth_allowed(self, session: AsyncSession, request_id: UUID) -> bool:
+        owner = await session.scalar(
+            select(DownloadRequestRow.user_id).where(DownloadRequestRow.id == request_id)
+        )
+        return owner is not None and owner in self.instagram_allowed_user_ids
 
     @staticmethod
     def job_error(exc: Exception) -> Exception:
@@ -198,11 +212,12 @@ class DownloadJobHandler:
         request_item_id: UUID | None = None,
         total_limit: int | None = None,
     ) -> None:
-        async with semaphore:
+        async with semaphore, AsyncExitStack() as files:
             context.raise_if_cancelled()
             final_path = self.storage.resolve_path(storage_key)
+            temporary: Path | None = None
             if final_path.is_file():
-                digest = hashlib.sha256(final_path.read_bytes()).hexdigest()
+                digest = await asyncio.to_thread(_file_sha256, final_path)
                 size_bytes = final_path.stat().st_size
                 await budget.add_and_check(size_bytes)
                 inspection = await self._inspect(final_path, kind, None)
@@ -228,12 +243,10 @@ class DownloadJobHandler:
                             await budget.add_and_check(chunk_len)
                             yield chunk
 
-                    stored = await self.storage.write_async_stream(
-                        cancellable_chunks(), storage_key
+                    temporary, size_bytes, digest = await files.enter_async_context(
+                        self.storage.stage_async_stream(cancellable_chunks())
                     )
-                final_path = self.storage.resolve_path(storage_key)
-                size_bytes, digest = stored.size_bytes, stored.sha256
-                inspection = await self._inspect(final_path, kind, response.content_type)
+                inspection = await self._inspect(temporary, kind, response.content_type)
 
             context.raise_if_cancelled()
             async with self.sessions() as session:
@@ -262,6 +275,8 @@ class DownloadJobHandler:
                                 "Collection exceeds configured total size limit",
                                 "collection_size_limit_exceeded",
                             )
+                    if temporary is not None:
+                        self.storage.publish(temporary, storage_key)
                     await self.media.repository.mark_asset_available(
                         session,
                         asset_id,
@@ -308,6 +323,9 @@ class DownloadJobHandler:
                         False, error_code="source_not_supported", error_message="No source adapter"
                     )
                 source, adapter = matched
+                allow_instagram_auth = source.adapter_key == "instagram" and (
+                    await self.instagram_auth_allowed(session, item.request_id)
+                )
                 original_url, normalized_url, action = (
                     item.original_url,
                     item.normalized_url or item.original_url,
@@ -317,7 +335,13 @@ class DownloadJobHandler:
         # Network resolver executes outside any SQL transaction.
         try:
             resolved = await adapter.resolve(
-                DownloadContext(item_id, original_url, normalized_url, action)
+                DownloadContext(
+                    item_id,
+                    original_url,
+                    normalized_url,
+                    action,
+                    allow_instagram_auth=allow_instagram_auth,
+                )
             )
         except Exception as exc:
             raise self.job_error(exc) from exc
@@ -389,11 +413,8 @@ class DownloadJobHandler:
                                 (variant.fetch_spec, key, asset.id, variant.kind, media_item_id)
                             )
 
-        # Production fan-out: child jobs have independent leases, retries, and
-        # attempt histories. The graph and all children commit atomically.
-        if self.job_service is not None and reservations:
-            async with self.sessions() as session:
-                async with session.begin():
+                # Persist the graph and all durable children in the same transaction.
+                if self.job_service is not None and reservations:
                     request = await session.get(DownloadRequestRow, item.request_id)
                     for spec, storage_key, asset_id, kind, media_item_id in reservations:
                         child, _ = await self.job_service.enqueue(
@@ -420,6 +441,8 @@ class DownloadJobHandler:
                         child_row = await session.get(JobRow, child.id)
                         if child_row is not None:
                             child_row.queue_name = context.job.queue_name
+
+        if self.job_service is not None and reservations:
             return JobResult(True, {"request_item_id": str(item_id), "children": len(reservations)})
 
         # Legacy isolated handler mode remains useful for low-level media tests.
@@ -479,6 +502,18 @@ class AssetAcquisitionJobHandler:
             )
         except (KeyError, TypeError, ValueError) as exc:
             raise PermanentJobError("Invalid asset job payload", "invalid_asset_job") from exc
+        if spec.backend_key == "instagram" and spec.auth_profile is not None:
+            request_id = context.job.request_id
+            async with self.download_handler.sessions() as session:
+                allowed = (
+                    request_id is not None
+                    and await self.download_handler.instagram_auth_allowed(session, request_id)
+                )
+            if not allowed:
+                raise PermanentJobError(
+                    "This user is not authorized to use the Instagram account",
+                    "source_access_auth_required",
+                )
         try:
             await self.download_handler.acquire_single_asset(
                 context,

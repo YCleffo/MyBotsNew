@@ -12,7 +12,7 @@ from mybots.core.presentation import ResultAsset, ResultPresentationBuilder
 from mybots.db.models.core import TelegramIdentityRow
 from mybots.db.models.delivery import DeliveryRow
 from mybots.db.models.downloads import DownloadRequestItemRow, DownloadRequestRow
-from mybots.db.models.media import MediaAssetRow, MediaItemRow, MediaOriginRow
+from mybots.db.models.media import MediaAssetRow, MediaCollectionRow, MediaItemRow, MediaOriginRow
 from mybots.db.models.sources import SourceRow
 from mybots.db.models.telegram import TelegramActionTokenRow
 from mybots.db.repositories.delivery import DeliveryRepositoryImpl
@@ -76,12 +76,25 @@ class DeliveryReconciler:
                 )
             ]
             if request_status in {"failed", "partially_completed"} and not assets:
+                error_code = await session.scalar(
+                    select(DownloadRequestItemRow.error_code)
+                    .where(
+                        DownloadRequestItemRow.request_id == delivery.download_request_id,
+                        DownloadRequestItemRow.error_code.is_not(None),
+                    )
+                    .order_by(DownloadRequestItemRow.position)
+                    .limit(1)
+                )
                 job, _ = await self.jobs.enqueue(
                     session,
                     "delivery",
                     JobResourceClass.TELEGRAM,
                     f"delivery:{delivery.id}",
-                    {"delivery_id": str(delivery.id), "message_only": "failed"},
+                    {
+                        "delivery_id": str(delivery.id),
+                        "message_only": "failed",
+                        "error_code": error_code,
+                    },
                     priority=20,
                     owner_user_id=delivery.user_id,
                     request_id=delivery.download_request_id,
@@ -110,29 +123,35 @@ class DeliveryReconciler:
                     duration_ms=asset.duration_ms,
                     filename=asset.storage_key.rsplit("/", 1)[-1],
                     position=index,
+                    has_audio=(asset.audio_codec is not None) if asset.ffprobe else None,
                 )
                 for index, (asset, _item, _req_pos, _res_pos, _act) in enumerate(assets, 1)
             ]
 
-            # Resolve exact item origin URL, avoiding user raw_input text
-            item_original_url = ""
+            # Read the exact link submitted for this request item.
             origin_row = (
                 (
                     await session.execute(
-                        select(MediaOriginRow).where(MediaOriginRow.media_item_id == first_item.id)
+                        select(MediaOriginRow)
+                        .join(
+                            DownloadRequestItemRow,
+                            DownloadRequestItemRow.id == MediaOriginRow.request_item_id,
+                        )
+                        .where(
+                            MediaOriginRow.media_item_id == first_item.id,
+                            DownloadRequestItemRow.request_id == delivery.download_request_id,
+                        )
+                        .order_by(DownloadRequestItemRow.position, MediaOriginRow.resolved_position)
                     )
                 )
                 .scalars()
                 .first()
             )
-            if (
-                origin_row is not None
-                and origin_row.origin_ref
-                and origin_row.origin_ref.startswith(("http://", "https://"))
-            ):
-                item_original_url = origin_row.origin_ref
+            request_item = None
+            if origin_row is not None and origin_row.request_item_id is not None:
+                request_item = await session.get(DownloadRequestItemRow, origin_row.request_item_id)
             elif delivery.download_request_id:
-                req_item = (
+                request_item = (
                     (
                         await session.execute(
                             select(DownloadRequestItemRow)
@@ -145,19 +164,28 @@ class DeliveryReconciler:
                     .scalars()
                     .first()
                 )
-                if req_item is not None:
-                    item_original_url = req_item.original_url
-            if not item_original_url:
-                item_original_url = first_item.canonical_url or ""
 
+            collection = None
+            if origin_row is not None and origin_row.request_item_id is not None:
+                collection = await session.scalar(
+                    select(MediaCollectionRow).where(
+                        MediaCollectionRow.request_item_id == origin_row.request_item_id
+                    )
+                )
+            description = collection.description if collection else first_item.description
             presentation = ResultPresentationBuilder.build(
                 request_id=delivery.download_request_id or delivery.id,
                 source_key=source_row.key if source_row else "web",
                 source_title=source_row.title if source_row else None,
-                original_url=item_original_url,
-                title=first_item.title,
-                description=first_item.description,
-                author=first_item.author_name,
+                original_url=request_item.original_url
+                if request_item
+                else first_item.canonical_url or "",
+                canonical_url=collection.canonical_url if collection else first_item.canonical_url,
+                content_kind="collection" if collection else "single",
+                collection_kind=collection.kind if collection else None,
+                title=collection.title if collection else first_item.title,
+                description=description,
+                author=collection.author_name if collection else first_item.author_name,
                 assets=result_assets,
             )
 
@@ -182,7 +210,7 @@ class DeliveryReconciler:
             actions_payload: list[dict[str, str]] = []
 
             # 1. Action: "Описание"
-            if description_truncated and first_item.description and first_item.description.strip():
+            if description_truncated and description and description.strip():
                 desc_token = secrets.token_urlsafe(16)
                 token_row = TelegramActionTokenRow(
                     id=uuid.uuid4(),
@@ -204,7 +232,11 @@ class DeliveryReconciler:
                 )
 
             # 2. Action: "Аудио"
-            if presentation.has_deliverable_audio:
+            audio_result = next(
+                (asset for asset in presentation.assets if asset.supports_audio), None
+            )
+            if audio_result is not None:
+                audio_asset, audio_item, *_ = assets[audio_result.position - 1]
                 audio_token = secrets.token_urlsafe(16)
                 audio_token_row = TelegramActionTokenRow(
                     id=uuid.uuid4(),
@@ -215,8 +247,8 @@ class DeliveryReconciler:
                     chat_id=delivery.telegram_chat_id or 0,
                     delivery_id=delivery.id,
                     request_id=delivery.download_request_id,
-                    media_item_id=first_item.id,
-                    asset_id=first_asset.id,
+                    media_item_id=audio_item.id,
+                    asset_id=audio_asset.id,
                     created_at=now,
                     expires_at=token_expires_at,
                 )

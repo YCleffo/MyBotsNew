@@ -5,7 +5,7 @@ from __future__ import annotations
 import uuid
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -18,6 +18,32 @@ from mybots.sources.access.models import (
 
 
 class AuthProfileRepository:
+    async def source_cooldown_remaining(self, session: AsyncSession, source_key: str) -> float:
+        remaining = await session.scalar(
+            text("""
+                SELECT EXTRACT(EPOCH FROM cooldown_until - now())::double precision
+                FROM sources.access_cooldowns
+                WHERE source_key = :source_key AND cooldown_until > now()
+            """),
+            {"source_key": source_key},
+        )
+        return float(remaining or 0)
+
+    async def extend_source_cooldown(
+        self, session: AsyncSession, source_key: str, seconds: float
+    ) -> None:
+        await session.execute(
+            text("""
+                INSERT INTO sources.access_cooldowns (source_key, cooldown_until)
+                VALUES (:source_key, now() + make_interval(secs => CAST(:seconds AS double precision)))
+                ON CONFLICT (source_key) DO UPDATE
+                SET cooldown_until = GREATEST(
+                    access_cooldowns.cooldown_until, EXCLUDED.cooldown_until
+                )
+            """),
+            {"source_key": source_key, "seconds": seconds},
+        )
+
     """Manages persistent health, cooldown, quarantine states, and distributed leases in sources.auth_profiles."""
 
     async def get_or_create(

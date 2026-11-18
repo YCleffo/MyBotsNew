@@ -192,8 +192,14 @@ class YtDlpRunner:
         *,
         playlist_end: int | None = None,
         cookies_file: Path | None = None,
+        extractors: tuple[str, ...] = (),
+        allow_missing_formats: bool = False,
     ) -> dict[str, Any]:
         args = ["--dump-single-json", "--skip-download"]
+        if extractors:
+            args += ["--use-extractors", ",".join(extractors)]
+        if allow_missing_formats:
+            args.append("--ignore-no-formats-error")
         if playlist_end is None:
             args.append("--no-playlist")
         else:

@@ -85,6 +85,10 @@ Profile Failure
 
 Public videos and posts will **never touch or consume cookie accounts** even if multiple valid profiles are present.
 
+Instagram uses the same cookie pool under `runtime/cookies/instagram/`. Public posts and reels start anonymously. A sign-in requirement can use an operator-configured Netscape session that is authorized to view the content. Links to individual video Stories require such a session from the start. Private-content denials and account challenges stop the request. Instagram's yt-dlp Story extractor currently returns video entries.
+
+The media jobs store the canonical Instagram link and carousel member ID. A worker refreshes the ephemeral media URLs through yt-dlp before downloading. Credentials stay with the metadata extractor and are never sent with media CDN downloads.
+
 ---
 
 ## 4. Opaque Profile Identifiers & Secret Isolation
@@ -112,6 +116,8 @@ Operational profile health is persisted in PostgreSQL table `sources.auth_profil
 Because health state is durable in PostgreSQL:
 - Container or process restarts will **not** reset cooldowns and will not cause immediate retry stampedes against rate-limited accounts.
 - When all profiles are in active cooldown and retry budget permits, jobs schedule a durable retry at the earliest eligible cooldown time.
+- Instagram treats an unqualified HTTP 429 as source-wide. Resolution and CDN acquisition share a bounded PostgreSQL cooldown. An account challenge during an authenticated attempt quarantines that profile. An anonymous challenge stops the request before cookie access.
+- Instagram uses the cookie pool only for request owners listed in `SOURCE_AUTH_INSTAGRAM_ALLOWED_USER_IDS`. Set this to a JSON array of MyBots user UUIDs. The default empty list gives all users anonymous Instagram access. Add only users who are authorized to receive content visible to the configured accounts.
 
 ---
 

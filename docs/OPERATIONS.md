@@ -7,7 +7,7 @@ This guide covers setup, Docker containerization, database migrations, cookie mo
 ## 1. Local Environment Setup
 
 ### Prerequisites
-- Python 3.12 for the supported runtime and CI; the Windows release gate can run its test suite in the Python 3.12 Docker image when the host uses another version.
+- Python 3.12 for the supported runtime and CI. On Windows, the release gate runs PostgreSQL integration tests and benchmarks in the Linux Docker image.
 - PostgreSQL 18
 - FFmpeg and ffprobe binaries on `PATH`
 - Node.js (for yt-dlp JS challenge support)
@@ -35,8 +35,9 @@ python -m mybots.bot
 Production deployment utilizes `compose.yaml`:
 
 ```powershell
-# Start PostgreSQL, run one-shot migrations, and start the bot service
-docker compose up -d
+# Start PostgreSQL and an application matched to its schema
+docker compose up -d --wait postgres
+docker compose up -d mybots-app
 
 # View real-time logs
 docker compose logs -f mybots-app
@@ -61,15 +62,21 @@ MyBots separates application code from schema modifications. The application **n
 # Check current database migration status
 alembic current
 
-# Apply pending migrations to HEAD
-alembic upgrade head
-
-# Roll back a revision (if necessary)
-alembic downgrade -1
+# Apply pending migrations in the explicitly enabled maintenance service
+docker compose --profile maintenance run --rm --no-deps migrate
 ```
 
-In Docker Compose, the `migrate` service runs once on startup and must complete before `mybots-app` launches.
-The app service has a 180-second stop grace period so SIGTERM can stop claims, wait for active jobs, and close database connections. Jobs still running after their worker grace period are recovered through leases.
+The Compose maintenance profile requires explicit activation. The runtime exits when the schema revision differs from its expected revision. SIGTERM stops polling and lets the worker drain within the 180-second Compose grace period. Jobs running past the worker grace period are recovered through leases.
+
+### Controlled 0019 release
+
+1. Record the running image ID, revision and worker status. Build a candidate image and record its immutable ID or registry digest. Rehearse migration and runtime startup on a disposable restore using that image.
+2. In the approved window, stop `mybots-app` and wait for job drain. Capture a PostgreSQL custom-format backup and matching media snapshot. Verify the backup with `pg_restore --list` and an isolated restore. Record the original application image and backup together.
+3. Use a Compose override that sets both `migrate.image` and `mybots-app.image` to the verified candidate. Run the one-shot maintenance service with `--no-deps`. Read `alembic current` before starting the candidate with `up -d --no-build mybots-app`.
+4. Check `docker compose ps`, diagnostic output, polling, queue depth, old leases and ambiguous sends. Test a controlled public download only with an approved Telegram test account. Monitor for 30 minutes after rollout.
+5. For a schema-incompatible rollback, stop the candidate. Restore the matched backup to a separate database and launch the old image against that revision after verification. Preserve the failed rollout database for review and account for writes made after the backup. Migration 0019 is forward-only because new deliveries and user records may already depend on its schema and Instagram row.
+
+Telegram album acknowledgements are committed for the entire batch. When the remote result is unknown after an attempted send, delivery records `telegram_send_ambiguous` for operator reconciliation. Check the destination before any manual resend. The database enforces one poller per bot token for instances sharing that PostgreSQL database.
 
 ---
 
