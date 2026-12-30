@@ -55,6 +55,7 @@ from mybots.sources.generic_web import GenericWebAdapter
 from mybots.sources.instagram.adapter import InstagramAdapter
 from mybots.sources.instagram.extractor import InstagramExtractor
 from mybots.sources.instagram.fetch import InstagramFetchBackend
+from mybots.sources.music_services import SoundCloudAdapter, SpotifyAdapter
 from mybots.sources.open_audio import OpenAudioBackend, YandexMusicAdapter
 from mybots.sources.public_video import (
     PUBLIC_VIDEO_SOURCES,
@@ -154,24 +155,30 @@ class Runtime:
                 max_bytes=settings.downloads.generic_web_max_asset_bytes
             )
             source_registry = SourceRegistry()
-            for service in SERVICES:
-                if service == "yandex_music":
-                    source_registry.register(
-                        YandexMusicAdapter(
-                            safe_http_client,
-                            min(
-                                settings.telegram.max_upload_bytes,
-                                settings.downloads.generic_web_max_asset_bytes,
-                            ),
-                        )
-                    )
-                else:
-                    source_registry.register(BookmarkAdapter(service))
             yt_dlp_runner = YtDlpRunner(
                 metadata_timeout=settings.youtube.metadata_timeout_seconds,
                 download_timeout=settings.youtube.download_timeout_seconds,
                 js_runtime=settings.youtube.js_runtime,
             )
+            media_limit = min(
+                settings.telegram.max_upload_bytes,
+                settings.downloads.generic_web_max_asset_bytes,
+            )
+            for service in SERVICES:
+                if service == "yandex_music":
+                    source_registry.register(YandexMusicAdapter(safe_http_client, media_limit))
+                elif service == "soundcloud":
+                    source_registry.register(
+                        SoundCloudAdapter(yt_dlp_runner, source_access_service, media_limit)
+                    )
+                elif service == "spotify":
+                    source_registry.register(
+                        SpotifyAdapter(
+                            safe_http_client, yt_dlp_runner, source_access_service, media_limit
+                        )
+                    )
+                else:
+                    source_registry.register(BookmarkAdapter(service))
             source_registry.register(
                 YouTubeAdapter(
                     yt_dlp_runner,
@@ -200,6 +207,7 @@ class Runtime:
                     max_html_bytes=settings.downloads.generic_web_max_html_bytes,
                     max_asset_bytes=settings.downloads.generic_web_max_asset_bytes,
                     max_total_bytes=settings.downloads.generic_web_max_total_bytes_per_item,
+                    yt_dlp_runner=yt_dlp_runner,
                 )
             )
             source_registry.freeze()
@@ -207,13 +215,21 @@ class Runtime:
                 source_registry.report_mismatches(await source_repo.list_all(session))
 
             storage_service = StorageService(settings.media.root, settings.media.temp_root)
+            ffmpeg = FfmpegRunner(settings.media.ffmpeg_bin)
             fetch_backend_registry = FetchBackendRegistry()
             fetch_backend_registry.register(
                 OpenAudioBackend(
-                    safe_http_client, storage_service, MediaProbe(settings.media.ffprobe_bin)
+                    safe_http_client,
+                    storage_service,
+                    MediaProbe(settings.media.ffprobe_bin),
+                    oauth_token=settings.yandex_music.oauth_token.get_secret_value(),
+                    quality=settings.yandex_music.quality,
+                    cookies_file=settings.yandex_music.cookies_file,
+                    yt_dlp_runner=yt_dlp_runner,
+                    ffmpeg=ffmpeg,
+                    source_access=source_access_service,
                 )
             )
-            ffmpeg = FfmpegRunner(settings.media.ffmpeg_bin)
             fetch_backend_registry.register(PublicVideoFetchBackend(public_resolver, ffmpeg))
             fetch_backend_registry.register(SafeHttpFetchBackend(safe_http_client))
             fetch_backend_registry.register(
@@ -263,6 +279,7 @@ class Runtime:
                     "instagram": settings.source_auth.instagram_allowed_user_ids,
                     "youtube": settings.source_auth.youtube_allowed_user_ids,
                 },
+                ffmpeg=ffmpeg,
             )
             job_handler_registry.register(download_handler)
             job_handler_registry.register(AssetAcquisitionJobHandler(download_handler))

@@ -207,10 +207,13 @@ class YtDlpRunner:
         extractors: tuple[str, ...] = (),
         allow_missing_formats: bool = False,
         public_source: str | None = None,
+        flat_playlist: bool = False,
     ) -> dict[str, Any]:
         if public_source is not None and (extractors or playlist_end is not None):
             raise ValueError("Public sources use the catalog extractor and post limits")
         args = ["--dump-single-json", "--skip-download"]
+        if flat_playlist:
+            args.append("--flat-playlist")
         if extractors:
             # Leave retries to the queue and its shared source cooldown.
             args += [

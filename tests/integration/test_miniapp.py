@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import io
-import json
 import os
 import subprocess
 from collections.abc import AsyncIterator
@@ -27,6 +26,7 @@ from mybots.jobs.worker import JobWorker
 from mybots.modules.api.app import create_app
 from mybots.sources.backends.yt_dlp import YtDlpRunner
 from mybots.sources.bookmarks import SERVICES
+from mybots.sources.open_audio import OpenAudioBackend
 from mybots.sources.public_video.catalog import Target
 from mybots.sources.public_video.threads import Post, ThreadMedia, ThreadsReader
 from mybots.telegram.client import TelegramBotApiClient
@@ -68,6 +68,9 @@ async def runtime(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> AsyncItera
         "MEDIA_ROOT": tmp_path / "media",
         "MEDIA_TEMP_ROOT": tmp_path / "tmp",
         "SOURCE_AUTH_COOKIE_ROOT": tmp_path / "empty",
+        "YANDEX_MUSIC_OAUTH_TOKEN": "",
+        "YANDEX_MUSIC_COOKIES": "",
+        "YANDEX_MUSIC_QUALITY": "lossless",
     }.items():
         monkeypatch.setenv(key, str(value or ""))
 
@@ -370,6 +373,10 @@ async def test_private_music_link_roundtrip(
             assert payload["chat_id"] == owner
             deleted.append(payload["message_id"])
             return True
+        if method == "sendMessage" and "Начинаю скачивание" in payload["text"]:
+            assert "reply_parameters" not in payload
+            sends.append("status")
+            return {"message_id": len(sends) + 400}
         assert (
             method == "sendMessage"
             and "карточку трека" in payload["text"]
@@ -419,9 +426,10 @@ async def test_private_music_link_roundtrip(
         uid = await login(client, owner)
         stranger = await login(other, owner + 1)
         await message(10, text=url)
+        assert deleted == [10] and sends == ["status"]
         await dispatch(runtime, uid, "download", failure="music_metadata_unavailable")
         await dispatch(runtime, uid, "delivery")
-        assert sends == ["sendMessage"] and await cleanup_count() == 0
+        assert sends[-1] == "sendMessage" and await cleanup_count() == 0
         fields: dict[str, Any] = {
             "audio": {"file_id": "test", "file_name": "silence.mp3", "file_size": len(audio)}
         }
@@ -434,12 +442,13 @@ async def test_private_music_link_roundtrip(
         await dispatch(runtime, uid, "delivery")
         assert sends[-1] == "sendAudio" and await cleanup_count() == 0
         await message(12, text=alias)
+        assert 12 in deleted and sends[-1] == "status"
         await dispatch(runtime, uid, "download")
         assert await cleanup_count() == 0
         await dispatch(runtime, uid, "delivery")
         assert sends[-1] == "sendAudio" and await cleanup_count() == 1
         await dispatch(runtime, uid, "telegram_cleanup")
-        assert deleted == [12]
+        assert 12 in deleted
         assert (await client.put("/api/preferences", json={"keep_links": True})).status_code == 200
         await message(13, text=url)
         await dispatch(runtime, uid, "download")
@@ -461,7 +470,7 @@ async def test_private_music_link_roundtrip(
         assert sends[-1] == "sendMessage" and await cleanup_count() == 1
 
 
-@pytest.mark.parametrize("scenario", ["first", "fallback", "miss", "invalid", "network"])
+@pytest.mark.parametrize("scenario", ["full", "miss", "invalid", "network"])
 async def test_open_audio_catalogues(
     runtime: Runtime, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, scenario: str
 ) -> None:
@@ -470,14 +479,6 @@ async def test_open_audio_catalogues(
     assert owner and ws
     track = uuid4().int % 10**11
     url = f"https://music.yandex.ru/album/123/track/{track}"
-    recording = {
-        "@type": "MusicRecording",
-        "url": url,
-        "name": "Silence",
-        "byArtist": {"name": "Test Artist"},
-        "duration": "PT2S",
-    }
-    record = json.dumps(recording)
     mp3 = tmp_path / "silence.mp3"
     await asyncio.to_thread(
         subprocess.run,
@@ -496,72 +497,63 @@ async def test_open_audio_catalogues(
         check=True,
     )
     audio = mp3.read_bytes()
-    cc0 = "https://creativecommons.org/publicdomain/zero/1.0/"
     order: list[str] = []
     sent: list[str] = []
 
     def serve(request: httpx.Request) -> httpx.Response:
-        host = request.url.host
+        host = request.url.host or ""
         order.append(host)
         assert "cookie" not in request.headers
-        if host == "music.yandex.ru":
-            assert str(request.url) == url
+        if host == "api.music.yandex.ru":
+            if request.url.path in {f"/tracks/{track}:123", f"/tracks/{track}"}:
+                if scenario == "network":
+                    return httpx.Response(503)
+                return httpx.Response(
+                    200,
+                    json={
+                        "result": [
+                            {
+                                "id": track,
+                                "title": "Silence",
+                                "durationMs": 2000,
+                                "available": True,
+                                "coverUri": "https://avatars.yandex.net/test",
+                                "artists": [{"name": "Test Artist"}],
+                                "albums": [{"id": 123}],
+                            }
+                        ]
+                    },
+                )
+            if request.url.path.endswith("/download-info"):
+                if scenario == "miss":
+                    return httpx.Response(200, json={"result": []})
+                return httpx.Response(
+                    200,
+                    json={
+                        "result": [
+                            {
+                                "preview": False,
+                                "codec": "mp3",
+                                "downloadInfoUrl": "https://api.music.yandex.net/download/test",
+                            }
+                        ]
+                    },
+                )
+        if host == "api.music.yandex.net" and request.url.path == "/download/test":
             return httpx.Response(
                 200,
-                text=f'<script type="application/ld+json">{record}</script>',
-                headers={"content-type": "text/html"},
+                text=(
+                    "<download-info><host>media.yandex.net</host>"
+                    "<path>/test/path</path><ts>123</ts><s>sig</s></download-info>"
+                ),
             )
-        if host == "api.openverse.org":
-            assert request.url.params["license"] == "cc0"
-            if scenario == "network":
-                return httpx.Response(503)
-            row = {
-                "source": "freesound",
-                "title": "Silence",
-                "creator": "Test Artist",
-                "filetype": "mp3",
-                "duration": 2000,
-                "license": "cc0",
-                "license_url": cc0,
-                "url": "https://cdn.freesound.org/test.mp3",
-            }
-            others = [
-                {**row, "license": "by"},
-                {**row, "title": "Silence remix"},
-                {**row, "duration": 99999},
-                {**row, "license_url": ""},
-                {**row, "creator": "Another Artist"},
-            ]
-            return httpx.Response(
-                200, json={"results": others + ([row] if scenario in ("first", "invalid") else [])}
-            )
-        if host == "cdn.freesound.org":
-            assert scenario in ("first", "invalid")
+        if host == "media.yandex.net" and request.url.path.startswith("/get-mp3/"):
             return httpx.Response(
                 200,
-                content=audio if scenario == "first" else b"broken",
+                content=audio if scenario == "full" else b"broken",
                 headers={"content-type": "audio/mpeg"},
             )
-        assert host == "archive.org" and scenario != "first"
-        if request.url.path == "/advancedsearch.php":
-            assert cc0 in request.url.params["q"]
-            return httpx.Response(200, json={"response": {"docs": [{"identifier": "test-audio"}]}})
-        if request.url.path == "/metadata/test-audio":
-            return httpx.Response(
-                200,
-                json={
-                    "metadata": {
-                        "identifier": "test-audio",
-                        "creator": "Test Artist",
-                        "title": "Silence",
-                        "mediatype": "audio",
-                        "licenseurl": cc0 if scenario != "miss" else "unverified",
-                    },
-                    "files": [{"name": "test.mp3", "source": "original", "title": "Silence"}],
-                },
-            )
-        assert scenario != "miss" and request.url.path == "/download/test-audio/test.mp3"
-        return httpx.Response(200, content=audio, headers={"content-type": "audio/mpeg"})
+        raise AssertionError(f"unexpected request: {request.url}")
 
     async def send(
         _self: object,
@@ -578,22 +570,31 @@ async def test_open_audio_catalogues(
 
     async def call(_self: object, method: str, payload: dict[str, Any]) -> object:
         if method == "sendMessage":
-            assert (
-                scenario == "miss"
-                and "CC0" in payload["text"]
-                and "https://" not in payload["text"]
-            )
-        else:
-            assert (
-                method == "deleteMessage" and payload["message_id"] == 111 and sent == ["sendAudio"]
-            )
+            if "Начинаю скачивание" in payload["text"]:
+                sent.append("status")
+                return {"message_id": 46}
+            assert scenario in {"miss", "invalid", "network"}
+            assert "https://" not in payload["text"]
+            expected = {
+                "miss": "полную запись",
+                "invalid": "повреждённый",
+                "network": "карточку трека",
+            }[scenario]
+            assert expected in payload["text"]
+            sent.append(method)
+            return {"message_id": 46}
+        assert method == "deleteMessage" and payload["message_id"] == 111
         sent.append(method)
-        return {"message_id": 46} if method == "sendMessage" else True
+        return True
+
+    async def no_external(*_args: object, **_kwargs: object) -> None:
+        return None
 
     ws.http.transport = httpx.MockTransport(serve)
     ws.http.resolver = PublicDNS()
     monkeypatch.setattr(TelegramBotApiClient, "call_multipart", send)
     monkeypatch.setattr(TelegramBotApiClient, "call", call)
+    monkeypatch.setattr(OpenAudioBackend, "_search_external", no_external)
     async with browser(runtime) as client:
         uid = await login(client, owner)
         router = TelegramUpdateRouter(
@@ -616,26 +617,27 @@ async def test_open_audio_catalogues(
                 }
             )
         )
-        await dispatch(runtime, uid, "download")
-        await dispatch(
-            runtime,
-            uid,
-            "asset_acquisition",
-            failure="music_not_found" if scenario == "miss" else None,
-        )
+        if scenario == "network":
+            await dispatch(runtime, uid, "download", failure="music_metadata_unavailable")
+        else:
+            await dispatch(runtime, uid, "download")
+            failure = {"miss": "music_not_found", "invalid": "music_audio_invalid"}.get(scenario)
+            await dispatch(runtime, uid, "asset_acquisition", failure=failure)
         await dispatch(runtime, uid, "delivery")
-        assert order[:2] == ["music.yandex.ru", "api.openverse.org"]
-        assert ("archive.org" in order) == (scenario != "first")
+        if scenario == "network":
+            assert order == ["api.music.yandex.ru"]
+        else:
+            assert order[:2] == ["api.music.yandex.ru", "api.music.yandex.ru"]
         assert (await client.get("/api/bookmarks")).json() == []
         queue = (await client.get("/api/queue")).json()["items"][0]
-        if scenario == "miss":
-            assert (
-                sent == ["sendMessage"] and queue["status"] == "failed" and "CC0" in queue["error"]
-            )
+        if scenario != "full":
+            assert sent[-1] == "sendMessage" and queue["status"] == "failed"
+            assert "status" in sent and "deleteMessage" in sent
             assert not list(ws.storage.root.rglob("*.mp3"))
         else:
             await dispatch(runtime, uid, "telegram_cleanup")
-            assert sent == ["sendAudio", "deleteMessage"] and queue["delivery"] == "sent"
+            assert sent[-1] == "deleteMessage" and queue["delivery"] == "sent"
+            assert "sendAudio" in sent and "status" in sent
             assert len(list((ws.storage.root / "media_storage" / "ym").rglob("*.mp3"))) == 1
         assert not list(ws.storage.temp_root.glob("*.mp3"))
 
@@ -661,9 +663,13 @@ async def test_miniapp_bookmark_delivery(runtime: Runtime, monkeypatch: pytest.M
             *PUBLIC,
             *SERVICES,
         }
-        assert {s["key"] for s in sources if s["links_only"]} == set(SERVICES) - {"yandex_music"}
+        assert {s["key"] for s in sources if s["links_only"]} == set(SERVICES) - {
+            "yandex_music",
+            "spotify",
+            "soundcloud",
+        }
         for key, (_, hosts) in SERVICES.items():
-            if key == "yandex_music":
+            if key in {"yandex_music", "spotify", "soundcloud"}:
                 continue
             url = f"https://{hosts[0]}/track/{uuid4().int % 10**15}"
             request = {"text": url, "key": str(uuid4())}

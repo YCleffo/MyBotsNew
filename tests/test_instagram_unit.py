@@ -51,8 +51,9 @@ class FixtureRunner(YtDlpRunner):
         extractors: tuple[str, ...] = (),
         allow_missing_formats: bool = False,
         public_source: str | None = None,
+        flat_playlist: bool = False,
     ) -> dict[str, Any]:
-        assert public_source is None
+        assert public_source is None and not flat_playlist
         self.calls.append((url, cookies_file, extractors, allow_missing_formats))
         result = next(self.responses)
         if isinstance(result, Exception):

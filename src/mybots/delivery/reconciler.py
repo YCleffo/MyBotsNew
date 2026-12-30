@@ -286,7 +286,7 @@ class DeliveryReconciler:
                 source_key=source_row.adapter_key if source_row else "web",
                 source_title=source_row.title if source_row else None,
                 original_url=first_item.canonical_url
-                if first_item.metadata_.get("content_kind") == "open_audio"
+                if first_item.metadata_.get("content_kind") in {"open_audio", "yandex_music"}
                 and first_item.canonical_url
                 else assets[0][7],
                 canonical_url=collection.canonical_url if collection else first_item.canonical_url,

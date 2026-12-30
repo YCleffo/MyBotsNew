@@ -20,7 +20,9 @@ from mybots.downloads.models import DownloadAction, DownloadItemStatus
 from mybots.downloads.service import DownloadRequestService
 from mybots.jobs.models import JobExecutionContext, JobResourceClass, JobResult
 from mybots.jobs.service import JobService
+from mybots.media.ffmpeg import FfmpegRunner
 from mybots.media.image_probe import ImageProbe
+from mybots.media.iphone import prepare_apple_media
 from mybots.media.probe import (
     MediaInspectionResult,
     MediaProbe,
@@ -130,6 +132,7 @@ class DownloadJobHandler:
         max_acquisition_concurrency: int = 4,
         job_service: JobService | None = None,
         allowed_users_by_source: Mapping[str, frozenset[UUID]] | None = None,
+        ffmpeg: FfmpegRunner | None = None,
     ) -> None:
         self.sessions = session_factory
         self.download_service = download_service
@@ -140,15 +143,13 @@ class DownloadJobHandler:
         self.fetch_backends = fetch_backends
         self.media_probe = media_probe or MediaProbe()
         self.image_probe = image_probe or ImageProbe()
+        self.ffmpeg = ffmpeg
         self.max_total_bytes_per_item = max_total_bytes_per_item
         self.max_acquisition_concurrency = max_acquisition_concurrency
         self.job_service = job_service
         self.allowed_users_by_source = allowed_users_by_source or {}
 
     async def auth_allowed(self, session: AsyncSession, request_id: UUID, key: str) -> bool:
-        allowed = self.allowed_users_by_source.get(key)
-        if not allowed:
-            return False
         owner = await session.scalar(
             select(DownloadRequestRow.user_id)
             .join(TelegramChatRow, TelegramChatRow.id == DownloadRequestRow.chat_id)
@@ -161,6 +162,11 @@ class DownloadJobHandler:
                 TelegramChatRow.telegram_chat_id == TelegramIdentityRow.telegram_user_id,
             )
         )
+        if owner is None:
+            return False
+        allowed = self.allowed_users_by_source.get(key)
+        if not allowed:
+            return True
         return owner in allowed
 
     @staticmethod
@@ -232,10 +238,22 @@ class DownloadJobHandler:
             final_path = self.storage.resolve_path(storage_key)
             temporary: Path | None = None
             if final_path.is_file():
+                inspection = await self._inspect(final_path, kind, None)
+                if self.ffmpeg is not None and kind in {"video", "audio"}:
+                    converted = await prepare_apple_media(
+                        final_path,
+                        kind,
+                        inspection,
+                        ffmpeg=self.ffmpeg,
+                        storage=self.storage,
+                        max_bytes=spec.max_bytes,
+                    )
+                    if converted is not None:
+                        self.storage.publish(converted, storage_key)
+                        inspection = await self._inspect(final_path, kind, None)
                 digest = await asyncio.to_thread(_file_sha256, final_path)
                 size_bytes = final_path.stat().st_size
                 await budget.add_and_check(size_bytes)
-                inspection = await self._inspect(final_path, kind, None)
             else:
                 if budget.total_limit is not None and budget.consumed_bytes >= budget.total_limit:
                     raise PermanentJobError(
@@ -262,6 +280,24 @@ class DownloadJobHandler:
                         self.storage.stage_async_stream(cancellable_chunks())
                     )
                 inspection = await self._inspect(temporary, kind, response.content_type)
+                if self.ffmpeg is not None and kind in {"video", "audio"}:
+                    converted = await prepare_apple_media(
+                        temporary,
+                        kind,
+                        inspection,
+                        ffmpeg=self.ffmpeg,
+                        storage=self.storage,
+                        max_bytes=spec.max_bytes,
+                    )
+                    if converted is not None:
+                        files.callback(converted.unlink, missing_ok=True)
+                        converted_size = await asyncio.to_thread(lambda: converted.stat().st_size)
+                        if converted_size > size_bytes:
+                            await budget.add_and_check(converted_size - size_bytes)
+                        temporary = converted
+                        size_bytes = converted_size
+                        digest = await asyncio.to_thread(_file_sha256, converted)
+                        inspection = await self._inspect(temporary, kind, None)
 
             context.raise_if_cancelled()
             async with self.sessions() as session:

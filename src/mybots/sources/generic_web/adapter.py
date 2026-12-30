@@ -1,13 +1,17 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import mimetypes
 import re
 from collections.abc import Iterator
 from dataclasses import dataclass
 from html.parser import HTMLParser
-from typing import cast
+from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import urljoin, urlsplit
+
+if TYPE_CHECKING:
+    from mybots.sources.backends.yt_dlp import YtDlpRunner
 
 from mybots.downloads.models import DownloadAction
 from mybots.sources.fetch import FetchSpec
@@ -271,6 +275,7 @@ class GenericWebAdapter:
     max_html_bytes: int = 2 * 1024 * 1024
     max_asset_bytes: int = 100 * 1024 * 1024
     max_total_bytes: int | None = None
+    yt_dlp_runner: YtDlpRunner | None = None
 
     def _variant(self, url: str, kind: str) -> MediaVariant:
         return MediaVariant(
@@ -303,27 +308,33 @@ class GenericWebAdapter:
         if content_type is None and body is None:
             if self.http_client is None:
                 raise RuntimeError("GenericWebAdapter requires SafeHttpClient")
-            async with self.http_client.fetch_stream(
-                context.normalized_url,
-                max_bytes=self.max_asset_bytes,
-                validate_destination=validate_unscoped_destination,
-            ) as response:
-                base = response.url
-                content_type = _mime(response.content_type)
-                if content_type in _HTML:
-                    if (
-                        response.content_length is not None
-                        and response.content_length > self.max_html_bytes
-                    ):
-                        raise ValueError("HTML response exceeds configured limit")
-                    chunks: list[bytes] = []
-                    total = 0
-                    async for chunk in response.chunks:
-                        total += len(chunk)
-                        if total > self.max_html_bytes:
+            try:
+                async with self.http_client.fetch_stream(
+                    context.normalized_url,
+                    max_bytes=self.max_asset_bytes,
+                    validate_destination=validate_unscoped_destination,
+                ) as response:
+                    base = response.url
+                    content_type = _mime(response.content_type)
+                    if content_type in _HTML:
+                        if (
+                            response.content_length is not None
+                            and response.content_length > self.max_html_bytes
+                        ):
                             raise ValueError("HTML response exceeds configured limit")
-                        chunks.append(chunk)
-                    body = b"".join(chunks)
+                        chunks: list[bytes] = []
+                        total = 0
+                        async for chunk in response.chunks:
+                            total += len(chunk)
+                            if total > self.max_html_bytes:
+                                raise ValueError("HTML response exceeds configured limit")
+                            chunks.append(chunk)
+                        body = b"".join(chunks)
+            except Exception:
+                fallback = await self._resolve_with_ytdlp(context)
+                if fallback is not None:
+                    return fallback
+                raise
         if (content_type or body is None) and (kind := _kind(base, content_type)):
             return ResolvedContent(
                 self.key,
@@ -355,12 +366,92 @@ class GenericWebAdapter:
             for i, (url, kind) in enumerate(parser.candidates.items(), 1)
         ]
         if not items:
+            fallback = await self._resolve_with_ytdlp(context)
+            if fallback is not None:
+                return fallback
             raise ValueError("no supported media found")
         return ResolvedContent(
             self.key,
             context.normalized_url,
             None,
             "collection" if len(items) > 1 else "single",
+            items=items,
+            max_total_bytes=self.max_total_bytes,
+        )
+
+    async def _resolve_with_ytdlp(self, context: DownloadContext) -> ResolvedContent | None:
+        runner = self.yt_dlp_runner
+        if runner is None:
+            return None
+        try:
+            info = await runner.extract(context.normalized_url, playlist_end=self.max_items)
+        except Exception:
+            return None
+        raw_entries = info.get("entries")
+        rows: list[dict[str, Any]] = []
+        if isinstance(raw_entries, list):
+            for entry in cast(list[object], raw_entries):
+                if isinstance(entry, dict):
+                    rows.append(cast(dict[str, Any], entry))
+        else:
+            rows.append(info)
+        items: list[ResolvedItem] = []
+        for row in rows[: self.max_items]:
+            url_value = ""
+            for key in ("webpage_url", "original_url", "url"):
+                candidate = row.get(key)
+                if isinstance(candidate, str) and candidate.startswith(("http://", "https://")):
+                    url_value = candidate
+                    break
+            if not url_value:
+                continue
+            formats = row.get("formats")
+            has_video = True
+            if isinstance(formats, list):
+                has_video = any(
+                    isinstance(entry, dict)
+                    and cast(dict[str, Any], entry).get("vcodec") not in (None, "none")
+                    for entry in cast(list[object], formats)
+                )
+            elif row.get("vcodec") in (None, "none") and not row.get("width"):
+                has_video = False
+            action = "video" if context.action == "video_note" else context.action
+            kind = "audio" if action == "audio" or not has_video else "video"
+            if action == "image":
+                kind = "video"
+            identifier = str(row.get("id") or hashlib.sha256(url_value.encode()).hexdigest()[:16])
+            suffix = ".mp3" if kind == "audio" else ".mp4"
+            spec = FetchSpec(
+                "yt_dlp",
+                url_value,
+                f"generic_{kind}_{identifier}{suffix}"[:120],
+                metadata={"acquisition_mode": kind},
+                max_bytes=self.max_asset_bytes,
+            )
+            duration = row.get("duration")
+            duration_ms = int(duration * 1000) if isinstance(duration, (int, float)) else None
+            title = row.get("title")
+            thumbnail = row.get("thumbnail")
+            items.append(
+                ResolvedItem(
+                    len(items) + 1,
+                    f"ytdlp:{identifier}",
+                    kind,
+                    title=title if isinstance(title, str) else None,
+                    duration_ms=duration_ms,
+                    thumbnail=thumbnail if isinstance(thumbnail, str) else None,
+                    variants=[MediaVariant(kind=kind, fetch_spec=spec)],
+                    metadata={"url": url_value, "content_kind": "generic_ytdlp"},
+                )
+            )
+        if not items:
+            return None
+        return ResolvedContent(
+            self.key,
+            context.normalized_url,
+            None,
+            "collection" if len(items) > 1 else "single",
+            title=info.get("title") if isinstance(info.get("title"), str) else None,
             items=items,
             max_total_bytes=self.max_total_bytes,
         )

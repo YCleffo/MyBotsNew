@@ -451,7 +451,9 @@ class TelegramUpdateRouter:
                     )
                     suffix = " · только ссылки" if row.links_only else ""
                     if row.key == "yandex_music":
-                        suffix = " · поиск треков с лицензией CC0"
+                        suffix = " · загрузка треков, альбомов и плейлистов"
+                    elif row.key in {"spotify", "soundcloud"}:
+                        suffix = " · загрузка треков и плейлистов"
                     lines.append(
                         f"{html.escape(row.name)} — <code>{html.escape(row.key)}</code>{suffix}{pause}"
                     )
@@ -555,9 +557,16 @@ class TelegramUpdateRouter:
                 if actor.policy.audio_archive and (raw.get("audio") or raw.get("voice")):
                     return await queue_import(session, self._jobs, actor, target, raw)
                 return "Ответьте на вложение командой /save, чтобы сохранить его в медиатеку. Для видео также доступны /circle и /remux."
-        if not extract_urls(text):
+        urls = extract_urls(text)
+        if not urls:
             return "Отправьте ссылку или используйте /help. Для кружочка ответьте на видео командой /circle."
-        return await self._submit(session, actor, target, text, tagged_action(text))
+        remaining = text
+        for url in urls:
+            remaining = remaining.replace(url, " ")
+        plain_link = not (message.raw or {}).get("caption") and not remaining.strip(" \t\r\n,;")
+        return await self._submit(
+            session, actor, target, text, tagged_action(text), plain_link=plain_link
+        )
 
     async def _note(
         self, db: AsyncSession, actor: Actor, target: Target, start: int, duration: int
@@ -583,16 +592,38 @@ class TelegramUpdateRouter:
         action: DownloadAction | None,
         start: int = 0,
         duration: int = 60,
+        plain_link: bool = False,
     ) -> str | None:
         if len(value) > 4096:
             raise Problem("Разделите сообщение на части до 4096 символов.")
         item = Submit(text=value, action=action, key=uuid4(), start=start, duration=duration)
         result = await self._ops.submit(db, actor, item, target)
-        return (
-            "Загрузка отложена. Она запустится автоматически после обслуживания."
-            if result.deferred
-            else None
-        )
+        if result.deferred:
+            return "Загрузка отложена. Она запустится автоматически после обслуживания."
+        if target.telegram_id > 0:
+            if plain_link and not actor.preferences.keep_links and target.message_id is not None:
+                try:
+                    await self._gateway.delete_message(target.telegram_id, target.message_id)
+                except Exception as exc:
+                    log.warning(
+                        "telegram_incoming_delete_failed",
+                        chat_id=target.telegram_id,
+                        message_id=target.message_id,
+                        error=str(exc),
+                    )
+            try:
+                await self._gateway.send_message(
+                    target.telegram_id,
+                    "Принял ссылку. Начинаю скачивание...",
+                    message_thread_id=target.thread_id,
+                )
+            except Exception as exc:
+                log.warning(
+                    "telegram_status_send_failed",
+                    chat_id=target.telegram_id,
+                    error=str(exc),
+                )
+        return None
 
     async def _history(self, db: AsyncSession, actor: Actor, active: bool) -> str:
         queue = await history(db, actor, limit=10, active=active)

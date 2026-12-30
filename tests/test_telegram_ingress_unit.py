@@ -127,7 +127,9 @@ class ActiveLiveRunner(YtDlpRunner):
         extractors: tuple[str, ...] = (),
         allow_missing_formats: bool = False,
         public_source: str | None = None,
+        flat_playlist: bool = False,
     ) -> dict[str, Any]:
+        assert not flat_playlist
         return {"id": "jNQXAC9IVRw", "is_live": True}
 
 

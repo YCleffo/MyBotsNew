@@ -190,9 +190,14 @@ class SafeHttpClient:
         *,
         max_bytes: int | None = None,
         validate_destination: Callable[[str], None] | None = None,
+        headers: dict[str, str] | None = None,
     ) -> AsyncGenerator[StreamResponse, None]:
         limit = max_bytes or self.max_bytes
         current = url
+        request_headers: dict[str, str] = {}
+        if headers:
+            for header_name, header_value in headers.items():
+                request_headers[header_name] = header_value
         try:
             async with httpx.AsyncClient(
                 timeout=self.timeout,
@@ -204,12 +209,19 @@ class SafeHttpClient:
                     if validate_destination is not None:
                         validate_destination(current)
                     validate_url(current, self.resolver)
-                    async with client.stream("GET", current) as response:
+                    async with client.stream("GET", current, headers=request_headers) as response:
                         if response.is_redirect:
                             location = response.headers.get("location")
                             if not location:
                                 raise RedirectLimitError("redirect without location")
-                            current = urljoin(current, location)
+                            next_url = urljoin(current, location)
+                            if urlsplit(next_url).hostname != urlsplit(current).hostname:
+                                filtered_headers: dict[str, str] = {}
+                                for header_name, header_value in request_headers.items():
+                                    if header_name.lower() not in {"authorization", "cookie"}:
+                                        filtered_headers[header_name] = header_value
+                                request_headers = filtered_headers
+                            current = next_url
                             continue
                         if response.status_code >= 400:
                             raise RemoteHttpStatusError(
@@ -248,8 +260,8 @@ class SafeHttpClient:
         raise RedirectLimitError("redirect limit exceeded")
 
     async def fetch_limited_bytes(
-        self, url: str, *, max_bytes: int
+        self, url: str, *, max_bytes: int, headers: dict[str, str] | None = None
     ) -> tuple[str, str | None, bytes]:
-        async with self.fetch_stream(url, max_bytes=max_bytes) as response:
+        async with self.fetch_stream(url, max_bytes=max_bytes, headers=headers) as response:
             chunks = [chunk async for chunk in response.chunks]
             return response.url, response.content_type, b"".join(chunks)

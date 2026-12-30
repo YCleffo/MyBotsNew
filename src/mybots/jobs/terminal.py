@@ -103,7 +103,21 @@ class JobTerminalReconciler:
                 target,
                 error_code=(
                     job.last_error_code
-                    if job.last_error_code in {"music_not_found", "music_catalog_unavailable"}
+                    if job.last_error_code
+                    in {
+                        "music_not_found",
+                        "music_catalog_unavailable",
+                        "music_preview_only",
+                        "music_audio_invalid",
+                        "music_audio_too_large",
+                        "spotify_not_found",
+                        "spotify_metadata_unavailable",
+                        "spotify_url_invalid",
+                        "soundcloud_not_found",
+                        "soundcloud_metadata_unavailable",
+                        "soundcloud_url_invalid",
+                        "media_transcode_failed",
+                    }
                     else "asset_acquisition_failed"
                 )
                 if target == DownloadItemStatus.FAILED

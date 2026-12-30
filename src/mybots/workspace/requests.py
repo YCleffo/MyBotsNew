@@ -76,7 +76,7 @@ class Operations:
             await db.execute(
                 text("""
             SELECT s.adapter_key AS key,s.title AS name,c.cooldown_until AS paused_until,
-                s.adapter_key<>'yandex_music' AND coalesce(s.capabilities->>'links_only'='true',false) AS links_only
+                s.adapter_key NOT IN ('yandex_music','spotify','soundcloud') AND coalesce(s.capabilities->>'links_only'='true',false) AS links_only
             FROM sources.sources s LEFT JOIN sources.access_cooldowns c ON c.source_key=s.adapter_key
               AND c.cooldown_until>now() WHERE s.enabled ORDER BY s.sort_order,s.adapter_key
         """)

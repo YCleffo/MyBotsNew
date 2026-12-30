@@ -126,8 +126,8 @@ class DownloadsSettings(_Settings):
     max_url_length: int = Field(default=2048, ge=1, le=8192)
     generic_web_max_resolved_items: int = Field(default=50, ge=1, le=1000)
     generic_web_max_html_bytes: int = Field(default=2 * 1024 * 1024, ge=1024)
-    generic_web_max_asset_bytes: int = Field(default=100 * 1024 * 1024, ge=1024)
-    generic_web_max_total_bytes_per_item: int = Field(default=200 * 1024 * 1024, ge=1024)
+    generic_web_max_asset_bytes: int = Field(default=1_900_000_000, ge=1024)
+    generic_web_max_total_bytes_per_item: int = Field(default=2_000_000_000, ge=1024)
 
 
 class YoutubeSettings(_Settings):
@@ -222,6 +222,26 @@ class SourceAuthSettings(_Settings):
     profile_lease_seconds: int = Field(default=60, ge=5, le=3600)
 
 
+class YandexMusicSettings(_Settings):
+    model_config = SettingsConfigDict(env_prefix="YANDEX_MUSIC_", env_file=".env", extra="ignore")
+
+    oauth_token: SecretStr = SecretStr("")
+    cookies_file: Path | None = None
+    quality: Literal["lossless", "hq"] = "lossless"
+
+    @field_validator("oauth_token", mode="before")
+    @classmethod
+    def strip_oauth_token(cls, value: object) -> object:
+        if isinstance(value, str):
+            return value.strip()
+        return value
+
+    @field_validator("cookies_file", mode="before")
+    @classmethod
+    def empty_cookies_file(cls, value: object) -> object:
+        return None if isinstance(value, str) and not value.strip() else value
+
+
 class AppSettings:
     def __init__(
         self,
@@ -234,6 +254,7 @@ class AppSettings:
         youtube: YoutubeSettings | None = None,
         webapp: WebAppSettings | None = None,
         source_auth: SourceAuthSettings | None = None,
+        yandex_music: YandexMusicSettings | None = None,
     ) -> None:
         self.runtime = runtime or RuntimeSettings()
         self.postgres = postgres or PostgresSettings()
@@ -244,6 +265,7 @@ class AppSettings:
         self.youtube = youtube or YoutubeSettings()
         self.webapp = webapp or WebAppSettings()
         self.source_auth = source_auth or SourceAuthSettings()
+        self.yandex_music = yandex_music or YandexMusicSettings()
 
         self._validate_cross_field_invariants()
 
