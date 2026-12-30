@@ -48,7 +48,15 @@ async def test_runtime_registries_are_frozen_and_capability_filtered(
     runtime = await Runtime.create()
     try:
         assert runtime.source_registry.registered_keys == frozenset(
-            {"youtube", "instagram", "generic_web", *PUBLIC_VIDEO_SOURCES}
+            {
+                "youtube",
+                "instagram",
+                "generic_web",
+                "spotify",
+                "soundcloud",
+                "yandex_music",
+                *PUBLIC_VIDEO_SOURCES,
+            }
         )
         assert runtime.fetch_backend_registry.registered_keys == frozenset(
             {"safe_http", "yt_dlp", "instagram", "public_video"}
@@ -56,7 +64,14 @@ async def test_runtime_registries_are_frozen_and_capability_filtered(
         expected_handlers = {"download", "asset_acquisition", "audio_derivation"}
         if telegram_enabled:
             expected_handlers.update(
-                {"delivery", "telegram_update", "telegram_cleanup", "audio_send"}
+                {
+                    "delivery",
+                    "telegram_update",
+                    "telegram_cleanup",
+                    "audio_send",
+                    "media_edit",
+                    "telegram_import",
+                }
             )
         assert runtime.job_worker.handler_registry.registered_types == expected_handlers
         dummy = cast(Any, SimpleNamespace(key="invalid", job_type="invalid"))

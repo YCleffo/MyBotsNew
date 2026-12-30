@@ -91,6 +91,7 @@ def make_signed_init_data(
     first_name: str = "Alice",
     username: str = "alice",
     auth_date: int | None = None,
+    query_id: str = "first-launch",
 ) -> str:
     import hmac
 
@@ -104,6 +105,7 @@ def make_signed_init_data(
     }
     params = {
         "auth_date": str(auth_date),
+        "query_id": query_id,
         "user": json.dumps(user_dict, separators=(",", ":")),
     }
     sorted_pairs = sorted(params.items(), key=lambda x: x[0])
@@ -684,8 +686,10 @@ async def test_webapp_auth_lifecycle_and_replay_defense(
             assert user_row is not None
             user_row.status = UserStatus.BLOCKED.value
 
-    # New initData with fresh timestamp
-    fresh_init_data = make_signed_init_data(telegram_user_id=tg_id, first_name="WebAppUser")
+    # Launches can occur within the same second. A distinct signed query identifies the new one.
+    fresh_init_data = make_signed_init_data(
+        telegram_user_id=tg_id, first_name="WebAppUser", query_id="second-launch"
+    )
     async with session_factory() as session:
         async with session.begin():
             with pytest.raises(UserBlockedAuthError, match="blocked"):

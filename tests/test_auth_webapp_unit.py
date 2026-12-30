@@ -84,7 +84,12 @@ def test_valid_init_data_verification():
     assert validated.user.is_premium is True
     assert validated.query_id == "AAHdF6IQAAAAAN0XohD_test"
     assert validated.start_param == "ref123"
-    assert validated.init_data_hash == hashlib.sha256(raw.encode("utf-8")).hexdigest()
+    fields = sorted(urllib.parse.parse_qsl(raw))
+    signed = "\n".join(f"{k}={v}" for k, v in fields if k != "hash")
+    assert validated.init_data_hash == hashlib.sha256(signed.encode("utf-8")).hexdigest()
+    reordered = "&".join(reversed(raw.split("&")))
+    second = validate_telegram_webapp_init_data(reordered, TEST_BOT_TOKEN)
+    assert second.init_data_hash == validated.init_data_hash
 
 
 def test_signature_tampering_rejected():

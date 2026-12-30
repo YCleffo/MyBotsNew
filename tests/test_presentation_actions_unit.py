@@ -351,6 +351,7 @@ async def test_telegram_callback_audio_action_enqueues_deduplicated_job() -> Non
         id=uuid.uuid4(),
         token="audio_tok",
         action_kind="audio",
+        user_id=uuid.uuid4(),
         telegram_user_id=999,
         chat_id=999,
         media_item_id=item_id,
@@ -366,7 +367,23 @@ async def test_telegram_callback_audio_action_enqueues_deduplicated_job() -> Non
     exec_audio_scalars.first.return_value = None  # No pre-existing audio derivative
     exec_audio_result.scalars.return_value = exec_audio_scalars
 
-    session.execute.side_effect = [exec_token_result, exec_audio_result]
+    access_result = MagicMock()
+    access_result.mappings.return_value.one_or_none.return_value = {
+        "telegram_user_id": 999,
+        "username": "alice",
+        "name": "Alice",
+        "admin": False,
+        "approved": True,
+        "interface": {},
+        "send_as_document_by_default": False,
+        "maintenance": False,
+        "approval_required": False,
+        "audio_archive": True,
+        "log_level": 2,
+        "vault": False,
+        "unlocked": False,
+    }
+    session.execute.side_effect = [exec_token_result, access_result, exec_audio_result]
 
     cb = TelegramCallbackQuery(
         id="cb_audio",
@@ -389,3 +406,5 @@ async def test_telegram_callback_audio_action_enqueues_deduplicated_job() -> Non
     assert derivation_call.kwargs["dedupe_key"] == f"audio:{item_id}:standard"
     assert delivery_call.args[1] == "audio_send"
     assert delivery_call.kwargs["depends_on_job_ids"] == [derivation_id]
+    assert derivation_call.kwargs["owner_user_id"] == token_row.user_id
+    assert delivery_call.kwargs["owner_user_id"] == token_row.user_id

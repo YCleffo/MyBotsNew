@@ -6,7 +6,7 @@ from typing import Literal
 from urllib.parse import urlsplit
 from uuid import UUID
 
-from pydantic import Field, SecretStr, model_validator
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -45,9 +45,7 @@ class PostgresSettings(_Settings):
 
 
 class TelegramSettings(_Settings):
-    model_config = SettingsConfigDict(
-        env_prefix="TELEGRAM_", env_file=".env", env_ignore_empty=True, extra="ignore"
-    )
+    model_config = SettingsConfigDict(env_prefix="TELEGRAM_", env_file=".env", extra="ignore")
 
     bot_token: SecretStr | None = None
     owner_id: int | None = Field(default=None, gt=0, lt=2**52)
@@ -56,6 +54,12 @@ class TelegramSettings(_Settings):
     poll_timeout_seconds: int = Field(default=50, ge=1, le=600)
     request_timeout_seconds: int = Field(default=120, ge=1, le=3600)
     max_upload_bytes: int = Field(default=2_000_000_000, ge=1024)
+
+    @field_validator("bot_token", "owner_id", mode="before")
+    @classmethod
+    def empty_telegram_identity(cls, value: object) -> object:
+        # An explicit empty override must disable an identity even if .env defines it.
+        return None if isinstance(value, str) and not value.strip() else value
 
     @model_validator(mode="after")
     def validate_bot_api_url(self) -> TelegramSettings:
