@@ -10,7 +10,7 @@ from uuid import UUID
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from mybots.core.errors import PermanentJobError, RetryableJobError
+from mybots.core.errors import CancelledJobError, PermanentJobError, RetryableJobError
 from mybots.jobs.models import JobExecutionContext, JobResourceClass, JobResult
 from mybots.media.ffmpeg import FfmpegError
 from mybots.media.video_note import VideoNoteError
@@ -180,6 +180,13 @@ class MediaWorker:
                 raise Problem("Не удалось проверить результат обработки.")
             async with ws.sessions.begin() as db:
                 await user_lock(db, uid)
+                if not await db.scalar(
+                    text("""SELECT 1 FROM jobs.jobs WHERE id=:jid
+                     AND status='running' AND lease_token=:token AND cancel_requested_at IS NULL
+                     AND lease_until>clock_timestamp()"""),
+                    {"jid": job_id, "token": context.lease_token},
+                ):
+                    raise CancelledJobError()
                 actor = await actor_for(db, uid, settings.telegram.owner_id)
                 if source_id:
                     file = (await selected(db, actor, [source_id]))[0]
@@ -195,7 +202,18 @@ class MediaWorker:
                     inspected=inspected,
                     folder=folder,
                 )
-                if payload.get("remux") and inspected.kind == "video":
+                if attachment and attachment.track and inspected.kind == "audio":
+                    track = attachment.track
+                    await db.execute(
+                        text("""UPDATE media.media_items SET canonical_url=:url,
+                            metadata=metadata || jsonb_build_object('library_track',CAST(:key AS text))
+                            WHERE id=:mid"""),
+                        {"url": track.url, "key": track.key, "mid": job_id},
+                    )
+                    await ws.ops.send(
+                        db, actor, SendFiles(key=job_id, ids=[aid]), caption=track.caption()
+                    )
+                elif payload.get("remux") and inspected.kind == "video":
                     await enqueue_edit(
                         db, ws, actor, aid, Render(key=job_id, kind="remux"), send=True
                     )

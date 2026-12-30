@@ -105,46 +105,22 @@ If an attacker obtains an unauthorized read replica or database snapshot, raw se
 
 ## 5. Transport & Transport Security Policies
 
-### 5.1 Bearer Header vs. Cookie Transport
+### 5.1 Session transport
 
-MyBots supports two transport patterns for Mini App sessions:
+`POST /api/auth` accepts signed Telegram init data or a single-use browser ticket.
+The API sets the opaque session identifier in a host-only `__Host-mybots` cookie with
+`Secure`, `HttpOnly`, `SameSite=None`, `Path=/` and `Partitioned`. The Vue client sends
+requests to its own origin. It does not store a session token in JavaScript storage.
+A public collection has its own per-share grant cookie. It does not establish a user session.
 
-#### Pattern A: `Authorization: Bearer <raw_session_token>` (Recommended for WebApps)
-- **Advantages:** Simple to integrate with Telegram WebApp single-page applications; not subject to cross-site cookie restrictions in embedded webviews; immune to classic browser CSRF attacks.
-- **Client Handling:** Store in memory or secure client session storage (e.g. within the WebApp JavaScript runtime).
+### 5.2 Request checks and response headers
 
-#### Pattern B: Cookie Transport (`Set-Cookie: session=...`)
-When browser cookies are used:
-- Must specify `HttpOnly`: prevents XSS access to the token.
-- Must specify `Secure`: guarantees cookies are only transmitted over TLS/HTTPS.
-- In iframe Mini Apps (e.g. desktop Telegram client webviews), third-party cookie restrictions require `SameSite=None; Partitioned`.
-- **Mandatory CSRF Protection:** If cookie transport is enabled, the backend issues a double-submit `csrf_token` or validates `X-CSRF-Token` headers matched against `csrf_token_hash`.
-
-### 5.2 CORS (Cross-Origin Resource Sharing) Policy
-- **Prohibit Wildcards:** Never allow `Access-Control-Allow-Origin: *` on authenticated routes.
-- **Allowed Origins:** Strictly configure allowed origin domains matching the Mini App deployment URL (e.g., `https://app.mybots.example.com`).
-- **Allowed Headers:** `Authorization`, `Content-Type`, `X-CSRF-Token`.
-- **Exposed Headers:** None containing sensitive data.
-
-### 5.3 Security Headers & Telegram WebView Framing
-Because Telegram Mini Apps run inside WebViews or iframes:
-1. **Content-Security-Policy (CSP):**
-   ```http
-   Content-Security-Policy: default-src 'self'; frame-ancestors https://web.telegram.org https://*.telegram.org; script-src 'self'; style-src 'self' 'unsafe-inline';
-   ```
-   *Note:* Do not use `X-Frame-Options: DENY` on the Mini App frontend page, as it prevents Telegram Web from rendering the Mini App. Use `frame-ancestors https://web.telegram.org https://*.telegram.org` instead.
-2. **MIME Sniffing Prevention:**
-   ```http
-   X-Content-Type-Options: nosniff
-   ```
-3. **Referrer Policy:**
-   ```http
-   Referrer-Policy: strict-origin-when-cross-origin
-   ```
-4. **Transport Layer Security:**
-   ```http
-   Strict-Transport-Security: max-age=31536000; includeSubDomains; preload
-   ```
+The middleware in `src/mybots/modules/api/app.py` checks the configured host and
+requires the exact application Origin and `X-MyBots: 1` for methods other than GET and HEAD.
+The Vue client sets this header for writes, including upload chunks. Serve the API and UI
+from the same HTTPS origin. The application CSP permits Telegram frames and the Telegram SDK.
+API responses are private and non-cacheable. The app sets `nosniff` and `no-referrer`.
+Cookie behavior in a specific embedded client still requires an on-device check.
 
 ---
 

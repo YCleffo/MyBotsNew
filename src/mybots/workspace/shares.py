@@ -123,6 +123,17 @@ class Shares:
                 params,
             ):
                 raise Problem(_MISSING, 404)
+        # The request transaction rolls back the new link or revision on rejection.
+        if not options.allow_download and await db.scalar(
+            text("""
+            SELECT 1 FROM gallery.share_items i JOIN gallery.library f
+            ON f.user_id=i.user_id AND f.asset_id=i.asset_id
+            WHERE i.user_id=:uid AND i.share_id=:sid AND f.media_kind IN ('document','unknown')
+            LIMIT 1
+            """),
+            params,
+        ):
+            raise Problem("Для документов требуется разрешить скачивание.")
         return (await self.owned(db, actor, base, sid))[0]
 
     async def revoke(self, db: AsyncSession, actor: Actor, sid: UUID) -> Result:

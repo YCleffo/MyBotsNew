@@ -101,7 +101,11 @@ class JobTerminalReconciler:
                 session,
                 item.id,
                 target,
-                error_code="asset_acquisition_failed"
+                error_code=(
+                    job.last_error_code
+                    if job.last_error_code in {"music_not_found", "music_catalog_unavailable"}
+                    else "asset_acquisition_failed"
+                )
                 if target == DownloadItemStatus.FAILED
                 else None,
                 error_message="One or more media assets could not be acquired"

@@ -6,7 +6,7 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import Nullable, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from mybots.core.presentation import ResultAsset, ResultPresentationBuilder
@@ -20,6 +20,8 @@ from mybots.db.repositories.delivery import DeliveryRepositoryImpl
 from mybots.delivery.service import DeliveryService
 from mybots.jobs.models import JobResourceClass
 from mybots.jobs.service import JobService
+from mybots.sources.bookmarks import bookmark_notice, track_link
+from mybots.workspace.library import linked_recording
 
 
 class DeliveryReconciler:
@@ -28,8 +30,20 @@ class DeliveryReconciler:
 
     async def reconcile(self, session: AsyncSession, request_id: UUID | None = None) -> int:
         query = (
-            select(DeliveryRow, DownloadRequestRow.status)
+            select(
+                DeliveryRow,
+                DownloadRequestRow.status,
+                DownloadRequestRow.item_count,
+                Nullable(DownloadRequestItemRow),
+                Nullable(TelegramIdentityRow.telegram_user_id),
+            )
             .join(DownloadRequestRow, DownloadRequestRow.id == DeliveryRow.download_request_id)
+            .outerjoin(
+                DownloadRequestItemRow,
+                (DownloadRequestItemRow.request_id == DownloadRequestRow.id)
+                & (DownloadRequestItemRow.position == 1),
+            )
+            .outerjoin(TelegramIdentityRow, TelegramIdentityRow.user_id == DeliveryRow.user_id)
             .where(DeliveryRow.status == "pending")
             .where(
                 DownloadRequestRow.status.in_(
@@ -39,19 +53,15 @@ class DeliveryReconciler:
         )
         if request_id is not None:
             query = query.where(DeliveryRow.download_request_id == request_id)
-        rows = (await session.execute(query.with_for_update(skip_locked=True))).all()
+        rows = (
+            await session.execute(query.with_for_update(of=DeliveryRow, skip_locked=True))
+        ).all()
         count = 0
-        for delivery, request_status in rows:
+        for delivery, request_status, item_count, requested, identity_id in rows:
             if request_status == "cancelled":
                 await self.repository.mark_cancelled(session, delivery.id)
                 count += 1
                 continue
-            requested = await session.scalar(
-                select(DownloadRequestItemRow)
-                .where(DownloadRequestItemRow.request_id == delivery.download_request_id)
-                .order_by(DownloadRequestItemRow.position)
-                .limit(1)
-            )
             note = requested is not None and requested.action == "video_note"
             as_document = requested is not None and requested.action == "document"
             assets = (
@@ -63,6 +73,8 @@ class DeliveryReconciler:
                         MediaOriginRow.resolved_position,
                         DownloadRequestItemRow.action,
                         DownloadRequestItemRow.options,
+                        DownloadRequestItemRow.id,
+                        DownloadRequestItemRow.original_url,
                     )
                     .join(MediaItemRow, MediaItemRow.id == MediaAssetRow.media_item_id)
                     .join(MediaOriginRow, MediaOriginRow.media_item_id == MediaItemRow.id)
@@ -97,8 +109,13 @@ class DeliveryReconciler:
                 and delivery.telegram_chat_id
             ):
                 posts = (
-                    await session.scalars(
-                        select(MediaItemRow.description)
+                    await session.execute(
+                        select(
+                            MediaItemRow.description,
+                            MediaItemRow.canonical_url,
+                            MediaItemRow.metadata_["content_kind"].as_string(),
+                            MediaItemRow.title,
+                        )
                         .join(MediaOriginRow, MediaOriginRow.media_item_id == MediaItemRow.id)
                         .join(
                             DownloadRequestItemRow,
@@ -112,8 +129,49 @@ class DeliveryReconciler:
                         .order_by(DownloadRequestItemRow.position, MediaOriginRow.resolved_position)
                     )
                 ).all()
-                body = "\n\n".join(post for post in posts if post)
+                if (
+                    not assets
+                    and item_count == 1
+                    and len(posts) == 1
+                    and request_status == "completed"
+                    and posts[0][2] == "bookmark"
+                    and requested
+                    and requested.action in {"auto", "audio", "document", "all"}
+                    and identity_id == delivery.telegram_chat_id
+                    and (track := track_link(posts[0][1] or ""))
+                ):
+                    # A personal attachment never becomes an asset of a shared source item.
+                    linked = await linked_recording(session, delivery.user_id, track.key)
+                    if linked:
+                        await DeliveryService(self.repository).enqueue_assets(
+                            session,
+                            self.jobs,
+                            delivery_id=delivery.id,
+                            user_id=delivery.user_id,
+                            items=[(linked, 1, track.caption())],
+                            first_kind="audio",
+                            request_id=delivery.download_request_id,
+                            as_document=as_document,
+                            library_track=True,
+                        )
+                        count += 1
+                        continue
+                body = "\n\n".join(
+                    bookmark_notice(url or "", title or "Музыка")
+                    if kind == "bookmark"
+                    else post or ""
+                    for post, url, kind, title in posts
+                    if post or kind == "bookmark"
+                )
                 if body:
+                    if (
+                        not assets
+                        and len(posts) == 1
+                        and posts[0][2] == "bookmark"
+                        and identity_id == delivery.telegram_chat_id
+                    ):
+                        # Avoid quoting the same URL and its preview back to the sender.
+                        delivery.reply_to_message_id = None
                     for offset in range(0, len(body), 3500):
                         await DeliveryService(self.repository).enqueue_telegram_text(
                             session,
@@ -141,6 +199,12 @@ class DeliveryReconciler:
                     .order_by(DownloadRequestItemRow.position)
                     .limit(1)
                 )
+                if (
+                    error_code
+                    and error_code.startswith("music_")
+                    and identity_id == delivery.telegram_chat_id
+                ):
+                    delivery.reply_to_message_id = None
                 job, _ = await self.jobs.enqueue(
                     session,
                     "delivery",
@@ -186,9 +250,20 @@ class DeliveryReconciler:
             first_item = assets[0][1]
             first_asset = assets[0][0]
 
-            source_row = (
-                await session.get(SourceRow, first_item.source_id) if first_item.source_id else None
-            )
+            # Read metadata once for the exact request item that selected the first asset.
+            source_row, collection = (
+                await session.execute(
+                    select(Nullable(SourceRow), Nullable(MediaCollectionRow))
+                    .select_from(DownloadRequestItemRow)
+                    .outerjoin(SourceRow, SourceRow.id == DownloadRequestItemRow.source_id)
+                    .outerjoin(
+                        MediaCollectionRow,
+                        MediaCollectionRow.request_item_id == DownloadRequestItemRow.id,
+                    )
+                    .where(DownloadRequestItemRow.id == assets[0][6])
+                    .limit(1)
+                )
+            ).one()
 
             result_assets = [
                 ResultAsset(
@@ -205,58 +280,15 @@ class DeliveryReconciler:
                 for index, (asset, *_rest) in enumerate(assets, 1)
             ]
 
-            # Read the exact link submitted for this request item.
-            origin_row = (
-                (
-                    await session.execute(
-                        select(MediaOriginRow)
-                        .join(
-                            DownloadRequestItemRow,
-                            DownloadRequestItemRow.id == MediaOriginRow.request_item_id,
-                        )
-                        .where(
-                            MediaOriginRow.media_item_id == first_item.id,
-                            DownloadRequestItemRow.request_id == delivery.download_request_id,
-                        )
-                        .order_by(DownloadRequestItemRow.position, MediaOriginRow.resolved_position)
-                    )
-                )
-                .scalars()
-                .first()
-            )
-            request_item = None
-            if origin_row is not None and origin_row.request_item_id is not None:
-                request_item = await session.get(DownloadRequestItemRow, origin_row.request_item_id)
-            elif delivery.download_request_id:
-                request_item = (
-                    (
-                        await session.execute(
-                            select(DownloadRequestItemRow)
-                            .where(
-                                DownloadRequestItemRow.request_id == delivery.download_request_id
-                            )
-                            .order_by(DownloadRequestItemRow.position.asc())
-                        )
-                    )
-                    .scalars()
-                    .first()
-                )
-
-            collection = None
-            if origin_row is not None and origin_row.request_item_id is not None:
-                collection = await session.scalar(
-                    select(MediaCollectionRow).where(
-                        MediaCollectionRow.request_item_id == origin_row.request_item_id
-                    )
-                )
             description = collection.description if collection else first_item.description
             presentation = ResultPresentationBuilder.build(
                 request_id=delivery.download_request_id or delivery.id,
-                source_key=source_row.key if source_row else "web",
+                source_key=source_row.adapter_key if source_row else "web",
                 source_title=source_row.title if source_row else None,
-                original_url=request_item.original_url
-                if request_item
-                else first_item.canonical_url or "",
+                original_url=first_item.canonical_url
+                if first_item.metadata_.get("content_kind") == "open_audio"
+                and first_item.canonical_url
+                else assets[0][7],
                 canonical_url=collection.canonical_url if collection else first_item.canonical_url,
                 content_kind="collection" if collection else "single",
                 collection_kind=collection.kind if collection else None,
@@ -268,19 +300,7 @@ class DeliveryReconciler:
 
             caption_html, description_truncated = presentation.build_telegram_html_caption()
 
-            # Resolve user telegram identity for action tokens
-            identity = (
-                await session.execute(
-                    select(TelegramIdentityRow).where(
-                        TelegramIdentityRow.user_id == delivery.user_id
-                    )
-                )
-            ).scalar_one_or_none()
-            telegram_user_id = (
-                identity.telegram_user_id
-                if identity is not None
-                else (delivery.telegram_chat_id or 0)
-            )
+            telegram_user_id = identity_id or delivery.telegram_chat_id or 0
 
             now = datetime.now(UTC)
             token_expires_at = now + timedelta(days=7)

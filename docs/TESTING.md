@@ -4,6 +4,25 @@ MyBots employs a unified, multi-tiered test pipeline. The local testing script (
 
 ---
 
+## Offline Mini App coverage
+
+Use a disposable PostgreSQL database at the migration head and a checkout without
+operator configuration. Set `MYBOTS_TEST_DATABASE_URL` to that database only.
+The suite writes users, policies, media and jobs. Never point it at an existing service.
+
+```powershell
+python -m pytest -q tests/integration/test_miniapp.py tests/test_ytdlp_lifecycle.py
+python -m pytest -q tests/test_logging_security.py tests/test_repo_hygiene.py
+npm --prefix frontend run contract
+npm --prefix frontend run build
+```
+
+API tests use real job handlers, PostgreSQL, local media and FFmpeg. Provider network
+calls and Telegram sends use test doubles. The process lifecycle tests use a generated
+silent WAV. The hygiene suite compares the checked-in OpenAPI snapshot to FastAPI.
+Regenerate the snapshot from the current app before regenerating frontend types if the API changes.
+See [MYBOTS_22](MYBOTS_22.md) for the separate browser and live verification boundaries.
+
 ## 1. Consolidated Release Gate
 
 Every release candidate must pass the consolidated release gate:

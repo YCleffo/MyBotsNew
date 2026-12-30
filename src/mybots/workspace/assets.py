@@ -183,7 +183,7 @@ async def publish(
     folder: UUID | None = None,
     source_job: UUID | None = None,
     inspected: Inspected | None = None,
-    reserved: bool = False,
+    upload_id: UUID | None = None,
 ) -> UUID:
     """The server chooses every path. Neither the title nor the file suffix enters an argv path."""
     actor.check()
@@ -191,9 +191,9 @@ async def publish(
     file = inspected or await inspect_file(ws, path)
     await user_lock(db, actor.id)
     await require_list(db, actor.id, folder, "folder")
-    if not reserved:
+    if upload_id is None:
         await quota(db, ws, actor, (await asyncio.to_thread(path.stat)).st_size, reserve_disk=False)
-    mid = source_job or uuid4()
+    mid = source_job or upload_id or uuid4()
     if source_job:
         existing = await db.scalar(
             text("SELECT asset_id FROM gallery.entries WHERE user_id=:uid AND media_item_id=:job"),
@@ -246,6 +246,8 @@ def staging(ws: Workspace, key: UUID) -> Path:
 async def start_upload(db: AsyncSession, ws: Workspace, actor: Actor, item: UploadStart) -> Upload:
     await user_lock(db, actor.id)
     await require_list(db, actor.id, item.folder, "folder")
+    # Serialize the global free-space check and reservation across different owners.
+    await db.execute(text("SELECT pg_advisory_xact_lock(hashtext('gallery.uploads.reserve'))"))
     await quota(db, ws, actor, item.size)
     key = uuid4()
     await db.execute(
@@ -311,11 +313,19 @@ async def append(
     if row.asset_id or offset != row.received or received > row.size_bytes:
         raise Problem("Проверьте позицию загрузки.", 409, "wrong_offset")
     path = staging(ws, key)
+    # A crash between atomic file publication and the DB commit leaves the last
+    # committed offset intact. Recover only this unfinished upload's own file.
+    if offset and not await asyncio.to_thread(path.exists):
+        original = ws.storage.resolve_path(f"library/{actor.id.hex}/{key.hex}/original")
+        if await asyncio.to_thread(original.is_file):
+            await asyncio.to_thread(original.replace, path)
+        else:
+            raise Problem("Временный файл недоступен. Начните загрузку заново.", 410)
     await asyncio.to_thread(_append, path, offset, chunk)
     asset = None
     if received == row.size_bytes:
         asset = await publish(
-            db, ws, actor, path, row.name, "upload", folder=row.folder_id, reserved=True
+            db, ws, actor, path, row.name, "upload", folder=row.folder_id, upload_id=key
         )
     await db.execute(
         text("""UPDATE gallery.uploads SET received=:received,asset_id=:asset,
@@ -325,6 +335,13 @@ async def append(
     return Upload(id=key, size=row.size_bytes, received=received, asset=asset)
 
 
+async def _remove_unfinished(ws: Workspace, uid: UUID, key: UUID) -> None:
+    await asyncio.to_thread(staging(ws, key).unlink, missing_ok=True)
+    # An interrupted commit can leave the upload here instead of staging.
+    original = ws.storage.resolve_path(f"library/{uid.hex}/{key.hex}/original")
+    await asyncio.to_thread(original.unlink, missing_ok=True)
+
+
 async def discard(db: AsyncSession, ws: Workspace, actor: Actor, key: UUID) -> Result:
     deleted = await db.scalar(
         text("""DELETE FROM gallery.uploads WHERE user_id=:uid AND id=:key
@@ -332,20 +349,23 @@ async def discard(db: AsyncSession, ws: Workspace, actor: Actor, key: UUID) -> R
         {"uid": actor.id, "key": key},
     )
     if deleted:
-        await asyncio.to_thread(staging(ws, key).unlink, missing_ok=True)
+        await _remove_unfinished(ws, actor.id, key)
     return Result(message="Загрузка отменена")
 
 
 async def cleanup(ws: Workspace) -> None:
     async with ws.sessions.begin() as db:
-        keys = (
-            await db.scalars(
-                text("DELETE FROM gallery.uploads WHERE expires_at<now() RETURNING id")
+        expired = (
+            await db.execute(
+                text(
+                    "DELETE FROM gallery.uploads WHERE expires_at<now() RETURNING id,user_id,asset_id"
+                )
             )
         ).all()
         await db.execute(text("DELETE FROM auth.links WHERE expires_at<now()-interval '1 day'"))
         await db.execute(
             text("DELETE FROM auth.webapp_sessions WHERE expires_at<now()-interval '2 days'")
         )
-    for key in keys:
-        await asyncio.to_thread(staging(ws, key).unlink, missing_ok=True)
+    for key, uid, asset in expired:
+        if asset is None:
+            await _remove_unfinished(ws, uid, key)

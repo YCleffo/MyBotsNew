@@ -3,10 +3,10 @@ import {computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref, watch, 
 import { ArrowDownToLine, ArrowLeft, Check, ChevronRight, CircleAlert, CircleUserRound,
   Ellipsis, Folder, Heart, Images, Link2, ListMusic, LoaderCircle, LockKeyhole,
   Music2, Plus, Radio, Settings2, ShieldCheck, Trash2, X } from '@lucide/vue'
-import {api,read} from './client'
-import {activeList, back, bot, clearSafe, filterView, go, initialize,
-  initializing, isAdmin, lightbox, lockSafe, notification, page, pageNames, pendingFiles,
-  publicToken, queueCount, refreshUser, revision, selecting, sheet, user,
+import {api,ApiError,read} from './client'
+import {activeList, back, bot, clearSafe, filterView, folder, go, initialize,
+  initializing, isAdmin, lightbox, lockSafe, notification, page, pageNames, pendingFiles, playlist,
+  publicToken, queueCount, refreshUser, report, revision, selecting, sheet, user,
   userInitials, type Page} from './state'
 import {track,stopPlayer} from './player'
 import {resetTransfers} from './uploads'
@@ -61,11 +61,13 @@ async function tick(){
       if(n<queueCount.value&&!sheet.value&&!selecting.value&&!lightbox.value)revision.value++
       queueCount.value=n
     }
-  }catch{ /* UI requests handle reconnect and session expiry. */ }
+  }catch(e){
+    if(e instanceof ApiError && (e.status===401||e.code==='blocked'||e.code==='pending'))report(e)
+  }
   finally{pending=false}
 }
 watch(user,(next)=>{
-  if(!next){stopPlayer();resetTransfers()}
+  if(!next?.available){stopPlayer();resetTransfers()}
   if(next?.available&&!interval){
     interval=window.setInterval(tick,12000)
     window.setTimeout(tick,500)
@@ -90,7 +92,12 @@ function drop(e:DragEvent){
   pendingFiles.value=Array.from(e.dataTransfer.files)
   go('add')
 }
+function routeChanged(event:HashChangeEvent){
+  const isLink=(url:string)=>/^#\/(share|login)\//.test(new URL(url).hash)
+  if(isLink(event.oldURL)||isLink(event.newURL))location.reload()
+}
 onMounted(()=>{
+  window.addEventListener('hashchange',routeChanged)
   document.addEventListener('visibilitychange',visibility)
   window.addEventListener('keydown',key)
   window.addEventListener('dragover',over)
@@ -98,6 +105,7 @@ onMounted(()=>{
   void initialize()
 })
 onBeforeUnmount(()=>{
+  window.removeEventListener('hashchange',routeChanged)
   document.removeEventListener('visibilitychange',visibility)
   window.removeEventListener('keydown',key)
   window.removeEventListener('dragover',over)
@@ -138,7 +146,7 @@ onBeforeUnmount(()=>{
         <div v-if="page==='safe'&&user.unlocked"><button class="soft" @click="lockSafe"><LockKeyhole/> Закрыть</button></div>
         <button v-else-if="page!=='add'" class="primary quick-add" @click="go('add')"><Plus/> Добавить</button>
       </div>
-      <Library v-if="library" :key="page+':'+(activeList?.id||'')"/>
+      <Library v-if="library" :key="page+':'+(folder||playlist||'')"/>
       <Add v-show="page==='add'"/>
       <template v-if="page==='menu'">
         <button class="panel profile-line" @click="go('settings')"><span class="avatar big">{{ userInitials }}</span><span><strong>{{ user.name }}</strong><small>{{ user.username?'@'+user.username:'Мой профиль' }}</small></span><CircleUserRound/></button>

@@ -102,7 +102,9 @@
 .editor details label{margin-top:15px}
 @media(max-width:1030px){.add-layout,.settings-grid{grid-template-columns:1fr;gap:15px}.settings-grid{gap:18px}}
 @media(max-width:720px){
-  .sources-box,.add-panel{padding:16px}
+  .sources-box,.add-panel{padding:16px;min-width:0}
+  .add-panel .segmented button{padding-inline:4px}
+  .task>div,.share-line>div{min-width:0}
   .add-panel .segmented button svg{width:16px;height:16px}
   .source-tags{gap:6px}
   .channel{padding-inline:10px}
@@ -119,7 +121,7 @@
   .mini-player .icon{width:33px;height:33px}
   .mini-player .position,.mini-player .previous{display:none}
   .mini-player .record{width:42px;height:42px}
-  .mini-name{padding:0 3px}.mini-name b{font-size:13px}.mini-name small{font-size:11px}
+  .mini-name{padding:0 3px}.mini-name b{font-size:13px}.mini-name small{font-size:12px}
   .viewer header{padding:calc(12px + var(--safe-t)) 14px 9px}
   .viewer footer{padding:10px 14px calc(16px + var(--safe-b));flex-direction:column;align-items:stretch;gap:14px}
   .viewer-copy{text-align:center}.viewer .controls{justify-content:space-evenly;gap:5px}

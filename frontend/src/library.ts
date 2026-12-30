@@ -1,5 +1,5 @@
 import {api,read,type Collection,type Media,type Models,uuid} from './client'
-import {changed, editingList, lightbox,loadLists,notify,report,selected,sheet,visibleFiles} from './state'
+import {changed, editingList, lightbox,loadLists,notify,page,report,revision,selected,sheet,visibleFiles} from './state'
 import {track,stopPlayer} from './player'
 
 export async function setFavorite(file:Media){
@@ -10,6 +10,7 @@ export async function setFavorite(file:Media){
     for(const f of [...visibleFiles.value,lightbox.value,track.value]){
       if(f?.id===file.id)f.favorite=file.favorite
     }
+    if(!file.favorite&&page.value==='favorites')revision.value++
     notify(file.favorite?'Добавлено в избранное':'Убрано из избранного')
   }catch(err){file.favorite=previous;report(err)}
 }
@@ -33,8 +34,4 @@ export async function modifyList(key:string,op:Models['ChangeList']['op'],extra:
 export function listActions(list:Collection){
   editingList.value=list
   sheet.value='collection'
-}
-export function cover(id:string){
-  selected.value=visibleFiles.value.filter(f=>f.id===id)
-  sheet.value='listCover'
 }

@@ -248,10 +248,10 @@ async def verify_migration(
         ):
             raise RuntimeError("Telegram file cache table is missing")
         if populated and not await connection.fetchval(
-            "SELECT EXISTS (SELECT 1 FROM core.users "
-            "WHERE id='00000000-0000-4000-8000-000000000005')"
+            "SELECT EXISTS (SELECT 1 FROM core.users u JOIN core.members m ON m.user_id=u.id "
+            "WHERE m.approved AND u.id='00000000-0000-4000-8000-000000000005')"
         ):
-            raise RuntimeError("Populated migration rehearsal lost its sentinel user")
+            raise RuntimeError("Populated migration rehearsal lost its sentinel user or approval")
     finally:
         await connection.close()
 
@@ -301,11 +301,11 @@ def gate_verify_migration(
         sentinel = local_psql(
             settings,
             name,
-            "SELECT EXISTS (SELECT 1 FROM core.users "
-            "WHERE id='00000000-0000-4000-8000-000000000005')",
+            "SELECT EXISTS (SELECT 1 FROM core.users u JOIN core.members m ON m.user_id=u.id "
+            "WHERE m.approved AND u.id='00000000-0000-4000-8000-000000000005')",
         )
         if sentinel != "t":
-            raise RuntimeError("Populated migration rehearsal lost its sentinel user")
+            raise RuntimeError("Populated migration rehearsal lost its sentinel user or approval")
 
 
 def gate_seed_rehearsal(settings: PostgresSettings, name: str, host: str, port: int) -> None:
@@ -404,6 +404,7 @@ def run_migration(revision: str, env: dict[str, str], name: str, port: int, labe
 
 def migration_rehearsals(settings: PostgresSettings) -> None:
     for revision in (
+        "0020_public_sources",
         "0018_source_access_hardening",
         "0017_asset_role",
         "0016_telegram_action_tokens",
@@ -414,7 +415,7 @@ def migration_rehearsals(settings: PostgresSettings) -> None:
         name = f"mybots_gate_{uuid.uuid4().hex[:16]}"
         host, port = gate_database_action(settings, name, create=True)
         env = gate_environment(settings, name, host, port)
-        populated = revision.startswith("0005_")
+        populated = revision.startswith(("0005_", "0020_"))
         historical = revision.startswith("0018_")
         try:
             run_migration(revision, env, name, port, f"Migration baseline {revision}")

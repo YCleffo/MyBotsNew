@@ -19,6 +19,7 @@ from mybots.downloads.service import DownloadRequestService
 from mybots.downloads.url_extractor import extract_urls
 from mybots.jobs.models import JobResourceClass
 from mybots.jobs.service import JobService
+from mybots.sources.bookmarks import track_link
 from mybots.sources.youtube.search import canonical_search, search_hits
 from mybots.storage.http import SafeHttpClient
 from mybots.workspace.access import Actor, user_lock
@@ -36,7 +37,7 @@ from mybots.workspace.contracts import (
     Submit,
 )
 from mybots.workspace.failures import FAILURE_MESSAGES
-from mybots.workspace.library import selected
+from mybots.workspace.library import linked_recording, selected
 
 
 @dataclass(frozen=True, slots=True)
@@ -75,7 +76,7 @@ class Operations:
             await db.execute(
                 text("""
             SELECT s.adapter_key AS key,s.title AS name,c.cooldown_until AS paused_until,
-                coalesce(s.capabilities->>'links_only'='true',false) AS links_only
+                s.adapter_key<>'yandex_music' AND coalesce(s.capabilities->>'links_only'='true',false) AS links_only
             FROM sources.sources s LEFT JOIN sources.access_cooldowns c ON c.source_key=s.adapter_key
               AND c.cooldown_until>now() WHERE s.enabled ORDER BY s.sort_order,s.adapter_key
         """)
@@ -119,6 +120,22 @@ class Operations:
             if len(urls) != 1:
                 raise Problem("Для кружочка выберите одну ссылку.")
             options = {"start": item.start, "duration": item.duration}
+        if (
+            len(urls) == 1
+            and (not target or target.telegram_id == actor.telegram_id)
+            and action
+            in (
+                DownloadAction.AUTO,
+                DownloadAction.AUDIO,
+                DownloadAction.DOCUMENT,
+                DownloadAction.ALL,
+            )
+            and (track := track_link(urls[0]))
+            and track.service == "yandex_music"
+            and await linked_recording(db, actor.id, track.key)
+        ):
+            options["personal_track"] = True
+            options["skip_mirror"] = True
         if unmirrored:
             options["skip_mirror"] = True
         origin = f"{actor.id}:{item.key}"
@@ -182,16 +199,6 @@ class Operations:
                 WHERE request_id=:rid AND status='pending' AND type='download'"""),
                 {"rid": rid},
             )
-        if target and target.message_id and not actor.preferences.keep_links:
-            await self.jobs.enqueue(
-                db,
-                "telegram_cleanup",
-                JobResourceClass.TELEGRAM,
-                f"telegram_cleanup:{target.telegram_id}:{target.message_id}",
-                {"chat_id": target.telegram_id, "message_id": target.message_id},
-                priority=10,
-                max_attempts=3,
-            )
         return Enqueued(id=rid, deferred=deferred)
 
     async def retry(self, db: AsyncSession, actor: Actor, rid: UUID, key: UUID) -> Enqueued:
@@ -207,6 +214,12 @@ class Operations:
         ).first()
         if not row or not row.raw_input:
             raise Problem("Запрос недоступен или уже выполняется.", 409)
+        if await db.scalar(
+            text("""SELECT 1 FROM delivery.deliveries WHERE download_request_id=:rid
+            AND user_id=:uid AND target_kind='telegram' AND status IN ('pending','queued','sending')"""),
+            {"rid": rid, "uid": actor.id},
+        ):
+            raise Problem("Дождитесь завершения отправки в Telegram.", 409)
         return await self.submit(
             db,
             actor,
@@ -234,7 +247,13 @@ class Operations:
         return Result(message="Загрузка отменена.")
 
     async def send(
-        self, db: AsyncSession, actor: Actor, item: SendFiles, target: Target | None = None
+        self,
+        db: AsyncSession,
+        actor: Actor,
+        item: SendFiles,
+        target: Target | None = None,
+        *,
+        caption: str | None = None,
     ) -> Enqueued:
         actor.check()
         await user_lock(db, actor.id)
@@ -247,6 +266,8 @@ class Operations:
             if len(files) != 1 or files[0].kind != "video":
                 raise Problem("Выберите одно видео.")
             if item.kind == "audio":
+                if not files[0].audio:
+                    raise Problem("В видео нет звуковой дорожки.")
                 media_id = await db.scalar(
                     text("SELECT media_item_id FROM media.assets WHERE id=:id"), {"id": files[0].id}
                 )
@@ -268,7 +289,7 @@ class Operations:
         if intent.job_id:
             return Enqueued(id=intent.id)
         assets: list[tuple[UUID, int, str | None]] = [
-            (file.id, pos, None) for pos, file in enumerate(files, 1)
+            (file.id, pos, caption if pos == 1 else None) for pos, file in enumerate(files, 1)
         ]
         if item.kind == "video_note":
             await self.delivery.repository.populate_items(db, intent.id, assets)
@@ -297,6 +318,7 @@ class Operations:
                 items=assets,
                 first_kind=files[0].kind,
                 as_document=item.kind == "document",
+                library_track=caption is not None,
             )
         return Enqueued(id=intent.id)
 
@@ -349,20 +371,24 @@ async def history(
             await db.execute(
                 text("""
         WITH page AS (
-            SELECT * FROM downloads.requests WHERE user_id=:uid
-              AND (NOT :active OR status IN ('received','queued','running'))
+            SELECT * FROM downloads.requests r WHERE user_id=:uid
+              AND (NOT :active OR status IN ('received','queued','running') OR EXISTS (
+                  SELECT 1 FROM delivery.deliveries d WHERE d.download_request_id=r.id
+                  AND d.user_id=:uid AND d.target_kind='telegram'
+                  AND d.status IN ('pending','queued','sending')
+              ))
             ORDER BY created_at DESC,id OFFSET :offset LIMIT :amount
         )
         SELECT r.id,r.status,coalesce(s.title,'Сайт') AS source,i.action,r.created_at AS queued_at,
             r.item_count AS count,r.completed_item_count AS done,r.failed_item_count AS failed,
             coalesce(a.assets,0) AS assets,coalesce(a.ready,0) AS ready,
             f.request_id IS NOT NULL AS deferred,j.next_attempt,d.status AS delivery,
-            coalesce(i.error_code,d.last_error_code,j.error) AS error,a.label
+            coalesce(i.error_code,CASE WHEN d.status='failed' THEN d.last_error_code END,j.error) AS error,a.label
         FROM page r JOIN downloads.request_items i ON i.request_id=r.id AND i.position=1
         LEFT JOIN sources.sources s ON s.id=i.source_id
         LEFT JOIN downloads.deferred f ON f.request_id=r.id
         LEFT JOIN LATERAL (SELECT id,status,last_error_code FROM delivery.deliveries
-            WHERE download_request_id=r.id AND user_id=:uid ORDER BY created_at ASC LIMIT 1) d ON true
+            WHERE download_request_id=r.id AND user_id=:uid AND target_kind='telegram' ORDER BY created_at ASC LIMIT 1) d ON true
         LEFT JOIN LATERAL (SELECT count(*) AS assets,count(*) FILTER(WHERE di.status='sent') AS ready,
             left(max(f.title) FILTER(WHERE NOT f.is_private AND f.deleted_at IS NULL),100) AS label
             FROM delivery.delivery_items di LEFT JOIN gallery.library f ON f.user_id=:uid AND f.asset_id=di.asset_id
@@ -382,9 +408,11 @@ async def history(
         await db.execute(
             text("""
         SELECT j.id,j.status,coalesce(left(f.title,120),'Медиафайл') AS title,
-            j.result->>'asset_id' AS output,j.created_at
+            out_file.asset_id AS output,j.created_at
         FROM jobs.jobs j LEFT JOIN gallery.library f ON f.asset_id=CAST(j.payload->>'asset_id' AS uuid)
             AND f.user_id=j.owner_user_id AND NOT f.is_private AND f.deleted_at IS NULL
+        LEFT JOIN gallery.library out_file ON out_file.asset_id=CAST(j.result->>'asset_id' AS uuid)
+            AND out_file.user_id=j.owner_user_id AND NOT out_file.is_private AND out_file.deleted_at IS NULL
         WHERE j.owner_user_id=:uid AND j.type IN ('media_edit','telegram_import')
             AND (NOT :active OR j.status IN ('pending','leased','running','retry_wait'))
         ORDER BY j.created_at DESC LIMIT 30

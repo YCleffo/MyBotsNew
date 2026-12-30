@@ -22,7 +22,7 @@ const basic=computed(()=>target.value==='video_note'||target.value==='remux')
 const sound=computed(()=>file.audio && ['audio','video'].includes(target.value))
 const error=ref('')
 const duration=computed(()=>cuts.value.length?cuts.value.reduce((s,c)=>s+c.end-c.start,0):end.value-start.value)
-const invalid=computed(()=>!photo && target.value!=='remux' && (start.value<0||end.value>length.value+.05||end.value-start.value<.1||
+const invalid=computed(()=>!photo && target.value!=='remux' && (!Number.isFinite(start.value)||!Number.isFinite(end.value)||start.value<0||end.value>length.value+.05||end.value-start.value<.1||
   target.value==='video_note'&&duration.value>60.001))
 function loaded(){
   if(media.value&&Number.isFinite(media.value.duration)){
@@ -30,12 +30,13 @@ function loaded(){
     end.value=target.value==='video_note'?Math.min(60,length.value):length.value
   }
 }
-function seek(n:number){if(media.value)media.value.currentTime=n}
+function seek(n:number){if(media.value&&Number.isFinite(n))media.value.currentTime=n}
 function preview(){
   if(!media.value)return
-  media.value.playbackRate=speed.value;media.value.volume=Math.min(1,volume.value)
-  media.value.muted=mute.value;media.value.currentTime=start.value
-  void media.value.play()
+  media.value.playbackRate=basic.value?1:speed.value
+  media.value.volume=basic.value?1:Math.min(1,volume.value)
+  media.value.muted=video.value&&mute.value;media.value.currentTime=start.value
+  void media.value.play().catch(()=>{error.value='Не удалось воспроизвести фрагмент.'})
 }
 function progress(){
   if(!media.value)return
@@ -54,6 +55,7 @@ function swap(i:number,n:number){
 watch(target,v=>{
   if(v==='remux'||v==='video_note'||v==='image')cuts.value=[]
   if(v==='video_note')end.value=Math.min(start.value+60,length.value)
+  if(v==='image')end.value=length.value
   if(v==='remux'){start.value=0;end.value=length.value}
 })
 async function save(){

@@ -42,12 +42,14 @@ async function fingerprint(item:Transfer){
 async function transfer(item:Transfer){
   item.status='uploading'
   const resumeKey=await fingerprint(item)
+  if(item.cancel)return
   try{item.id=item.id||localStorage.getItem(resumeKey)||undefined}catch{ /* private mode */ }
   let current:Models['Upload']|undefined
   if(item.id){
     try{current=await read(api.GET('/api/uploads/{key}',{params:{path:{key:item.id}}}))}
     catch(e){if(!(e instanceof ApiError&&e.status===404))throw e}
   }
+  if(item.cancel)return
   if(!current){
     current=await read(api.POST('/api/uploads',{body:{name:item.file.name.slice(0,220),size:item.file.size,folder:item.folder}}))
     item.id=current.id
@@ -67,6 +69,12 @@ async function transfer(item:Transfer){
         attempts=0
       }catch(e){
         if(item.cancel)return
+        if(e instanceof ApiError&&e.status===410){
+          void read(api.DELETE('/api/uploads/{key}',{params:{path:{key}}})).catch(()=>{})
+          item.id=undefined;item.progress=0
+          try{localStorage.removeItem(resumeKey)}catch{ /* storage disabled */ }
+          throw e
+        }
         if(++attempts>3||!(e instanceof ApiError)||![0,409,502,503,504].includes(e.status))throw e
         await new Promise(r=>setTimeout(r,1000*attempts))
         current=await read(api.GET('/api/uploads/{key}',{params:{path:{key}}}))
@@ -88,14 +96,20 @@ async function process(){
   if(sending)return
   sending=true
   try{
-    for(const item of transfers.value){
-      if(item.status!=='waiting')continue
-      try{await transfer(item)}catch(e){
+    let completed=0
+    while(true){
+      const item=transfers.value.find(t=>t.status==='waiting')
+      if(!item)break
+      try{
+        await transfer(item)
+        if(item.asset)completed++
+      }catch(e){
         if(!item.cancel){item.status='failed';item.message=e instanceof Error?e.message:'Ошибка загрузки'}
       }
     }
-    if(user.value)await loadLists()
-    if(transfers.value.some(t=>t.status==='done'))notify('Загрузка с устройства завершена')
-  }catch{ /* List will refresh on the next navigation. */ }
-  finally{sending=false}
+    if(completed&&user.value){
+      void loadLists().catch(()=>{})
+      notify('Загрузка с устройства завершена')
+    }
+  }finally{sending=false;controller=undefined}
 }

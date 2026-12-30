@@ -1,17 +1,24 @@
 <script setup lang="ts">
 import {onBeforeUnmount, onMounted, ref} from 'vue'
 import {X} from '@lucide/vue'
+import {closeDialog,notification} from './state'
 defineProps<{title:string,wide?:boolean}>()
 const emit=defineEmits<{close:[]}>()
 const modal=ref<HTMLElement>()
 let previous:HTMLElement|null
+const close=()=>emit('close')
 onMounted(()=>{
+  if(notification.value?.kind==='ok')notification.value=undefined
+  closeDialog.value=close
   previous=document.activeElement as HTMLElement|null
   document.body.classList.add('modal-open')
   modal.value?.focus({preventScroll:true})
 })
 onBeforeUnmount(()=>{
-  document.body.classList.remove('modal-open')
+  if(closeDialog.value===close){
+    closeDialog.value=null
+    document.body.classList.remove('modal-open')
+  }
   previous?.focus({preventScroll:true})
 })
 function trap(event:KeyboardEvent){

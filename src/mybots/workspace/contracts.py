@@ -53,7 +53,7 @@ class Preferences(Contract):
     as_file: bool = False
     autoplay: bool = False
     auto_circle: bool = False
-    keep_links: bool = True
+    keep_links: bool = False
     volume: int = Field(default=80, ge=0, le=100)
     speed: float = Field(default=1, ge=0.5, le=2)
     equalizer: list[Annotated[float, Field(ge=-12, le=12)]] = Field(

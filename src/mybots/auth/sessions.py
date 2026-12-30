@@ -87,9 +87,7 @@ class TelegramWebAppAuthService:
                 "webapp_init_data_replay_rejected",
                 telegram_user_id=validated.user.id,
             )
-            raise InitDataReplayError(
-                f"initData with hash {validated.init_data_hash} has already been consumed."
-            )
+            raise InitDataReplayError("Telegram launch has already been consumed.")
 
         # 3. Race-safe Telegram identity provisioning (or profile refresh)
         identity_input = TelegramIdentityInput(

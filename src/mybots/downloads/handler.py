@@ -29,6 +29,7 @@ from mybots.media.probe import (
 )
 from mybots.media.service import MediaService
 from mybots.sources.access.models import AuthProfileRef, SourceAccessFailure
+from mybots.sources.bookmarks import BookmarkAdapter
 from mybots.sources.fetch import FetchBackendRegistry, FetchSpec
 from mybots.sources.models import DownloadContext
 from mybots.sources.registry import SourceRegistry
@@ -337,6 +338,11 @@ class DownloadJobHandler:
                         False, error_code="source_not_supported", error_message="No source adapter"
                     )
                 source, adapter = matched
+                if (
+                    source.adapter_key == "yandex_music"
+                    and item.options.get("personal_track") is True
+                ):
+                    adapter = BookmarkAdapter(source.adapter_key)
                 allow_operator_auth = await self.auth_allowed(
                     session, item.request_id, source.adapter_key
                 )
@@ -422,7 +428,12 @@ class DownloadJobHandler:
                             if variant.kind in ("image", "thumbnail", "cover")
                             else ("audio" if variant.kind == "audio" else "video")
                         )
-                        key = f"assets/{media_item_id}/{variant.fetch_spec.variant_key}"
+                        prefix = (
+                            "media_storage/ym"
+                            if variant.fetch_spec.backend_key == "open_audio"
+                            else "assets"
+                        )
+                        key = f"{prefix}/{media_item_id}/{variant.fetch_spec.variant_key}"
                         asset = await self.media.repository.reserve_asset(
                             session,
                             media_item_id,

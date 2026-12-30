@@ -28,6 +28,7 @@ class DeliveryService:
         request_id: UUID | None = None,
         as_document: bool = False,
         partial: bool = False,
+        library_track: bool = False,
         actions: list[dict[str, str]] | None = None,
     ) -> None:
         await self.repository.populate_items(session, delivery_id, items)
@@ -36,6 +37,8 @@ class DeliveryService:
             "as_document": as_document,
             "partial": partial,
         }
+        if library_track:
+            payload["library_track"] = True
         if actions:
             payload["actions"] = actions
         job, _ = await jobs.enqueue(

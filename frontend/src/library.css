@@ -118,15 +118,15 @@
   .file-card .visual{border-radius:14px}
   .file-meta{padding:9px 0 0}
   .file-name b{font-size:13px}
-  .file-name small{font-size:11px}
+  .file-name small{font-size:12px}
   .rows{margin-inline:-4px;padding-inline:10px;border-radius:14px}
   .rows .file-card{gap:10px;padding-block:10px}
   .rows .visual{width:47px;height:47px}
   .rows .file-meta{gap:0}
   .rows .icon{width:31px}
   .rows .reorder+.heart{display:none}
-  .file-meta .more{width:25px}
-  .media-list:not(.rows) .heart{width:29px;height:29px;top:7px;right:7px}
+  .file-meta .more{width:34px;min-height:38px}
+  .media-list:not(.rows) .heart{width:36px;height:36px;top:6px;right:6px}
   .selection{width:calc(100% - 24px);padding:8px 10px;gap:6px;border-radius:18px;bottom:calc(9px + var(--tabs) + var(--safe-b))}
   .selection b{flex:1;margin:0;font-size:13px}
   .selection .icon{width:32px}

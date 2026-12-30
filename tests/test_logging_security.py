@@ -42,7 +42,14 @@ def test_bot_api_urls_and_nested_errors() -> None:
         "error",
         {
             "error": f"GET {url} failed",
-            "nested": [RuntimeError(token), {"request_url": url}, httpx.URL(url)],
+            "nested": [
+                RuntimeError(token),
+                {"request_url": url},
+                httpx.URL(url),
+                token.encode(),
+                httpx.Request("GET", url),
+                "/bot123456%253Asynthetic_Marker-1/getMe",
+            ],
         },
     )
     assert "synthetic_Marker" not in str(event)

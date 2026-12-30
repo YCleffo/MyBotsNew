@@ -64,9 +64,6 @@ export function filesLabel(n:number) {
   const form=new Intl.PluralRules('ru').select(n)
   return n+' '+(form==='one'?'файл':form==='few'?'файла':'файлов')
 }
-export function chunks<T>(items:T[],amount:number) {
-  return Array.from({length:Math.ceil(items.length/amount)},(_,i)=>items.slice(i*amount,(i+1)*amount))
-}
 export function saveBlob(blob: Blob, filename: string) {
   const url = URL.createObjectURL(blob)
   const a = document.createElement('a')

@@ -127,21 +127,28 @@ class DeliveryRepositoryImpl:
     async def populate_items(
         self, session: AsyncSession, delivery_id: UUID, assets: list[tuple[UUID, int, str | None]]
     ) -> None:
-        for asset_id, position, caption in assets:
-            await session.execute(
-                insert(DeliveryItemRow)
-                .values(
-                    delivery_id=delivery_id,
-                    asset_id=asset_id,
-                    position=position,
-                    caption=caption,
-                    metadata_={},
-                    status="pending",
-                    response_metadata={},
-                    updated_at=now(),
-                )
-                .on_conflict_do_nothing(index_elements=["delivery_id", "asset_id"])
-            )
+        if not assets:
+            return
+        updated = now()
+        await session.execute(
+            insert(DeliveryItemRow).on_conflict_do_nothing(
+                index_elements=["delivery_id", "asset_id"]
+            ),
+            [
+                {
+                    "delivery_id": delivery_id,
+                    "asset_id": asset_id,
+                    "position": position,
+                    "caption": caption,
+                    "metadata_": {},
+                    "status": "pending",
+                    "response_metadata": {},
+                    "updated_at": updated,
+                }
+                for asset_id, position, caption in assets
+            ],
+            execution_options={"render_nulls": True},
+        )
 
     async def set_planned(self, session: AsyncSession, delivery_id: UUID, kind: str) -> None:
         await session.execute(

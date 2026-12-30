@@ -21,7 +21,7 @@ from mybots.jobs.service import JobService
 from mybots.telegram.errors import TelegramApiError, TelegramTransportError
 from mybots.telegram.gateway import TelegramGateway
 from mybots.telegram.models import TelegramMessage
-from mybots.workspace.contracts import Channel, ChannelAction, ChannelOp
+from mybots.workspace.contracts import Channel, ChannelAction, ChannelOp, Problem
 
 _OPERATIONS: dict[str, ChannelOp] = {
     "/bind": "bind",
@@ -127,7 +127,12 @@ async def channel_command(
         source=parts[0][:48] if parts else "",
         target=str(target) if target else None,
     )
-    return html.escape(await change_channel(session, gateway, owner, message.from_user.id, change))
+    try:
+        return html.escape(
+            await change_channel(session, gateway, owner, message.from_user.id, change)
+        )
+    except Problem as exc:
+        return html.escape(str(exc))
 
 
 async def change_channel(
@@ -144,7 +149,7 @@ async def change_channel(
     if key:
         source = await session.scalar(select(SourceRow).where(SourceRow.adapter_key == key))
         if source is None or (not source.enabled and op in {"bind", "enable"}):
-            return "Такой источник недоступен. Список ключей — /sources."
+            raise Problem("Такой источник недоступен. Список ключей — /sources.", 404)
     if op in {"enable", "disable"}:
         enabled = op == "enable"
         condition = " AND source_id=:source" if source else ""
@@ -162,14 +167,14 @@ async def change_channel(
             )
         ).all()
         if not changed:
-            return "Нет привязок. " + _BIND_HELP
+            raise Problem("Нет привязок. " + _BIND_HELP, 404)
         return (
             "Включена публикация новых загрузок без подписей."
             if enabled
             else "Публикация остановлена."
         ) + f" Каналов по источникам — {len(changed)}."
     if source is None:
-        return _BIND_HELP
+        raise Problem(_BIND_HELP)
     if op == "unbind":
         removed = await session.scalar(
             text("""
@@ -179,7 +184,7 @@ async def change_channel(
             {"owner": owner, "source": source.id},
         )
         if removed is None:
-            return "Для этого источника канал не задан."
+            raise Problem("Для этого источника канал не задан.", 404)
         await session.execute(
             text("""DELETE FROM mirror.targets WHERE id=:id AND owner_user_id=:owner
           AND NOT EXISTS (SELECT 1 FROM mirror.rules WHERE target_id=:id)"""),
@@ -188,14 +193,22 @@ async def change_channel(
         return "Привязка удалена."
     target = parse_channel(change.target or "", {})
     if target is None:
-        return _BIND_HELP
+        raise Problem(_BIND_HELP)
     try:
         async with asyncio.timeout(10):
             channel = await gateway.posting_channel(target, telegram_id)
-    except (TelegramTransportError, TelegramApiError, TimeoutError):
+    except (TelegramTransportError, TimeoutError) as exc:
+        raise Problem("Telegram не ответил. Повторите проверку позже.", 503) from exc
+    except TelegramApiError as exc:
+        if exc.retryable:
+            raise Problem("Telegram временно недоступен. Повторите проверку позже.", 503) from exc
         channel = None
     if not channel:
-        return "Не удалось подтвердить права. У вас и у бота должно быть право публиковать в этом канале."
+        raise Problem(
+            "Не удалось подтвердить права. У вас и у бота должно быть право публиковать в этом канале.",
+            403,
+            "channel_rights",
+        )
     channel_id, title = channel
     title = " ".join(title.split())[:80]
     target_id = await session.scalar(
@@ -216,7 +229,7 @@ async def change_channel(
         },
     )
     if target_id is None:
-        return "Это имя назначения занято. Обратитесь к администратору."
+        raise Problem("Это имя назначения занято. Обратитесь к администратору.", 409)
     await session.execute(
         text("""
         INSERT INTO mirror.rules(id,owner_user_id,target_id,source_id,enabled,match_config)

@@ -51,7 +51,14 @@ async def run() -> None:
                     if pid != backend_pid:
                         raise RuntimeError("Telegram polling ownership connection changed")
 
-                ingress = TelegramIngress(runtime.session_factory, runtime.job_service)
+                # Update sequences belong to one bot. Keep its checkpoint across
+                # token rotations without inheriting a previous bot's offset.
+                bot_id, separator, _ = token.get_secret_value().partition(":")
+                if not separator or not bot_id.isascii() or not bot_id.isdecimal():
+                    raise RuntimeError("Invalid Telegram bot ID")
+                ingress = TelegramIngress(
+                    runtime.session_factory, runtime.job_service, bot_key=f"bot:{bot_id}"
+                )
                 poller = TelegramPollingService(
                     gateway,
                     ingress.accept,

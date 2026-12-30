@@ -7,6 +7,7 @@ from typing import NoReturn, cast
 from uuid import UUID
 
 from sqlalchemy import select
+from sqlalchemy import text as sql_text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from mybots.core.errors import PermanentJobError, RetryableJobError
@@ -20,6 +21,7 @@ from mybots.jobs.service import JobService
 from mybots.media.video_note import VideoNoteEncoder, VideoNoteError
 from mybots.storage.service import StorageService
 from mybots.telegram.channels import enqueue_copies, index_links, still_bound
+from mybots.telegram.cleanup import after_file_sent
 from mybots.telegram.delivery import (
     TelegramDeliveryAsset,
     TelegramDeliveryPlanner,
@@ -118,6 +120,18 @@ class DeliveryJobHandler:
                     .order_by(DeliveryItemRow.position)
                 )
             ).all()
+            if payload.get("library_track") and not await session.scalar(
+                sql_text("""SELECT 1 FROM gallery.library f JOIN core.telegram_identities t
+                    ON t.user_id=f.user_id WHERE f.asset_id=:aid AND f.user_id=:uid
+                    AND t.telegram_user_id=:chat AND NOT f.is_private AND f.deleted_at IS NULL
+                    AND f.media_kind='audio' AND f.origin='import'"""),
+                {
+                    "aid": rows[0][1].id if len(rows) == 1 else None,
+                    "uid": delivery.user_id,
+                    "chat": chat_id,
+                },
+            ):
+                raise PermanentJobError("Linked recording unavailable", "library_unavailable")
         pending = [(di, asset, item) for di, asset, item in rows if di.status != "sent"]
         plan_assets = [
             TelegramDeliveryAsset(
@@ -170,6 +184,10 @@ class DeliveryJobHandler:
                             chat_id,
                             media,
                             paths,
+                            filenames=[
+                                a.filename if p.name == "original" else p.name
+                                for a, p in zip(batch.assets, paths, strict=True)
+                            ],
                             reply_to_message_id=reply,
                             message_thread_id=delivery.message_thread_id,
                         )
@@ -180,6 +198,8 @@ class DeliveryJobHandler:
                             "reply_to_message_id": reply,
                             "message_thread_id": delivery.message_thread_id,
                         }
+                        if paths[0].name == "original":
+                            kwargs["filename"] = batch.assets[0].filename
                         if reply_markup is not None:
                             kwargs["reply_markup"] = reply_markup
                         if batch.method == "audio":
@@ -233,6 +253,8 @@ class DeliveryJobHandler:
                         queue_name=context.job.queue_name,
                     )
                 await self.repository.mark_sent(session, delivery_id)
+                if rows and not payload.get("partial"):
+                    await after_file_sent(session, self.jobs, delivery)
                 await index_delivery(session, delivery_id)
                 await index_links(session, delivery, self.jobs, self.repository)
                 await enqueue_copies(session, delivery, self.jobs, self.repository)
@@ -333,6 +355,8 @@ class DeliveryJobHandler:
                 await self.repository.mark_sent(
                     session, delivery.id, telegram_message_id=message_id
                 )
+                if path is not None:
+                    await after_file_sent(session, self.jobs, delivery)
                 if text and not payload.get("message_only"):
                     await index_links(session, delivery, self.jobs, self.repository)
         return JobResult(True, {"delivery_id": str(delivery.id)})

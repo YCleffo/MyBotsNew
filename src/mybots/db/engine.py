@@ -15,6 +15,7 @@ from mybots.config import PostgresSettings
 def create_engine(settings: PostgresSettings) -> AsyncEngine:
     return create_async_engine(
         settings.sqlalchemy_url,
+        hide_parameters=True,
         pool_pre_ping=True,
         pool_size=5,
         max_overflow=5,

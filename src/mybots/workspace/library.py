@@ -37,6 +37,18 @@ _FIELDS = """
 """
 
 
+async def linked_recording(db: AsyncSession, uid: UUID, key: str) -> UUID | None:
+    return await db.scalar(
+        text("""SELECT f.asset_id FROM gallery.library f
+            JOIN media.media_items m ON m.id=f.media_item_id
+            WHERE f.user_id=:uid AND f.origin='import' AND f.media_kind='audio'
+              AND NOT f.is_private AND f.deleted_at IS NULL
+              AND m.metadata->>'library_track'=:key
+            ORDER BY m.created_at DESC, f.asset_id LIMIT 1"""),
+        {"uid": uid, "key": key},
+    )
+
+
 async def index_delivery(db: AsyncSession, delivery_id: UUID) -> None:
     await db.execute(
         text("""

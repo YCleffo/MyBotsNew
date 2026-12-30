@@ -105,7 +105,6 @@ class TelegramDeliveryPlanner:
         return asset.media_kind in {
             "image",
             "video",
-            "animation",
         } and not TelegramDeliveryPlanner._requires_document(asset)
 
     @staticmethod

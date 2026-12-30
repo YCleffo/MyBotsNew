@@ -12,7 +12,7 @@ from structlog.types import EventDict
 
 _HTTP_URL = re.compile(r"""https?://[^\s<>"']+""", re.IGNORECASE)
 # Local Bot API hosts use the same /bot<TOKEN>/ and /file/bot<TOKEN>/ paths.
-_BOT_TOKEN = re.compile(r"(/bot|(?<!\w))\d{5,}(?::|%3a)[a-z0-9_-]{5,}", re.IGNORECASE)
+_BOT_TOKEN = re.compile(r"(/bot|(?<!\w))\d{5,}(?::|%(?:25)*3a)[a-z0-9_-]{5,}", re.IGNORECASE)
 
 REDACTED_KEYS = frozenset(
     {
@@ -66,7 +66,7 @@ def sanitize_url(url: str) -> str:
         return "[sanitized_url]"
 
 
-def _sanitize_text(text: str) -> str:
+def sanitize_text(text: str) -> str:
     return _mask_telegram(_HTTP_URL.sub(lambda match: sanitize_url(match.group()), text))
 
 
@@ -74,14 +74,14 @@ class _SafeLogFilter(logging.Filter):
     """Sanitize interpolated messages and tracebacks before stdlib handlers emit them."""
 
     def filter(self, record: logging.LogRecord) -> bool:
-        record.msg = _sanitize_text(record.getMessage())
+        record.msg = sanitize_text(record.getMessage())
         record.args = ()
         if record.exc_info and not record.exc_text:
             record.exc_text = logging.Formatter().formatException(record.exc_info)
         if record.exc_text:
-            record.exc_text = _sanitize_text(record.exc_text)
+            record.exc_text = sanitize_text(record.exc_text)
         if record.stack_info:
-            record.stack_info = _sanitize_text(record.stack_info)
+            record.stack_info = sanitize_text(record.stack_info)
         return True
 
 
@@ -103,12 +103,16 @@ def _redact_value(key: str, val: object) -> object:
         return [_redact_value(key, item) for item in items]
     if isinstance(val, httpx.URL):
         return sanitize_url(str(val))
+    if isinstance(val, (bytes, bytearray)):
+        return "[REDACTED]"
     if isinstance(val, str):
-        return sanitize_url(val) if "url" in key_lower else _sanitize_text(val)
+        return sanitize_url(val) if "url" in key_lower else sanitize_text(val)
     if isinstance(val, BaseException):
-        return _sanitize_text(str(val))
+        return sanitize_text(str(val))
 
-    return val
+    if val is None or isinstance(val, (bool, int, float)):
+        return val
+    return sanitize_text(str(val))
 
 
 def redact_sensitive_data(_logger: Any, _method_name: str, event_dict: EventDict) -> EventDict:

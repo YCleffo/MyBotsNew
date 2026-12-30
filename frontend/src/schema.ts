@@ -1287,7 +1287,7 @@ export interface components {
             equalizer: number[];
             /**
              * Keep Links
-             * @default true
+             * @default false
              */
             keep_links: boolean;
             /**

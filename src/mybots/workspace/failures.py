@@ -1,4 +1,11 @@
 FAILURE_MESSAGES = {
+    "music_metadata_unavailable": "Не удалось прочитать карточку трека Яндекс Музыки. Проверьте ссылку.",
+    "music_audio_only": "По ссылке на трек доступно только аудио.",
+    "music_not_found": "Яндекс Музыка · Полная запись с лицензией CC0 не найдена в Openverse и Internet Archive.",
+    "music_catalog_unavailable": "Не удалось проверить все открытые каталоги. Попробуйте позже.",
+    "telegram_send_ambiguous": "Telegram не подтвердил отправку. Проверьте чат перед повтором.",
+    "telegram_asset_too_large": "Файл превышает лимит отправки Telegram.",
+    "telegram_permanent": "Telegram отклонил отправку. Проверьте доступность чата с ботом.",
     "source_access_auth_required": "Для этой публикации нужен вход в аккаунт источника.",
     "source_access_auth_expired": "Сессия источника истекла. Нужен повторный вход.",
     "source_access_private_or_restricted": "Публикация закрыта или доступ к ней ограничен.",

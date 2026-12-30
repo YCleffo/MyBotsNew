@@ -55,6 +55,7 @@ from mybots.sources.generic_web import GenericWebAdapter
 from mybots.sources.instagram.adapter import InstagramAdapter
 from mybots.sources.instagram.extractor import InstagramExtractor
 from mybots.sources.instagram.fetch import InstagramFetchBackend
+from mybots.sources.open_audio import OpenAudioBackend, YandexMusicAdapter
 from mybots.sources.public_video import (
     PUBLIC_VIDEO_SOURCES,
     PublicVideoAdapter,
@@ -154,7 +155,18 @@ class Runtime:
             )
             source_registry = SourceRegistry()
             for service in SERVICES:
-                source_registry.register(BookmarkAdapter(service))
+                if service == "yandex_music":
+                    source_registry.register(
+                        YandexMusicAdapter(
+                            safe_http_client,
+                            min(
+                                settings.telegram.max_upload_bytes,
+                                settings.downloads.generic_web_max_asset_bytes,
+                            ),
+                        )
+                    )
+                else:
+                    source_registry.register(BookmarkAdapter(service))
             yt_dlp_runner = YtDlpRunner(
                 metadata_timeout=settings.youtube.metadata_timeout_seconds,
                 download_timeout=settings.youtube.download_timeout_seconds,
@@ -194,7 +206,13 @@ class Runtime:
             async with session_factory() as session:
                 source_registry.report_mismatches(await source_repo.list_all(session))
 
+            storage_service = StorageService(settings.media.root, settings.media.temp_root)
             fetch_backend_registry = FetchBackendRegistry()
+            fetch_backend_registry.register(
+                OpenAudioBackend(
+                    safe_http_client, storage_service, MediaProbe(settings.media.ffprobe_bin)
+                )
+            )
             ffmpeg = FfmpegRunner(settings.media.ffmpeg_bin)
             fetch_backend_registry.register(PublicVideoFetchBackend(public_resolver, ffmpeg))
             fetch_backend_registry.register(SafeHttpFetchBackend(safe_http_client))
@@ -228,7 +246,6 @@ class Runtime:
             )
             delivery_service = DeliveryService(delivery_repo)
             terminal_reconciler = JobTerminalReconciler(download_service, delivery_repo)
-            storage_service = StorageService(settings.media.root, settings.media.temp_root)
 
             job_handler_registry = JobHandlerRegistry()
             download_handler = DownloadJobHandler(

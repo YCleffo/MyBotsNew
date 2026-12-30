@@ -2,12 +2,31 @@
 
 from __future__ import annotations
 
+import json
 import subprocess
 from pathlib import Path
 
 import pytest
 
+from mybots.modules.api.app import create_app
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def test_frontend_contract_matches_backend() -> None:
+    snapshot = (REPO_ROOT / "frontend/openapi.json").read_text(encoding="utf-8")
+    assert json.loads(snapshot) == create_app().openapi()
+
+
+def test_compose_forwards_configured_limits() -> None:
+    compose = (REPO_ROOT / "compose.yaml").read_text(encoding="utf-8")
+    for line in (REPO_ROOT / ".env.example").read_text(encoding="utf-8").splitlines():
+        key, _, default = line.partition("=")
+        if (
+            key.startswith(("JOBS_", "SOURCE_AUTH_", "TELEGRAM_MAX_"))
+            and key != "SOURCE_AUTH_COOKIE_ROOT"
+        ):
+            assert f"{key}: ${{{key}:-{default}}}" in compose
 
 
 def test_gitignore_has_zip_rule() -> None:

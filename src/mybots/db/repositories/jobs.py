@@ -26,6 +26,7 @@ from mybots.jobs.models import (
     JobResourceClass,
     JobStatus,
 )
+from mybots.logging import sanitize_text
 
 
 def _now() -> datetime:
@@ -245,9 +246,20 @@ class JobRepositoryImpl:
             .scalar_subquery()
         )
 
+        busy_key = (
+            select(1)
+            .where(
+                running.concurrency_key == JobRow.concurrency_key,
+                running.status == JobStatus.RUNNING.value,
+                running.lease_until > now,
+            )
+            .correlate(JobRow)
+            .exists()
+        )
         query = (
             select(JobRow)
             .where(JobRow.status.in_([JobStatus.PENDING.value, JobStatus.RETRY_WAIT.value]))
+            .where(JobRow.concurrency_key.is_(None) | ~busy_key)
             .where(JobRow.available_at <= now)
             .where((JobRow.lease_until.is_(None)) | (JobRow.lease_until < now))
             .where(~unmet_dep_subq.exists())
@@ -280,10 +292,13 @@ class JobRepositoryImpl:
                 bind = session.bind
                 dialect = getattr(bind, "dialect", None)
                 if dialect is not None and dialect.name == "postgresql":
-                    await session.execute(
-                        text("SELECT pg_advisory_xact_lock(hashtext('job_owner:' || :owner_id))"),
+                    if not await session.scalar(
+                        text(
+                            "SELECT pg_try_advisory_xact_lock(hashtext('job_owner:' || :owner_id))"
+                        ),
                         {"owner_id": str(candidate.owner_user_id)},
-                    )
+                    ):
+                        continue
 
                 active_for_user = (
                     await session.scalar(
@@ -304,10 +319,13 @@ class JobRepositoryImpl:
                 bind = session.bind
                 dialect = getattr(bind, "dialect", None)
                 if dialect is not None and dialect.name == "postgresql":
-                    await session.execute(
-                        text("SELECT pg_advisory_xact_lock(hashtext('job_concurrency:' || :ckey))"),
+                    if not await session.scalar(
+                        text(
+                            "SELECT pg_try_advisory_xact_lock(hashtext('job_concurrency:' || :ckey))"
+                        ),
                         {"ckey": candidate.concurrency_key},
-                    )
+                    ):
+                        continue
                 active_with_concurrency_key = (
                     await session.scalar(
                         select(func.count())
@@ -435,17 +453,16 @@ class JobRepositoryImpl:
         retry_delay_seconds: float | None = None,
     ) -> None:
         now = _now()
-        job = await session.get(JobRow, job_id)
+        job = await session.get(JobRow, job_id, with_for_update=True, populate_existing=True)
         if not job or job.lease_token != lease_token or job.status != JobStatus.RUNNING.value:
             raise StaleLeaseError(str(job_id))
 
-        bounded_error = error_message[:2048] if error_message else None
+        if job.cancel_requested_at is not None:
+            await self.acknowledge_cancel(session, job_id, lease_token)
+            return
+        bounded_error = sanitize_text(error_message)[:2048] if error_message else None
 
-        can_retry = (
-            retry_delay_seconds is not None
-            and job.attempt_count < job.max_attempts
-            and job.cancel_requested_at is None
-        )
+        can_retry = retry_delay_seconds is not None and job.attempt_count < job.max_attempts
 
         if can_retry and retry_delay_seconds is not None:
             available_at = now + timedelta(seconds=retry_delay_seconds)
@@ -478,7 +495,7 @@ class JobRepositoryImpl:
     async def request_cancel(self, session: AsyncSession, job_id: uuid.UUID) -> bool:
         """E11: Request cancellation. Pending/retry_wait jobs cancel immediately; running get cancel_requested_at."""
         now = _now()
-        job_row = await session.get(JobRow, job_id)
+        job_row = await session.get(JobRow, job_id, with_for_update=True, populate_existing=True)
         if not job_row:
             return False
 

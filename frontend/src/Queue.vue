@@ -13,24 +13,40 @@ const label:Record<string,string>={received:'Принято',queued:'В очер
   retry_wait:'Повтор позже',succeeded:'Готово',sent:'Отправлено',sending:'Отправляется'}
 const waiting=(status:string)=>['pending','leased','retry_wait','queued','running','received'].includes(status)
 const action:Record<string,string>={auto:'Авто',all:'Всё',audio:'Аудио',video:'Видео',document:'Файл',image:'Фото',video_note:'Кружочек',metadata_only:'Описание'}
-const rows=computed(()=>info.value?.items.filter(r=>!activeOnly.value||waiting(r.status))||[])
+const delivering=(r:Models['QueueItem'])=>!!r.delivery&&['sending','queued','pending'].includes(r.delivery)
+const rows=computed(()=>info.value?.items||[])
 const edits=computed(()=>info.value?.edits.filter(r=>!activeOnly.value||waiting(r.status))||[])
 const files=computed(()=>transfers.value.filter(r=>r.status!=='done'&&r.status!=='cancelled'))
 function status(row:Models['QueueItem']){
   if(row.deferred)return 'На паузе'
-  if(row.status==='completed'&&row.delivery)return row.delivery==='failed'?'Ошибка отправки':label[row.delivery]||'Отправляется'
+  if(row.status==='completed'&&row.delivery)return row.delivery==='failed'?'Ошибка отправки':row.delivery==='queued'?'В очереди Telegram':label[row.delivery]||'Отправляется'
   return label[row.status]||row.status
 }
-let timer=0
+const problem=ref('')
+let timer=0,sequence=0
+function switchMode(active:boolean){
+  if(activeOnly.value===active)return
+  activeOnly.value=active
+  info.value=undefined
+  void refresh(0)
+}
 async function refresh(next=offset.value){
-  if(loading.value||document.hidden)return
+  if(document.hidden)return
+  const request=++sequence
   loading.value=true
   try{
-    info.value=await read(api.GET('/api/queue',{params:{query:{offset:next}}}))
+    const data=await read(api.GET('/api/queue',{params:{query:{offset:next,active:activeOnly.value}}}))
+    if(request!==sequence)return
+    info.value=data
+    problem.value=''
     offset.value=next
-    if(!next)queueCount.value=info.value.items.filter(i=>waiting(i.status)).length+info.value.edits.filter(i=>waiting(i.status)).length
-  }catch(e){report(e)}
-  finally{loading.value=false}
+    if(!next)queueCount.value=data.items.filter(i=>waiting(i.status)||delivering(i)).length+data.edits.filter(i=>waiting(i.status)).length
+  }catch(e){
+    if(request===sequence){
+      problem.value=e instanceof Error?e.message:'Не удалось загрузить очередь'
+      report(e)
+    }
+  }finally{if(request===sequence)loading.value=false}
 }
 async function remove(key:string,edit=false){
   const r=edit?await read(api.DELETE('/api/edits/{key}',{params:{path:{key}}})):await read(api.DELETE('/api/queue/{key}',{params:{path:{key}}}))
@@ -45,15 +61,28 @@ async function output(asset:string){
   const f=await read(api.GET('/api/library/{asset}',{params:{path:{asset}}}))
   visibleFiles.value=[f];lightbox.value=f
 }
-onMounted(()=>{void refresh();timer=window.setInterval(()=>{if(queueCount.value&&!offset.value)void refresh()},3500)})
-onBeforeUnmount(()=>clearInterval(timer))
+function resume(){
+  if(!document.hidden&&!loading.value)void refresh()
+}
+onMounted(()=>{
+  void refresh()
+  document.addEventListener('visibilitychange',resume)
+  let idle=0
+  timer=window.setInterval(()=>{
+    if(loading.value||offset.value||document.hidden)return
+    if(queueCount.value||problem.value||++idle>=4){idle=0;void refresh()}
+  },3500)
+})
+onBeforeUnmount(()=>{sequence++;clearInterval(timer);document.removeEventListener('visibilitychange',resume)})
 </script>
 <template>
-  <div class="toolbar"><div class="chips"><button :class="{active:!activeOnly}" @click="activeOnly=false">История</button>
-    <button :class="{active:activeOnly}" @click="activeOnly=true;refresh(0)">Активные · {{queueCount+files.length}}</button></div>
+  <div class="toolbar"><div class="chips"><button :class="{active:!activeOnly}" @click="switchMode(false)">История</button>
+    <button :class="{active:activeOnly}" @click="switchMode(true)">Активные · {{queueCount+files.length}}</button></div>
     <button class="icon boxed" aria-label="Обновить" @click="refresh()"><RefreshCw :class="{spin:loading}"/></button>
   </div>
-  <div class="stack tasks">
+  <div class="stack tasks" :aria-busy="loading">
+    <div v-if="problem" class="alert" role="alert">{{problem}} <button class="text-link" @click="refresh()">Повторить</button></div>
+    <div v-else-if="loading&&!info" class="empty" role="status"><LoaderCircle class="spin"/>Загружаем очередь…</div>
     <div v-for="(f,i) in files" :key="i" class="panel task">
       <CloudDownload/><div><b>{{f.file.name}}</b><small>{{f.message||'Загрузка с устройства · '+f.progress+'%'}}</small></div>
       <button v-if="f.status==='failed'" class="icon" @click="retry(f)" aria-label="Повторить"><RefreshCw/></button><button aria-label="Отменить" class="icon" @click="cancel(f)"><X/></button>
@@ -64,7 +93,7 @@ onBeforeUnmount(()=>clearInterval(timer))
       <button v-if="waiting(item.status)" aria-label="Отменить обработку" class="icon" @click="run(()=>remove(item.id,true))"><X/></button>
     </div>
     <div v-for="item in rows" :key="item.id" class="panel task">
-      <LoaderCircle v-if="waiting(item.status)&&!item.deferred" class="spin"/>
+      <LoaderCircle v-if="(waiting(item.status)||delivering(item))&&!item.deferred" class="spin"/>
       <CircleAlert v-else-if="item.error" class="error"/>
       <Check v-else-if="item.delivery==='sent'&&item.status==='completed'" class="success"/>
       <Clock3 v-else/>
@@ -75,12 +104,12 @@ onBeforeUnmount(()=>clearInterval(timer))
         <progress v-if="waiting(item.status)&&item.count>1" :value="item.done+item.failed" :max="item.count"></progress>
       </div>
       <button class="icon" v-if="waiting(item.status)" :disabled="busy" aria-label="Отменить загрузку" @click="run(()=>remove(item.id))"><X/></button>
-      <button class="icon" v-else :disabled="busy" aria-label="Повторить загрузку" @click="run(()=>again(item.id))"><RefreshCw/></button>
+      <button class="icon" v-else-if="!delivering(item)" :disabled="busy" aria-label="Повторить загрузку" @click="run(()=>again(item.id))"><RefreshCw/></button>
     </div>
     <div v-if="info&&!edits.length&&!rows.length&&!files.length" class="empty"><CloudDownload/><h2>{{ activeOnly?'Нет активных загрузок':'Загрузок пока нет' }}</h2>
       <p>Здесь можно следить за обработкой, отменить запрос или повторить его.</p>
       <button class="primary" @click="go('add')">Добавить</button></div>
-    <div class="between" v-if="info&&!activeOnly&&(offset||info.more)">
+    <div class="between" v-if="info&&(offset||info.more)">
       <button class="soft" :disabled="!offset" @click="refresh(offset-30)">Новее</button>
       <button class="soft" :disabled="!info.more" @click="refresh(offset+30)">Раньше</button>
     </div>

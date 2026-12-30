@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import AsyncIterator, Sequence
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any, cast
 
@@ -162,6 +163,7 @@ class TelegramGateway:
         chat_id: int,
         path: Path,
         *,
+        filename: str | None = None,
         caption: str | None = None,
         reply_to_message_id: int | None = None,
         message_thread_id: int | None = None,
@@ -182,6 +184,7 @@ class TelegramGateway:
             reply_to_message_id,
             message_thread_id,
             extra,
+            filename,
         )
 
     async def send_video(
@@ -189,6 +192,7 @@ class TelegramGateway:
         chat_id: int,
         path: Path,
         *,
+        filename: str | None = None,
         caption: str | None = None,
         reply_to_message_id: int | None = None,
         message_thread_id: int | None = None,
@@ -209,6 +213,7 @@ class TelegramGateway:
             reply_to_message_id,
             message_thread_id,
             extra,
+            filename,
         )
 
     async def send_audio(
@@ -216,6 +221,7 @@ class TelegramGateway:
         chat_id: int,
         path: Path,
         *,
+        filename: str | None = None,
         caption: str | None = None,
         reply_to_message_id: int | None = None,
         message_thread_id: int | None = None,
@@ -243,6 +249,7 @@ class TelegramGateway:
             reply_to_message_id,
             message_thread_id,
             extra,
+            filename,
         )
 
     async def send_audio_by_file_id(
@@ -258,6 +265,7 @@ class TelegramGateway:
         chat_id: int,
         path: Path,
         *,
+        filename: str | None = None,
         caption: str | None = None,
         reply_to_message_id: int | None = None,
         message_thread_id: int | None = None,
@@ -278,6 +286,7 @@ class TelegramGateway:
             reply_to_message_id,
             message_thread_id,
             extra,
+            filename,
         )
 
     async def send_video_note(
@@ -304,6 +313,7 @@ class TelegramGateway:
         media: Sequence[dict[str, Any]],
         paths: Sequence[Path],
         *,
+        filenames: Sequence[str] | None = None,
         reply_to_message_id: int | None = None,
         message_thread_id: int | None = None,
     ) -> Any:
@@ -316,10 +326,14 @@ class TelegramGateway:
             )
         if message_thread_id is not None:
             payload["message_thread_id"] = message_thread_id
-        with _open_files(paths) as opened:
+        with ExitStack() as stack:
             files: dict[str, tuple[str, Any, str | None]] = {
-                f"file{i}": (path.name, handle, None)
-                for i, (path, handle) in enumerate(zip(paths, opened, strict=True))
+                f"file{i}": (
+                    filenames[i] if filenames else path.name,
+                    stack.enter_context(path.open("rb")),
+                    None,
+                )
+                for i, path in enumerate(paths)
             }
             return await self._client.call_multipart("sendMediaGroup", payload, files)
 
@@ -333,6 +347,7 @@ class TelegramGateway:
         reply_to_message_id: int | None,
         message_thread_id: int | None,
         extra: dict[str, Any] | None = None,
+        filename: str | None = None,
     ) -> Any:
         payload = self._message_payload(chat_id, None, reply_to_message_id, message_thread_id)
         if isinstance(payload.get("reply_parameters"), dict):
@@ -343,7 +358,7 @@ class TelegramGateway:
             payload.update(extra)
         with path.open("rb") as handle:
             return await self._client.call_multipart(
-                method, payload, {field: (path.name, handle, None)}
+                method, payload, {field: (filename or path.name, handle, None)}
             )
 
     @staticmethod
@@ -364,17 +379,3 @@ class TelegramGateway:
         if message_thread_id is not None:
             payload["message_thread_id"] = message_thread_id
         return payload
-
-
-class _open_files:
-    def __init__(self, paths: Sequence[Path]) -> None:
-        self._paths = paths
-        self._handles: list[Any] = []
-
-    def __enter__(self) -> list[Any]:
-        self._handles = [path.open("rb") for path in self._paths]
-        return self._handles
-
-    def __exit__(self, *_: object) -> None:
-        for handle in self._handles:
-            handle.close()

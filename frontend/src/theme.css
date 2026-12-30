@@ -5,8 +5,8 @@
   --accent:#af99ff;--primary:#7954ee;--primary-hover:#8866fb;--on-primary:#fff;
   --glow:rgba(134,95,241,.12);--success:#a9e894;--warn:#ffcd85;--danger:#ff879a;
   --shadow:0 12px 48px #08071248;--sidebar:230px;--gutter:clamp(24px,3.6vw,64px);
-  --safe-t:max(env(safe-area-inset-top,0px),var(--tg-content-safe-area-inset-top,0px));
-  --safe-b:max(env(safe-area-inset-bottom,0px),var(--tg-content-safe-area-inset-bottom,0px));
+  --safe-t:max(env(safe-area-inset-top,0px),calc(var(--tg-safe-area-inset-top,0px) + var(--tg-content-safe-area-inset-top,0px)));
+  --safe-b:max(env(safe-area-inset-bottom,0px),calc(var(--tg-safe-area-inset-bottom,0px) + var(--tg-content-safe-area-inset-bottom,0px)));
   --tabs:0px;
   font: 500 15px/1.5 'Manrope Variable',system-ui,sans-serif;
   font-synthesis:none;text-rendering:optimizeLegibility;-webkit-font-smoothing:antialiased;
@@ -122,6 +122,9 @@ progress::-webkit-progress-value{background:var(--primary)}
 .toast-enter-from,.toast-leave-to{opacity:0;transform:translate(-50%,-10px)!important}
 .notice{position:fixed;z-index:500;top:calc(var(--safe-t) + 18px);left:50%;transform:translateX(-50%);display:flex;align-items:center;
   gap:10px;padding:13px 15px;max-width:min(520px,92vw);width:max-content;box-shadow:var(--shadow);color:var(--text);background:var(--raised);border:1px solid var(--line);font-size:14px;border-radius:16px;overflow-wrap:anywhere}
+.notice{pointer-events:none}
+.notice button{pointer-events:auto}
+body.viewing .notice,body.modal-open .notice{top:calc(var(--safe-t) + 68px)}
 .notice>svg{color:var(--success);flex:none}.notice.error>svg{color:var(--danger)}.notice button{flex:none;margin-left:4px}
 .spin{animation:spin .9s linear infinite}
 @keyframes spin{to{transform:rotate(360deg)}}
@@ -142,7 +145,9 @@ progress::-webkit-progress-value{background:var(--primary)}
   .chips{gap:7px}.menu-block{padding:3px 13px}
   .brand{font-size:21px;gap:9px}.brand img{width:33px;height:33px}
   .two{gap:10px}.icon.boxed{width:44px;height:44px}
-  .segmented button{font-size:13px;gap:5px}
+  .segmented button{font-size:13px;gap:5px;min-width:0;min-height:42px}
+  .chips button{min-height:40px}
+  button,a{overflow-wrap:anywhere}
   input:not([type=range],[type=file],[type=checkbox]),textarea,select{font-size:16px;padding:11px 12px}
 }
 @media(prefers-reduced-motion:reduce){*,*:before,*:after{animation-duration:.001ms!important;transition:none!important;scroll-behavior:auto!important}}

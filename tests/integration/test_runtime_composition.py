@@ -59,7 +59,7 @@ async def test_runtime_registries_are_frozen_and_capability_filtered(
             }
         )
         assert runtime.fetch_backend_registry.registered_keys == frozenset(
-            {"safe_http", "yt_dlp", "instagram", "public_video"}
+            {"safe_http", "yt_dlp", "instagram", "public_video", "open_audio"}
         )
         expected_handlers = {"download", "asset_acquisition", "audio_derivation"}
         if telegram_enabled:

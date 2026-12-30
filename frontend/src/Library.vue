@@ -1,13 +1,13 @@
 <script setup lang="ts">
 import {computed, onBeforeUnmount, onMounted, ref, watch} from 'vue'
-import {ArrowDown, ArrowUp, Check, CheckCheck, ChevronRight, CircleCheck, Clock3,
+import {CircleAlert,ArrowDown, ArrowUp, Check, CheckCheck, ChevronRight, CircleCheck, Clock3,
   CloudUpload, Ellipsis, FileSearch, Folder, FolderPlus, HardDrive, Heart, Images, LayoutGrid,
   List, ListMusic, LoaderCircle, LockKeyhole, Music2, Pause, Play, Plus, Search,
   SlidersHorizontal, Sparkles, X} from '@lucide/vue'
-import {api, bytes, date, filesLabel, mediaURL, read, time, type Collection,type Filters,
+import {api,ApiError, bytes, date, filesLabel, mediaURL, read, time, type Collection,type Filters,
   type Media,type Models,type Prefs} from './client'
 import {activeList, back, busy, clearSelection, dismiss, filterView, folder, folderPath, folders,
-  go, lightbox, loadLists, notify, page, playlist, playlists, query, report, revision, run, savePrefs,
+  go, lightbox, loadLists, notify, page, playlist, playlists, query, report, restoredFilter, revision, run, savePrefs,
   select, selected, selecting, sheet, showActions, sources, user, visibleFiles} from './state'
 import {listActions,modifyList,setFavorite} from './library'
 import {play,playing,track} from './player'
@@ -62,7 +62,11 @@ async function load(more=false){
     if(request!==seq)return
     visibleFiles.value=more?[...visibleFiles.value,...response.items]:response.items
     totals.value={total:response.total,size:response.size,more:response.more}
-  }catch(e){if(request===seq)problem.value=e instanceof Error?e.message:'Ошибка загрузки'}
+  }catch(e){
+    if(request!==seq)return
+    if(e instanceof ApiError&&[401,403].includes(e.status))report(e)
+    problem.value=e instanceof Error?e.message:'Ошибка загрузки'
+  }
   finally{if(request===seq)loading.value=false}
 }
 async function saved(){
@@ -83,10 +87,24 @@ async function dropBookmark(key:string){
 }
 function apply(item:Models['SavedQuery']){
   const f=item.filters
+  const target=f.playlist?'playlists':f.view==='folder'?'files':f.view==='trash'?'trash':'library'
+  const key=f.playlist||f.folder||null
+  if(target!==page.value||key!==(playlist.value||folder.value)){
+    go(target,key,f)
+    return
+  }
+  restore(f)
+  focusing.value=false;dismiss()
+}
+function restore(f:Models['SavedQuery']['filters']){
   query.value=f.q;kind.value=f.kind;source.value=f.source;sort.value=f.sort
   onlyFavorites.value=f.favorite;album.value=f.album||undefined
   filterView.value=['albums','played','duplicates'].includes(f.view)?f.view:'all'
-  focusing.value=false;dismiss()
+}
+// Apply after a navigation remount, before the first request.
+if(restoredFilter.value){
+  restore(restoredFilter.value)
+  restoredFilter.value=undefined
 }
 function focusSearch(){window.clearTimeout(blurDelay);focusing.value=true}
 function hideSearch(){blurDelay=window.setTimeout(()=>focusing.value=false,200)}
@@ -130,7 +148,8 @@ async function saveOrder(){
 }
 watch([body,revision,linksMode],()=>{
   clearTimeout(delay)
-  if(!selecting.value)selected.value=[]
+  seq++;ctrl?.abort()
+  if(!selecting.value&&!sheet.value)selected.value=[]
   delay=window.setTimeout(()=>load(),query.value?280:0)
 })
 onMounted(()=>{
@@ -151,7 +170,7 @@ onBeforeUnmount(()=>{seq++;ctrl?.abort();clearTimeout(delay);clearTimeout(blurDe
       <article v-for="list in playlists" :key="list.id" class="playlist-card">
         <button class="playlist-picture" @click="go('playlists',list.id)" :aria-label="list.title">
           <img v-if="list.cover" :src="mediaURL(list.cover,'thumb')" alt=""><ListMusic v-else/>
-          <span class="round-play"><Play fill="currentColor"/></span>
+          <span class="round-play"><ChevronRight/></span>
         </button>
         <div class="inline"><button class="ellipsis" @click="go('playlists',list.id)"><b>{{ list.title }}</b></button>
           <button aria-label="Параметры плейлиста" class="icon" @click="listActions(list)"><Ellipsis/></button></div>
@@ -175,7 +194,7 @@ onBeforeUnmount(()=>{seq++;ctrl?.abort();clearTimeout(delay);clearTimeout(blurDe
       <button :class="{active:linksMode}" @click="linksMode=true">Закладки</button>
     </div>
     <div v-if="linksMode" class="stack">
-      <div v-if="!bookmarks.length" class="empty"><Music2/><h2>Ссылки на музыку</h2><p>Отправьте боту ссылку из Spotify, Яндекс Музыки или SoundCloud, чтобы сохранить её здесь.</p>
+      <div v-if="!bookmarks.length" class="empty"><Music2/><h2>Ссылки на музыку</h2><p>Ссылки Spotify и SoundCloud хранятся здесь. Найденные записи CC0 появятся в разделе «Аудио».</p>
         <button class="primary" @click="go('add')">Добавить ссылку</button></div>
       <div v-for="link in bookmarks" :key="link.id" class="row panel">
         <Music2/><a :href="link.url" target="_blank" rel="noreferrer"><b>{{ link.title }}</b><small>{{ link.source }} · {{ date(link.created_at,true) }}</small></a>
@@ -191,7 +210,7 @@ onBeforeUnmount(()=>{seq++;ctrl?.abort();clearTimeout(delay);clearTimeout(blurDe
       </div>
       <div class="toolbar searchbar">
         <div class="search">
-          <Search/><input type="search" v-model="query" maxlength="150" placeholder="Поиск по файлам, авторам, тегам" aria-label="Поиск в медиатеке"
+          <Search/><input type="search" v-model="query" maxlength="150" placeholder="Поиск" aria-label="Поиск в медиатеке"
             @focus="focusSearch" @blur="hideSearch" @keydown.enter="run(()=>saveQuery(query,'recent'))">
           <kbd v-if="!query">Ctrl K</kbd>
           <div v-if="focusing && !query && recent.length" class="suggest panel" @mousedown.prevent>
@@ -224,8 +243,8 @@ onBeforeUnmount(()=>{seq++;ctrl?.abort();clearTimeout(delay);clearTimeout(blurDe
           <button aria-label="Действия с папкой" class="icon" @click="listActions(f)"><Ellipsis/></button>
         </article>
       </div>
-      <div v-if="problem" class="empty"><CircleCheck/><p>{{ problem }}</p><button class="soft" @click="load()">Повторить</button></div>
-      <div v-else-if="loading&&!visibleFiles.length" class="skeleton-grid"><div v-for="n in 6" :key="n"/></div>
+      <div v-if="problem" class="empty" role="alert"><CircleAlert/><p>{{ problem }}</p><button class="soft" @click="load()">Повторить</button></div>
+      <div v-else-if="loading&&!visibleFiles.length" class="skeleton-grid" role="status" aria-label="Загружаем медиатеку"><div v-for="n in 6" :key="n"/></div>
       <div v-else-if="!visibleFiles.length&&!foldersHere.length" class="empty">
         <FileSearch v-if="usedFilter"/><LockKeyhole v-else-if="safe"/><Heart v-else-if="page==='favorites'"/>
         <Music2 v-else-if="music||playlist"/><Images v-else-if="trash"/><StudioArt v-else/>
@@ -262,7 +281,7 @@ onBeforeUnmount(()=>{seq++;ctrl?.abort();clearTimeout(delay);clearTimeout(blurDe
           </div>
         </article>
       </div>
-      <button v-if="totals.more" class="soft center" @click="load(true)" :disabled="loading"><LoaderCircle v-if="loading" class="spin"/> Показать ещё</button>
+      <button v-if="!problem&&totals.more" class="soft center" @click="load(true)" :disabled="loading"><LoaderCircle v-if="loading" class="spin"/> Показать ещё</button>
       <div v-if="selecting" class="selection">
         <button class="icon" aria-label="Выбрать видимые" @click="chooseAll"><CheckCheck/></button>
         <b>Выбрано {{ selected.length }}</b>

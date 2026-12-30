@@ -46,11 +46,13 @@ function spectrum(){
 watch(sheet,spectrum)
 document.addEventListener('visibilitychange',()=>{spectrum();if(document.hidden)savePosition()})
 watch(()=>user.value?.id,()=>{
+  clearTimeout(prefTimer)
   if(!user.value)return
   const p=user.value.preferences
   volume.value=p.volume/100;audio.volume=volume.value
   speed.value=p.speed;audio.playbackRate=p.speed
   gains.value=[...p.equalizer]
+  filters.forEach((filter,i)=>filter.gain.value=gains.value[i])
 })
 export function applySound(){
   audio.volume=volume.value
@@ -84,6 +86,7 @@ export function pausePlayer(){audio.pause()}
 export function toggle(){if(audio.paused)void start();else audio.pause()}
 export function stopPlayer(){
   savePosition();audio.pause();audio.removeAttribute('src');audio.load()
+  playing.value=false;cancelAnimationFrame(animation)
   track.value=undefined;lineup.value=[];elapsed.value=duration.value=0;waveform.value=[]
   if('mediaSession' in navigator)navigator.mediaSession.metadata=null
   if(sheet.value==='player'||sheet.value==='equalizer')sheet.value=null
@@ -96,10 +99,12 @@ export async function play(file:Media,items:Media[]){
   elapsed.value=0;duration.value=0;lastSaved=0
   audio.src=mediaURL(file.id)
   audio.playbackRate=speed.value
-  if('mediaSession'in navigator){
+  if('mediaSession'in navigator && typeof MediaMetadata!=='undefined'){
+    try{
     navigator.mediaSession.metadata=new MediaMetadata({title:file.title,artist:file.author||file.source_title,album:'MyBots'})
     navigator.mediaSession.setActionHandler('previoustrack',()=>step(-1))
     navigator.mediaSession.setActionHandler('nexttrack',()=>step(1))
+    }catch{ /* Some WebViews expose only a subset of Media Session actions. */ }
   }
   await start()
 }
@@ -114,6 +119,11 @@ export function step(direction:number,automatic=false){
   else i+=direction
   void play(items[(i+items.length)%items.length],items)
 }
+audio.addEventListener('error',()=>{
+  if(!track.value||!audio.hasAttribute('src'))return
+  playing.value=false
+  notify('Не удалось воспроизвести файл. Проверьте сеть или скачайте оригинал.','error')
+})
 audio.addEventListener('loadedmetadata',()=>{
   duration.value=Number.isFinite(audio.duration)?audio.duration:0
   if(track.value?.resume&&duration.value>track.value.resume/1000+2)seek(track.value.resume/1000)

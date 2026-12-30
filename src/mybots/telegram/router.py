@@ -50,7 +50,7 @@ from mybots.telegram.workspace_commands import (
 from mybots.workspace import identity
 from mybots.workspace.access import Actor, actor_for, preferences
 from mybots.workspace.contracts import Problem, Submit
-from mybots.workspace.imports import queue_import
+from mybots.workspace.imports import attached_track, queue_import
 from mybots.workspace.requests import Operations, Target, history, search_url, send_audio
 from mybots.workspace.runtime import Workspace
 
@@ -450,6 +450,8 @@ class TelegramUpdateRouter:
                         else ""
                     )
                     suffix = " · только ссылки" if row.links_only else ""
+                    if row.key == "yandex_music":
+                        suffix = " · поиск треков с лицензией CC0"
                     lines.append(
                         f"{html.escape(row.name)} — <code>{html.escape(row.key)}</code>{suffix}{pause}"
                     )
@@ -543,6 +545,9 @@ class TelegramUpdateRouter:
             raw.get(k)
             for k in ("photo", "audio", "voice", "document", "video", "video_note", "animation")
         ):
+            if attached_track(raw, actor.telegram_id):
+                await queue_import(session, self._jobs, actor, target, raw)
+                return None
             if actor.preferences.auto_circle and attached_video(raw):
                 await self._note(session, actor, target, 0, 60)
                 return None
@@ -610,7 +615,13 @@ class TelegramUpdateRouter:
         for item in queue.items:
             key = str(item.id)[-8:]
             status = "отложено" if item.deferred else labels[item.status.value]
-            suffix = f"/cancel_{key}" if active else f"<code>{key}</code>"
+            cancellable = item.status.value in {"received", "queued", "running"}
+            if item.status.value == "completed":
+                if item.delivery in {"pending", "queued", "sending"}:
+                    status = "отправляется"
+                elif item.delivery == "failed":
+                    status = "ошибка отправки"
+            suffix = f"/cancel_{key}" if active and cancellable else f"<code>{key}</code>"
             lines.append(
                 f"{item.queued_at:%d.%m %H:%M} · {html.escape(item.source)} · {status} · {suffix}"
             )

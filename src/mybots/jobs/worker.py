@@ -138,12 +138,16 @@ class JobWorker:
             _done, pending = await asyncio.wait(self._active_tasks, timeout=timeout_seconds)
             for t in pending:
                 t.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
         log.info("job_worker_stopped", worker_id=self._worker_id)
 
     async def _run_loop(self) -> None:
         while self._running:
             try:
                 await self._semaphore.acquire()
+                if not self._running:
+                    self._semaphore.release()
+                    break
 
                 # E15: Filter claim by registered job types. If no handlers registered, do not claim.
                 registered_types = self._registry.registered_types
@@ -314,7 +318,7 @@ class JobWorker:
             log.warning("job_stale_lease_detected", job_id=str(job.id))
 
         except Exception as exc:
-            log.exception("job_unhandled_exception", job_id=str(job.id), error=str(exc))
+            log.error("job_unhandled_exception", job_id=str(job.id), kind=type(exc).__name__)
             async with self._session_factory() as session:
                 async with session.begin():
                     await self._fail_and_reconcile(
@@ -322,7 +326,7 @@ class JobWorker:
                         job_id=job.id,
                         lease_token=lease_token,
                         error_code="unhandled_exception",
-                        error_message=str(exc),
+                        error_message=type(exc).__name__,
                         retry_delay_seconds=calculate_retry_delay(attempt.attempt_no),
                     )
 

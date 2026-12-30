@@ -6,7 +6,7 @@ import {folders,go,lightbox,linkDraft,notify,page,pendingFiles,queueCount,report
 import {cancel,enqueue,retry,transfers} from './uploads'
 const mode=ref<'link'|'search'|'device'>('link')
 const search=ref(''), hits=ref<Models['SearchResult'][]>([]),searched=ref(false)
-const action=ref<Models['DownloadAction']>('auto')
+const action=ref<Models['DownloadAction']>(user.value?.preferences.as_file?'document':'auto')
 const start=ref(0),length=ref(60)
 const working=ref(false),folder=ref<string|null>(null),picker=ref<HTMLInputElement>()
 const key=ref(uuid())
@@ -16,8 +16,10 @@ const options:{label:string,value:Models['DownloadAction']}[]=[
 const supported=computed(()=>sources.value.filter(s=>!s.links_only))
 const bookmarks=computed(()=>sources.value.filter(s=>s.links_only).map(s=>s.name).join(', '))
 const query=ref('')
+const results=computed(()=>supported.value.filter(s=>s.name.toLowerCase().includes(query.value.toLowerCase())))
 watch([linkDraft,action,start,length],()=>{key.value=uuid()})
 watch(page,p=>{if(p==='add')action.value=user.value?.preferences.as_file?'document':'auto'})
+watch(folders,items=>{if(folder.value&&!items.some(f=>f.id===folder.value))folder.value=null})
 watch(pendingFiles,files=>{
   if(files.length){mode.value='device';enqueue(files,folder.value);pendingFiles.value=[]}
 },{immediate:true})
@@ -35,7 +37,7 @@ async function submit(){
   working.value=true
   try{
     const result=await read(api.POST('/api/submit',{body:{text:linkDraft.value.trim(),key:key.value,
-      action:action.value,start:start.value,duration:length.value}}))
+      action:action.value,...(action.value==='video_note'?{start:start.value,duration:length.value}:{start:0,duration:60})}}))
     linkDraft.value='';queueCount.value++
     notify(result.deferred?'Загрузка отложена до окончания обслуживания':'Принято. Результат придёт в Telegram')
     go('queue')
@@ -107,10 +109,12 @@ async function openUpload(asset:string){
       <h2>Источники</h2>
       <div class="search"><Search/><input type="search" placeholder="Найти сайт" v-model.trim="query" aria-label="Сайт"></div>
       <div class="source-tags">
-        <span v-for="s in supported.filter(s=>s.name.toLowerCase().includes(query.toLowerCase()))" :key="s.key" :class="{paused:s.paused_until}">{{s.name}}{{s.paused_until?' · пауза':''}}</span>
+        <span v-for="s in results" :key="s.key" :class="{paused:s.paused_until}">{{s.name}}{{s.paused_until?' · пауза':''}}</span>
       </div>
+      <small v-if="query&&!results.length" role="status">Совпадений нет. Попробуйте другое название.</small>
       <small>Для других сайтов можно использовать прямые ссылки на публичные файлы и страницы с открытыми медиа.</small>
-      <small v-if="bookmarks">{{bookmarks}} — закладки с переходом к оригиналу.</small>
+      <small v-if="supported.some(s=>s.key==='yandex_music')">Яндекс Музыка — по ссылке на трек ищем полную запись с лицензией CC0 в Openverse и Internet Archive.</small>
+      <small v-if="bookmarks">{{bookmarks}} — музыкальные закладки.</small>
     </aside>
   </div>
 </template>

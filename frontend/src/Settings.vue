@@ -11,7 +11,7 @@ const themes=[{mode:'system',label:'Система',icon:SunMoon},{mode:'light',
 const options:{key:'as_file'|'auto_circle'|'autoplay'|'keep_links',name:string,help:string}[]=[
   {key:'as_file',name:'Отправлять как файл',help:'Сохранять обычные загрузки в чате как документы.'},
   {key:'auto_circle',name:'Автокружочки',help:'Преобразовывать видео, присланное в личный чат, в кружочек до минуты.'},
-  {key:'keep_links',name:'Оставлять ссылки в чате',help:'Если отключить, бот попробует удалить сообщение после приёма ссылки.'},
+  {key:'keep_links',name:'Оставлять ссылки в чате',help:'Если отключить, бот удалит отдельную ссылку в личном чате после отправки файла.'},
   {key:'autoplay',name:'Автовоспроизведение',help:'Запускать видео при открытии в медиатеке.'},
 ]
 const pinStep=ref(false)

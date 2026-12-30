@@ -6,9 +6,14 @@ import {go,notify,report,revision,run,sharedEdit,sheet} from './state'
 import Modal from './Modal.vue'
 const shares=ref<Models['Share'][]>([])
 const selected=ref<Models['Share']>()
-const loading=ref(true)
+const loading=ref(true),error=ref('')
 const expired=(s:Models['Share'])=>new Date(s.expires_at).getTime()<Date.now()||!!(s.max_views&&s.views>=s.max_views)
-async function load(){try{shares.value=await read(api.GET('/api/shares'))}catch(e){report(e)}finally{loading.value=false}}
+async function load(){
+  loading.value=true;error.value=''
+  try{shares.value=await read(api.GET('/api/shares'))}
+  catch(e){error.value=e instanceof Error?e.message:'Ошибка загрузки';report(e)}
+  finally{loading.value=false}
+}
 async function revoke(key:string){
   await read(api.DELETE('/api/shares/{key}',{params:{path:{key}}}))
   selected.value=undefined;notify('Доступ отозван');await load()
@@ -17,7 +22,9 @@ watch(revision,load)
 onMounted(load)
 </script>
 <template>
-  <div v-if="!loading&&!shares.length" class="empty"><Link2/><h2>Поделитесь файлами</h2><p>Выберите файлы в медиатеке и нажмите «Поделиться». Здесь можно ограничить срок и отозвать доступ.</p><button class="primary" @click="go('library')">В медиатеку</button></div>
+  <div v-if="error" class="alert" role="alert">{{error}} <button class="text-link" @click="load">Повторить</button></div>
+  <small v-else-if="loading" role="status">Загружаем ссылки…</small>
+  <div v-else-if="!shares.length" class="empty"><Link2/><h2>Поделитесь файлами</h2><p>Выберите файлы в медиатеке и нажмите «Поделиться». Здесь можно ограничить срок и отозвать доступ.</p><button class="primary" @click="go('library')">В медиатеку</button></div>
   <div class="stack">
     <article class="panel share-line" v-for="s in shares" :key="s.id">
       <LockKeyhole v-if="s.protected"/><Link2 v-else/>

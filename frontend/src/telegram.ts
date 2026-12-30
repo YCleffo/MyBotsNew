@@ -31,8 +31,9 @@ export async function connectTelegram() {
     })
   }
   telegram=window.Telegram?.WebApp
-  telegram?.ready()
-  telegram?.expand()
+  if(!telegram?.initData)throw new Error('Нет данных запуска Telegram. Откройте приложение из меню бота.')
+  telegram.ready()
+  telegram.expand()
 }
 export function haptic(kind?:'success'|'error') {
   if (!telegram?.isVersionAtLeast('6.1')) return

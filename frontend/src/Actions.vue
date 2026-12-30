@@ -27,7 +27,7 @@ const title=computed(()=>{
     addToPlaylist:'В плейлист',newFolder:'Новая папка',newPlaylist:'Новый плейлист',
     share:sharedEdit.value?'Изменить ссылку':'Поделиться',circle:'Видеокружок',viewInfo:'О файле',
     move:'Переместить',moveList:'Куда переместить',hide:'Сейф',listCover:'Обложка плейлиста',
-    collection:editingList.value?.title||'Подборка',description:'Описание',send:'Отправить',
+    collection:editingList.value?.title||'Подборка',description:'Описание',
     confirmDeleteList:editingList.value?.kind==='folder'?'Удалить папку?':'Удалить плейлист?',
   }
   return sheet.value?labels[sheet.value]||'MyBots':'MyBots'
@@ -86,12 +86,13 @@ async function archive(){
 }
 function share(){sharedEdit.value=undefined;sheet.value='share'}
 function renameList(){editing.value=true;sheet.value='rename'}
-function openAlbum(){
+async function openAlbum(){
   const id=first.value?.album
   if(!id)return
-  const album=visibleFiles.value.filter(f=>f.album===id)
-  if(album.length<2){notify('Откройте альбом из медиатеки');return}
-  selected.value=album.slice(0,100)
+  const album=await read(api.POST('/api/library',{body:{album:id,limit:100,view:'all',sort:'new',offset:0,q:'',source:'',favorite:false}}))
+  if(album.more){notify('В альбоме больше 100 файлов. Выберите часть вручную.','error');return}
+  if(!album.items.length)return
+  selected.value=album.items
   sheet.value='actions'
 }
 function showDuplicates(){
@@ -125,14 +126,14 @@ function showDuplicates(){
         </div>
         <div class="menu-block">
           <button class="row" @click="run(()=>sendFiles('document'))"><FileDown/> Отправить как файл</button>
-          <button v-if="single&&first.kind==='video'" class="row" @click="run(()=>sendFiles('audio'))"><AudioLines/> Аудиодорожка в чат</button>
+          <button v-if="single&&first.kind==='video'&&first.audio" class="row" @click="run(()=>sendFiles('audio'))"><AudioLines/> Аудиодорожка в чат</button>
           <button v-if="selected.every(f=>['video','audio'].includes(f.kind))" class="row" @click="sheet='addToPlaylist'"><ListMusic/> Добавить в плейлист</button>
           <button v-if="playlist" class="row" @click="run(removeFromPlaylist)"><ArrowUpFromLine/> Убрать из плейлиста</button>
           <button v-if="single&&['image','video'].includes(first.kind)&&playlists.length" class="row" @click="sheet='listCover'"><Image/> Обложка плейлиста</button>
           <button class="row" @click="sheet='move'"><FolderInput/> Переместить в папку</button>
           <button v-if="single" class="row" @click="sheet='rename'"><Pencil/> Переименовать</button>
           <button class="row" @click="sheet='tags'"><Tag/> Изменить теги</button>
-          <button v-if="single&&first.album&&visibleFiles.filter(f=>f.album===first.album).length>1" class="row" @click="openAlbum"><Check/> Выбрать альбом</button>
+          <button v-if="single&&first.album&&visibleFiles.filter(f=>f.album===first.album).length>1" class="row" @click="run(openAlbum)"><Check/> Выбрать альбом</button>
           <button class="row" @click="sheet='hide'"><LockKeyhole/> В сейф</button>
           <button class="row danger" @click="sheet='trash'"><Trash2/> В корзину</button>
         </div>
@@ -158,7 +159,7 @@ function showDuplicates(){
         <label>Длина, сек<input type="number" v-model.number="duration" min="1" max="60"></label>
       </div>
       <small>{{ time(start) }} – {{ time(Math.min(total,start+duration)) }} · квадрат по центру кадра</small>
-      <button class="primary" :disabled="busy || duration<1 || duration>60 || start<0 || start>=total" @click="run(()=>sendFiles('video_note',start,duration))"><Send/> Отправить кружочек</button>
+      <button class="primary" :disabled="busy || duration<1 || duration>60 || !Number.isInteger(start) || !Number.isInteger(duration) || start<0 || start>=total" @click="run(()=>sendFiles('video_note',start,duration))"><Send/> Отправить кружочек</button>
     </div>
     <div v-else-if="sheet==='collection'&&editingList" class="menu-block">
       <button class="row" @click="renameList"><Pencil/> Переименовать</button>
