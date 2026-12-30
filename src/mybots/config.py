@@ -99,6 +99,9 @@ class JobsSettings(_Settings):
     per_user_concurrency: int = Field(default=2, ge=1, le=32)
     telegram_concurrency: int = Field(default=5, ge=1, le=64)
     network_concurrency: int = Field(default=4, ge=1, le=64)
+    resolve_concurrency: int = Field(default=2, ge=1, le=16)
+    command_concurrency: int = Field(default=2, ge=1, le=8)
+    adaptive_concurrency: bool = True
     io_concurrency: int = Field(default=4, ge=1, le=64)
     cpu_concurrency: int = Field(default=2, ge=1, le=32)
     gpu_concurrency: int = Field(default=1, ge=1, le=16)

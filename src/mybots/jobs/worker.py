@@ -27,6 +27,7 @@ from mybots.jobs.retry import calculate_retry_delay
 
 if TYPE_CHECKING:
     from mybots.jobs.handlers import JobHandlerRegistry
+    from mybots.jobs.pressure import LoadLimits
     from mybots.jobs.repository import JobRepository
     from mybots.jobs.terminal import JobTerminalObserver
 
@@ -49,6 +50,9 @@ class JobWorker:
         per_user_concurrency: int = 2,
         resource_classes: list[JobResourceClass] | None = None,
         terminal_observer: JobTerminalObserver | None = None,
+        queue_name: str | None = None,
+        job_types: frozenset[str] | None = None,
+        load_limits: LoadLimits | None = None,
     ) -> None:
         self._session_factory = session_factory
         self._repo = repository
@@ -61,6 +65,9 @@ class JobWorker:
         self._per_user_concurrency = per_user_concurrency
         self._resource_classes = resource_classes
         self._terminal_observer = terminal_observer
+        self._queue_name = queue_name
+        self._types = job_types
+        self._limits = load_limits
 
         self._running = False
         self._main_task: asyncio.Task[None] | None = None
@@ -149,8 +156,20 @@ class JobWorker:
                     self._semaphore.release()
                     break
 
-                # E15: Filter claim by registered job types. If no handlers registered, do not claim.
+                if self._limits and len(self._active_tasks) >= self._limits.limit(
+                    self._max_concurrency
+                ):
+                    self._semaphore.release()
+                    await asyncio.wait(
+                        self._active_tasks,
+                        timeout=self._poll_interval,
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    continue
+
                 registered_types = self._registry.registered_types
+                if self._types is not None:
+                    registered_types = registered_types.intersection(self._types)
                 if not registered_types:
                     self._semaphore.release()
                     await asyncio.sleep(self._poll_interval)
@@ -167,6 +186,7 @@ class JobWorker:
                                 lease_seconds=self._lease_seconds,
                                 allowed_job_types=registered_types,
                                 resource_classes=self._resource_classes,
+                                queue_name=self._queue_name,
                                 per_user_concurrency=self._per_user_concurrency,
                             )
                     self._last_database_tick = time.monotonic()

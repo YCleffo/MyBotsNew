@@ -5,7 +5,6 @@ from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from mybots.db.models.jobs import JobRow
 from mybots.db.repositories.delivery import DeliveryRepositoryImpl
 from mybots.delivery.models import Delivery
 from mybots.jobs.models import JobResourceClass
@@ -63,7 +62,7 @@ class DeliveryService:
         await self.repository.set_planned(
             session,
             delivery_id,
-            "document" if as_document else "media_group" if len(items) > 1 else single_kind,
+            "media_group" if len(items) > 1 else "document" if as_document else single_kind,
         )
         await self.repository.set_queued(session, delivery_id, job.id)
 
@@ -123,6 +122,8 @@ class DeliveryService:
         text: str,
         reply_markup: Mapping[str, object] | None = None,
         queue_name: str | None = None,
+        song_update: int | None = None,
+        guide: str | None = None,
     ) -> None:
         intent = await self.repository.create_intent(
             session,
@@ -133,19 +134,22 @@ class DeliveryService:
             message_thread_id=message_thread_id,
             idempotency_key=key,
         )
-        job, created = await jobs.enqueue(
+        job, _ = await jobs.enqueue(
             session,
             "delivery",
             JobResourceClass.TELEGRAM,
             key,
-            {"delivery_id": str(intent.id), "text": text, "reply_markup": reply_markup},
+            {
+                "delivery_id": str(intent.id),
+                "text": text,
+                "reply_markup": reply_markup,
+                **({"song_update": song_update} if song_update is not None else {}),
+                **({"guide": guide} if guide else {}),
+            },
             owner_user_id=user_id,
             priority=20,
+            queue_name=queue_name or "default",
         )
-        if created and queue_name is not None:
-            row = await session.get(JobRow, job.id)
-            if row is not None:
-                row.queue_name = queue_name
         await self.repository.set_queued(session, intent.id, job.id)
 
     async def create_telegram_intent(

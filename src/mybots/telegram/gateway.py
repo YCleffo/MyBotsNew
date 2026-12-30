@@ -314,7 +314,7 @@ class TelegramGateway:
         parse_mode: str | None = "HTML",
         reply_markup: dict[str, Any] | None = None,
     ) -> Any:
-        extra: dict[str, Any] = {}
+        extra: dict[str, Any] = {"disable_content_type_detection": True}
         if parse_mode:
             extra["parse_mode"] = parse_mode
         if reply_markup:

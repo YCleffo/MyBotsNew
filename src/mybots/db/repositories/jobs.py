@@ -246,6 +246,12 @@ class JobRepositoryImpl:
             .scalar_subquery()
         )
 
+        # A media transfer must not occupy the sender's slot for a short command.
+        if queue_name == "commands":
+            active_for_owner = active_for_owner.where(running.queue_name == "commands")
+        elif queue_name == "default":
+            active_for_owner = active_for_owner.where(running.queue_name != "commands")
+
         busy_key = (
             select(1)
             .where(
@@ -278,8 +284,9 @@ class JobRepositoryImpl:
         query = query.order_by(
             JobRow.priority.asc(), JobRow.available_at.asc(), JobRow.created_at.asc()
         )
-        # Fetch candidate batch with skip locked so other workers can evaluate other candidates concurrently
-        query = query.limit(20).with_for_update(skip_locked=True)
+        # SQL already excludes busy owners and sources. Lock just a few fallback
+        # candidates for advisory-lock races instead of loading twenty job payloads.
+        query = query.limit(4).with_for_update(skip_locked=True)
 
         candidates = (await session.execute(query)).scalars().all()
         if not candidates:
@@ -300,16 +307,18 @@ class JobRepositoryImpl:
                     ):
                         continue
 
-                active_for_user = (
-                    await session.scalar(
-                        select(func.count())
-                        .select_from(JobRow)
-                        .where(JobRow.owner_user_id == candidate.owner_user_id)
-                        .where(JobRow.status == JobStatus.RUNNING.value)
-                        .where(JobRow.lease_until > now)
-                    )
-                    or 0
+                check = (
+                    select(func.count())
+                    .select_from(JobRow)
+                    .where(JobRow.owner_user_id == candidate.owner_user_id)
+                    .where(JobRow.status == JobStatus.RUNNING.value)
+                    .where(JobRow.lease_until > now)
                 )
+                if queue_name == "commands":
+                    check = check.where(JobRow.queue_name == "commands")
+                elif queue_name == "default":
+                    check = check.where(JobRow.queue_name != "commands")
+                active_for_user = await session.scalar(check) or 0
 
                 if active_for_user >= per_user_concurrency:
                     # E16: Saturated owner -> skip to next candidate so other users aren't starved!

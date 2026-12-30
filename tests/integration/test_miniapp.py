@@ -461,6 +461,10 @@ async def test_private_music_link_roundtrip(
         await dispatch(runtime, stranger, "download", failure="music_metadata_unavailable")
         await dispatch(runtime, stranger, "delivery")
         assert sends[-1] == "sendMessage"
+        await message(15, text="/song Silence")
+        await dispatch(runtime, uid, "telegram_cleanup")
+        await dispatch(runtime, uid, "delivery")
+        assert sends[-1] == "sendAudio" and deleted[-1] == 15
         saved = (await client.post("/api/library", json={})).json()["items"][0]
         assert (
             await client.patch("/api/library", json={"op": "trash", "ids": [saved["id"]]})
@@ -468,7 +472,7 @@ async def test_private_music_link_roundtrip(
         await message(14, text=url)
         await dispatch(runtime, uid, "download", failure="music_metadata_unavailable")
         await dispatch(runtime, uid, "delivery")
-        assert sends[-1] == "sendMessage" and await cleanup_count() == 2
+        assert sends[-1] == "sendMessage" and await cleanup_count() == 3
 
 
 @pytest.mark.parametrize("scenario", ["full", "miss", "invalid", "network"])

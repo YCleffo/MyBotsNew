@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -19,12 +20,14 @@ from mybots.db.models.downloads import DownloadRequestRow
 from mybots.db.models.jobs import JobRow
 from mybots.db.models.media import MediaAssetRow
 from mybots.db.models.telegram import TelegramActionTokenRow
+from mybots.media.ffmpeg import FfmpegRunner
 from mybots.storage.transient import release_transient
 from mybots.telegram.models import parse_update
 from tests.e2e import test_telegram_pipeline as telegram
 from tests.e2e.test_channels import Channels, answer, message
 from tests.e2e.test_circles import NoteTelegram
-from tests.integration.test_media_pipeline_e2e import PNG
+from tests.integration.test_media_pipeline_e2e import PNG, create_mp4_fixture
+from tests.test_instagram_unit import FixtureRunner, photo, video
 
 bot_pipeline = telegram.bot_pipeline
 pytestmark = pytest.mark.integration
@@ -63,6 +66,115 @@ async def submitted(app: telegram.BotPipeline, owner: int, body: str) -> UUID:
         )
         assert result is not None
         return result
+
+
+@pytest.mark.parametrize(
+    ("command", "files_default", "documents", "count"),
+    [
+        ("{url}", False, False, 3),
+        ("{url} @file", False, True, 11),
+        ("/file {url}", False, True, 3),
+        ("{url}", True, True, 3),
+        ("{url} @media", True, False, 11),
+    ],
+)
+async def test_instagram_mixed_album_in_private_chat(
+    bot_pipeline: telegram.BotPipelineFactory,
+    tmp_path: Path,
+    command: str,
+    files_default: bool,
+    documents: bool,
+    count: int,
+) -> None:
+    shortcode = uuid4().hex[:12]
+    url = f"https://www.instagram.com/p/{shortcode}/"
+    movie = tmp_path / "clip.mp4"
+    await create_mp4_fixture(movie, "blue")
+    clip = await asyncio.to_thread(movie.read_bytes)
+    info = {
+        "id": shortcode,
+        "_type": "playlist",
+        "description": "Mixed album",
+        "entries": [
+            video(f"{shortcode}-{i}", acodec="none")
+            if i % 2 == 0
+            else photo(f"{shortcode}-{i}", f"image-{i}")
+            for i in range(1, count + 1)
+        ],
+    }
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        is_clip = request.url.path == "/clip.mp4"
+        mime = "video/mp4" if is_clip else "image/png"
+        if count == 11:
+            mime = "application/octet-stream"
+        return httpx.Response(200, headers={"content-type": mime}, content=clip if is_clip else PNG)
+
+    fake = TelegramOnly()
+    app = bot_pipeline(
+        respond, fake, max_upload_bytes=100_000, instagram_runner=FixtureRunner(info, info)
+    )
+    app.handler.ffmpeg = FfmpegRunner()
+    owner = uuid4().int % 10**10 + 10000
+    if count == 11:
+        await message(app, owner, "/bind_inst @a_public")
+        await message(app, owner, "/mirroron inst")
+    if files_default:
+        await message(app, owner, "/file__on")
+    request = await submitted(app, owner, command.format(url=url + "?img_index=2"))
+    await app.download_all(request)
+    for _ in range(count):
+        await app.run_one_asset()
+    delivery_id = await app.queue_delivery(request)
+    await app.send_one()
+    delivery, items, job = await app.delivery_rows(delivery_id)
+    assert delivery.status == "sent" and job.status == "succeeded"
+    assert job.payload["as_document"] is documents
+    assert len(items) == count and all(i.status == "sent" for i in items)
+    groups = [body for name, body in fake.calls if name == "sendMediaGroup"]
+    assert not any(fake.count(m) for m in ("sendDocument", "sendVideo", "sendPhoto"))
+    assert [body.count(b"attach://file") for body in groups] == ([9, 2] if count == 11 else [3])
+    position = 0
+    for body in groups:
+        assert body.count(url.encode()) == 1
+        fields = body.split(b'name="media"\r\n\r\n', 1)[1].split(b"\r\n", 1)[0]
+        entries = json.loads(fields)
+        assert "Источник" in entries[0]["caption"] and all("caption" not in e for e in entries[1:])
+        for part, entry in enumerate(entries):
+            position += 1
+            is_video = position % 2 == 0
+            assert entry["media"] == f"attach://file{part}"
+            assert entry["type"] == ("document" if documents else "video" if is_video else "photo")
+            assert ("duration" in entry) == (is_video and not documents)
+            assert bool(entry.get("disable_content_type_detection")) is documents
+            ext = "mp4" if is_video else "png"
+            assert f'filename="instagram_{position:02d}.{ext}"'.encode() in body
+        if documents:
+            assert body.count(clip) == len(re.findall(rb'filename="instagram_\d+\.mp4"', body))
+    async with app.sessions() as db:
+        saved = await db.scalar(
+            text("SELECT send_as_document_by_default FROM core.user_settings WHERE user_id=:uid"),
+            {"uid": delivery.user_id},
+        )
+        assert saved is files_default
+    if count == 11:
+        async with app.sessions.begin() as db:
+            mirror = (
+                await db.execute(
+                    select(DeliveryRow).where(
+                        DeliveryRow.target_kind == "mirror", DeliveryRow.user_id == delivery.user_id
+                    )
+                )
+            ).scalar_one()
+            copy_job = await db.get_one(JobRow, mirror.job_id)
+            copy_job.queue_name = app.queue
+        # The album actions and the channel copy are independent delivery jobs.
+        await app.send_one()
+        await app.send_one()
+        copies = [json.loads(body) for name, body in fake.calls if name == "copyMessages"]
+        assert len(copies) == 1
+        assert copies[0]["message_ids"] == [item.telegram_message_id for item in items]
+        assert not copies[0].get("remove_caption")
 
 
 async def test_menu_commands_group_and_audio_import(
@@ -311,3 +423,91 @@ async def test_buttons_after_cleanup(
         assert url.encode() in next(body for name, body in fake.calls if name == method)
         assert not any(p.is_file() for p in app.storage.transient_root.rglob("*"))
     assert fake.count("getFile") == 2 and not app.storage.root.exists()
+
+
+async def test_command_queues_and_positions(bot_pipeline: telegram.BotPipelineFactory) -> None:
+    app = bot_pipeline(lambda _: httpx.Response(404), TelegramOnly())
+    a = uuid4().int % 10**10 + 10000
+    rid = await submitted(app, a, "https://media.example/one.png")
+    second = await submitted(app, a + 1, "https://media.example/two.png")
+    uid = await message(app, a + 1, "/queue")
+    reply = await answer(app, uid)
+    assert "место №" in reply and str(second)[-8:] in reply and str(rid)[-8:] not in reply
+    update_id = uuid4().int % 10**12
+    await app.ingress.accept(
+        parse_update(
+            {
+                "update_id": update_id,
+                "message": {
+                    "message_id": 1,
+                    "from": {"id": a, "is_bot": False, "first_name": "test"},
+                    "chat": {"id": a, "type": "private"},
+                    "text": "/queue",
+                },
+            }
+        )
+    )
+    async with app.sessions() as db:
+        for key in (f"telegram_update:default:{update_id}", f"telegram_response:default:{uid}"):
+            assert (
+                await db.scalar(select(JobRow.queue_name).where(JobRow.idempotency_key == key))
+                == "commands"
+            )
+
+
+@pytest.mark.parametrize(
+    "body,method",
+    [
+        ("/guide", "sendDocument"),
+        ("/guide_md", "sendDocument"),
+        ("/song Mango Mister Lambo", "sendMessage"),
+        ("/song ## Mango\nMister Lambo. Альбом Mango", "sendAudio"),
+    ],
+)
+async def test_guides_and_song_results(
+    bot_pipeline: telegram.BotPipelineFactory,
+    body: str,
+    method: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from mybots.sources.songs import SongCatalog, Track
+
+    async def results(self: SongCatalog, query: str) -> list[Track]:
+        assert query == "mango mr lambo"
+        return [Track("Mango", "Mr Lambo", "Deezer", "https://www.deezer.com/track/1130842062")]
+
+    monkeypatch.setattr(SongCatalog, "search", results)
+    fake = TelegramOnly()
+    app = bot_pipeline(lambda _: httpx.Response(404), fake)
+    owner = uuid4().int % 10**10 + 10000
+    uid = uuid4().int % 10**12
+    sender = {"id": owner, "is_bot": False, "first_name": "Anon"}
+    chat = {"id": owner, "type": "private"}
+    incoming: dict[str, object] = {"message_id": 2, "from": sender, "chat": chat, "text": body}
+    if method == "sendAudio":
+        incoming["reply_to_message"] = {
+            "message_id": 1,
+            "chat": chat,
+            "from": sender,
+            "audio": {"file_id": "personal_id"},
+        }
+    await app.router.handle(parse_update({"update_id": uid, "message": incoming}))
+    async with app.sessions.begin() as session:
+        job = await session.scalar(
+            select(JobRow).where(JobRow.idempotency_key == f"telegram_response:default:{uid}")
+        )
+        assert job
+        assert job.queue_name == ("songs" if body.startswith("/song") else "default")
+        job.queue_name = app.queue
+    await app.send_one()
+    assert fake.count(method) == 1
+    outgoing = next(b for m, b in fake.calls if m == method)
+    if method == "sendDocument":
+        assert (b"MyBots.md" if body.endswith("_md") else b"MyBots.txt") in outgoing
+        assert b"/song" in outgoing and b"/mirroron" in outgoing
+    else:
+        data = json.loads(outgoing)
+        caption = data.get("text") or data["caption"]
+        assert "Источник" in caption and "deezer.com/track/1130842062" in caption
+        if method == "sendAudio":
+            assert data["audio"] == "personal_id"

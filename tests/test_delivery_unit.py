@@ -59,6 +59,31 @@ def test_delivery_planner_chunks_and_preserves_mixed_order() -> None:
     ]
 
 
+@pytest.mark.parametrize("kind", ["image", "document"])
+@pytest.mark.parametrize(
+    ("count", "sizes"), [(2, [2]), (10, [10]), (11, [9, 2]), (20, [10, 10]), (21, [10, 9, 2])]
+)
+def test_albums_have_no_stray_final_slide(kind: str, count: int, sizes: list[int]) -> None:
+    assets = [asset(i, kind) for i in range(1, count + 1)]
+    plan = TelegramDeliveryPlanner().plan(assets[::-1])
+    assert [len(b.assets) for b in plan.batches] == sizes
+    assert all(b.method == "media_group" for b in plan.batches)
+    assert [a for b in plan.batches for a in b.assets] == assets
+
+
+def test_documents_never_share_an_album_with_previews() -> None:
+    assets = [
+        asset(1),
+        asset(2, "video", "video/mp4"),
+        asset(3, "document"),
+        asset(4, "document"),
+        asset(5),
+    ]
+    plan = TelegramDeliveryPlanner().plan(assets)
+    assert [[a.position for a in b.assets] for b in plan.batches] == [[1, 2], [3, 4], [5]]
+    assert [b.method for b in plan.batches] == ["media_group", "media_group", "photo"]
+
+
 def test_source_on_every_long_text_chunk_is_escaped_only_once() -> None:
     link = SourceLink("https://example.org/?x=1&y=2", "News & more")
     messages = list(link.messages("x" * 3499 + "&<tag>"))

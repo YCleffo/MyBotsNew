@@ -14,6 +14,8 @@ class ParsedCommand:
     action: DownloadAction | None = None
 
 
+FAST_COMMANDS = frozenset({"/start", "/help", "/me", "/history", "/status", "/sources", "/cancel"})
+
 _ACTIONS = {
     "/image": DownloadAction.IMAGE,
     "/video": DownloadAction.VIDEO,
@@ -46,6 +48,7 @@ _TAGS = {
     **dict.fromkeys(("@img", "@image", "@photo", "@pic"), DownloadAction.IMAGE),
     **dict.fromkeys(("@audio", "@mp3", "@music"), DownloadAction.AUDIO),
     "@file": DownloadAction.DOCUMENT,
+    "@media": DownloadAction.AUTO,
 }
 
 
@@ -66,6 +69,9 @@ MENU = {
     "settings": "Мои настройки",
     "browser": "Одноразовый вход в браузере",
     "help": "Команды и примеры",
+    "guide": "Руководство для телефона в TXT",
+    "guide_md": "Руководство в Markdown",
+    "song": "Поиск трека по названию и исполнителю",
     "sources": "Доступные источники",
     "search": "Найти видео на YouTube",
     "gallery": "Мои файлы и поиск по ним",
@@ -85,7 +91,7 @@ MENU = {
     "file__off": "Выключить отправку файлами",
     "history": "Мои последние загрузки",
     "me": "Мой ID для настройки доступа",
-    "queue": "Активные загрузки",
+    "queue": "Загрузки и место в очереди",
     "cancel": "Отменить загрузку",
     "mirrors": "Мои каналы",
     "bind": "Привязать канал к источнику",
@@ -136,19 +142,24 @@ _LIBRARY_HELP = (
 
 _DOWNLOAD_HELP = (
     "<code>/search северное сияние</code> — найти видео на YouTube\n\n"
+    "<code>/song Mango Mister Lambo</code> — поиск трека. Можно ответить на своё аудио.\n"
+    "/guide — инструкция TXT · /guide_md — Markdown\n\n"
     "<b>Выбрать результат</b>\n"
     "/video · /audio · /image · /cover · /all — команда и ссылка\n"
-    "После ссылки можно написать @video, @img, @audio или @file.\n"
-    "/file — разово отправить файлом\n/fileon · /fileoff — запомнить режим для обычных ссылок\n"
+    "После ссылки можно написать @video, @img или @audio.\n"
+    "Карусели Instagram — фото и видео вместе, до 10 слайдов в альбоме.\n"
+    "Добавьте @file после ссылки или /file перед ней, чтобы получить альбом файлов.\n"
+    "@media после ссылки — разово получить обычный альбом.\n"
+    "/fileon · /fileoff — включить или выключить режим файлов\n"
     "Также работают /file__on и /file__off.\n\n"
     "<b>Кружочки</b>\n"
     "Пришлите видео с подписью /circle, ответьте на него или выберите кнопку под загрузкой.\n"
     "<code>/circle 0:15 20</code> — взять 20 секунд с отметки 0:15. Можно дописать ссылку. Максимум 60 секунд.\n\n"
     "<b>Каналы</b>\n"
     "<code>/bind yt @channel</code> — привязать YouTube. Для закрытого канала ответьте на пересланный пост командой /bind yt.\n"
-    "/bind_yt · /bind_inst · /bind_th · /bind_vk · /bind_sp · /bind_ym · /bind_sc\n"
+    "/bind_yt · /bind_inst · /bind_th · /bind_vk · /bind_tt · /bind_sp · /bind_ym · /bind_sc\n"
     "/mirrors · /mirroron yt · /mirroroff yt · /unbind yt\n\n"
-    "/history — история · /queue — очередь · /cancel — отмена одной задачи. Если их несколько, выберите номер в /queue."
+    "/history — история · /queue — место в очереди · /cancel — отмена одной задачи. Если их несколько, выберите номер в /queue."
 )
 
 

@@ -59,6 +59,7 @@ class JobService:
         depends_on_job_ids: Sequence[UUID] | None = None,
         concurrency_key: str | None = None,
         dedupe_key: str | None = None,
+        queue_name: str = "default",
     ) -> tuple[Job, bool]:
         """Enqueue a job with bounded JSON payload and database idempotency.
 
@@ -79,6 +80,7 @@ class JobService:
         job = Job(
             id=new_id(),
             type=job_type,
+            queue_name=queue_name,
             resource_class=resource_class,
             status=JobStatus.PENDING,
             idempotency_key=idempotency_key,

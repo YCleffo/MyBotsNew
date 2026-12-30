@@ -60,6 +60,7 @@ _EXT = {
     "image/gif": ".gif",
     "image/avif": ".avif",
     "video/mp4": ".mp4",
+    "video/quicktime": ".mov",
     "video/webm": ".webm",
     "audio/mpeg": ".mp3",
     "audio/mp4": ".m4a",

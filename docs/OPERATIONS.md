@@ -173,3 +173,16 @@ pg_restore -U mybots_app -d mybots -v /backup/mybots_20261010_120000.dump
 The application outputs structured JSON logs. Current diagnostic events include `runtime_ready`, `job_worker_started`, `job_succeeded`, `job_retryable_error`, and `callback_answer_failed`. They carry opaque IDs and status fields; profile selection is also visible through persisted `sources.auth_profiles` health metadata.
 
 Sensitive values are handled by the structured log redactor. Operators should still avoid passing secret material in custom log fields or exception text.
+
+## Очереди Telegram
+
+Разбор ссылок и получение файлов используют разные обработчики в PostgreSQL. Задания `download` разбирают публикации, `asset_acquisition` получают файлы. Обе стадии читают уже существующие задания из `default`. Для коротких команд и их текстовых ответов выделена очередь `commands`. Её лимит на пользователя независим от текущей передачи файла. Поиск трека обслуживает один обработчик очереди `songs`. Кэш хранит до 128 текстовых результатов в памяти процесса.
+
+- `JOBS_RESOLVE_CONCURRENCY` задаёт число одновременных разборов, по умолчанию 2.
+- `JOBS_NETWORK_CONCURRENCY` ограничивает параллельные получения файлов, по умолчанию 4. Для небольшого VPS начните с 2.
+- `JOBS_COMMAND_CONCURRENCY` по умолчанию 2 для обработки команд и 2 для их ответов.
+- `JOBS_ADAPTIVE_CONCURRENCY=true` включает проверку каждые две секунды при выдаче работы. В Linux учитываются квоты CPU и рабочая память cgroup v2. При отсутствии лимитов используются нагрузка хоста и доступная память.
+- При загрузке CPU от 92% или памяти от 80% приём новых задач разбора, скачивания, обычного ввода, CPU и GPU ограничивается половиной слотов с округлением вверх. При памяти от 90% остаётся один слот на обработчик. Запущенные задачи продолжаются. Полный лимит возвращается после трёх замеров ниже 78% CPU и 73% памяти. Переходы записываются как `worker_pressure`.
+- `/queue` показывает порядковый номер активной заявки по времени приёма. Заявки, отложенные на время обслуживания, исключаются. Место не предсказывает время готовности, поскольку объём файлов, лимиты источников и повторные попытки различаются.
+
+После обновления дождитесь готовности всех обработчиков в `python -m mybots.diagnostics`. Для повторной выдачи документации проверьте `/guide` и `/guide_md`. Обе версии поставляются внутри пакета mybots.telegram.

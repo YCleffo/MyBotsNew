@@ -237,9 +237,12 @@ class DownloadJobHandler:
             context.raise_if_cancelled()
             final_path = self.storage.resolve_path(storage_key)
             temporary: Path | None = None
+            convert = (
+                kind in {"video", "audio"} and spec.metadata.get("preserve_original") is not True
+            )
             if final_path.is_file():
                 inspection = await self._inspect(final_path, kind, None)
-                if self.ffmpeg is not None and kind in {"video", "audio"}:
+                if self.ffmpeg is not None and convert:
                     converted = await prepare_apple_media(
                         final_path,
                         kind,
@@ -283,7 +286,7 @@ class DownloadJobHandler:
                         self.storage.stage_async_stream(cancellable_chunks())
                     )
                 inspection = await self._inspect(temporary, kind, response.content_type)
-                if self.ffmpeg is not None and kind in {"video", "audio"}:
+                if self.ffmpeg is not None and convert:
                     converted = await prepare_apple_media(
                         temporary,
                         kind,
@@ -403,6 +406,7 @@ class DownloadJobHandler:
                     normalized_url,
                     {"video_note": "video", "document": "auto"}.get(action, action),
                     allow_operator_auth=allow_operator_auth,
+                    as_document=action == DownloadAction.DOCUMENT.value,
                 )
             )
         except Exception as exc:

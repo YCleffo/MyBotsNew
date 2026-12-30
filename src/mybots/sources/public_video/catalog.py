@@ -143,11 +143,14 @@ def parse_url(url: str) -> Target:
             return Target(key, f"https://{host}{path}/", path.rsplit("/", 1)[1], short=True)
         raise ValueError("Invalid share link")
     if key == "vk":
-        path = "/" + query["z"][0].split("/")[0] if "z" in query else path
+        if path == "/video_ext.php" and "oid" in query and "id" in query:
+            path = f"/video{query['oid'][0]}_{query['id'][0]}"
+        elif "z" in query:
+            path = "/" + query["z"][0].lstrip("/").split("/")[0]
         if m := re.fullmatch(r"/(video|clip)(-?\d{1,15}_\d{1,15})", path, re.ASCII):
             return Target(key, f"https://vk.com/{m[1]}{m[2]}", m[2])
     elif key == "tiktok":
-        if m := re.fullmatch(r"/(@[A-Za-z0-9_.-]{1,64}|share)/video/([0-9]{5,25})", path):
+        if m := re.fullmatch(r"/(@[A-Za-z0-9_.-]{1,128}|share)/video/([0-9]{5,25})", path):
             return Target(key, f"https://www.tiktok.com{path}", m[2])
     elif key == "twitter":
         if m := re.fullmatch(

@@ -13,16 +13,20 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from mybots.core.errors import PermanentJobError, RetryableJobError
 from mybots.db.models.delivery import DeliveryItemRow
 from mybots.db.models.media import MediaAssetRow, MediaItemRow
+from mybots.db.models.telegram import TelegramUpdateRow
 from mybots.db.repositories.delivery import DeliveryRepositoryImpl
 from mybots.delivery.models import Delivery, DeliveryTargetKind
 from mybots.delivery.service import DeliveryService
 from mybots.jobs.models import JobExecutionContext, JobResult
 from mybots.jobs.service import JobService
 from mybots.media.video_note import VideoNoteEncoder, VideoNoteError
+from mybots.sources.songs import SongCatalog, song_answer, song_query
+from mybots.storage.http import SafeHttpClient
 from mybots.storage.service import StorageService
 from mybots.storage.transient import release_transient
 from mybots.telegram.attribution import asset_links, failure_text
 from mybots.telegram.channels import enqueue_copies, index_links, still_bound
+from mybots.telegram.commands import parse_command
 from mybots.telegram.delivery import (
     TelegramDeliveryAsset,
     TelegramDeliveryPlanner,
@@ -30,23 +34,38 @@ from mybots.telegram.delivery import (
 )
 from mybots.telegram.errors import TelegramApiError, TelegramTransportError
 from mybots.telegram.gateway import TelegramGateway
+from mybots.telegram.models import parse_update
 from mybots.telegram.notes import NoteRenderer
+from mybots.telegram.song import own_audio
+from mybots.workspace.assets import display_name
 from mybots.workspace.failures import FAILURE_MESSAGES
 from mybots.workspace.library import index_delivery
 
 
 def _delivery_mime_type(asset: MediaAssetRow) -> str | None:
-    # Older converted files lost their MIME type at the second ffprobe pass.
-    if not asset.mime_type:
+    if asset.media_kind == "image" and asset.container in {"jpeg", "png", "webp"}:
+        return f"image/{asset.container}"
+    # CDNs may only report binary data. Older converted files lost the type at ffprobe.
+    if not asset.mime_type or asset.mime_type == "application/octet-stream":
         if (
             asset.media_kind == "video"
             and asset.container in {"mov", "mp4"}
-            and asset.video_codec == "h264"
+            and (asset.video_codec == "h264" or asset.variant_key == "instagram_video_file")
         ):
             return "video/mp4"
         if asset.media_kind == "audio" and asset.container == "mp3" and asset.audio_codec == "mp3":
             return "audio/mpeg"
     return asset.mime_type
+
+
+def _upload_filename(asset: MediaAssetRow, position: int) -> str:
+    # Instagram slides share the same extensionless basename in separate directories.
+    if asset.variant_key.startswith("instagram_"):
+        return display_name(
+            f"instagram_{position:02d}", asset.variant_key, _delivery_mime_type(asset)
+        )
+    name = Path(asset.storage_key).name
+    return asset.filename if name == "original" else name
 
 
 def _video_fields(asset: MediaAssetRow) -> dict[str, int]:
@@ -92,8 +111,10 @@ class DeliveryJobHandler:
         jobs: JobService,
         *,
         encoder: VideoNoteEncoder | None = None,
+        catalog: SongCatalog | None = None,
     ) -> None:
         self.jobs = jobs
+        self.catalog = catalog or SongCatalog(SafeHttpClient())
         self.notes = NoteRenderer(sessions, storage, gateway, encoder or VideoNoteEncoder())
         self.deliveries = DeliveryService(repository)
         self.sessions, self.repository, self.gateway, self.storage, self.planner = (
@@ -174,13 +195,13 @@ class DeliveryJobHandler:
                 index,
                 "document" if payload.get("as_document") else asset.media_kind,
                 _delivery_mime_type(asset),
-                asset.filename,
+                _upload_filename(asset, di.position),
                 asset.size_bytes,
                 (asset.duration_ms // 1000) if asset.duration_ms else None,
                 item.title,
                 item.author_name,
             )
-            for index, (_di, asset, item) in enumerate(pending, 1)
+            for index, (di, asset, item) in enumerate(pending, 1)
         ]
         try:
             plan = self.planner.plan(plan_assets)
@@ -208,12 +229,15 @@ class DeliveryJobHandler:
                         seen: set[str] = set()
                         media: list[dict[str, object]] = []
                         for i, (di, asset, _item) in enumerate(selected):
+                            kind = batch.assets[i].media_kind
                             entry: dict[str, object] = {
-                                "type": "photo" if asset.media_kind == "image" else "video",
+                                "type": "photo" if kind == "image" else kind,
                                 "media": f"attach://file{i}",
                             }
-                            if asset.media_kind == "video":
+                            if kind == "video":
                                 entry.update(_video_fields(asset))
+                            elif kind == "document":
+                                entry["disable_content_type_detection"] = True
                             if di.caption and di.caption not in seen:
                                 entry.update(caption=di.caption, parse_mode="HTML")
                                 seen.add(di.caption)
@@ -222,10 +246,7 @@ class DeliveryJobHandler:
                             chat_id,
                             media,
                             paths,
-                            filenames=[
-                                a.filename if p.name == "original" else p.name
-                                for a, p in zip(batch.assets, paths, strict=True)
-                            ],
+                            filenames=[a.filename for a in batch.assets],
                             reply_to_message_id=reply,
                             message_thread_id=delivery.message_thread_id,
                         )
@@ -233,11 +254,10 @@ class DeliveryJobHandler:
                         di, asset, media_item = selected[0]
                         kwargs: dict[str, object] = {
                             "caption": di.caption,
+                            "filename": batch.assets[0].filename,
                             "reply_to_message_id": reply,
                             "message_thread_id": delivery.message_thread_id,
                         }
-                        if paths[0].name == "original":
-                            kwargs["filename"] = batch.assets[0].filename
                         if reply_markup is not None:
                             kwargs["reply_markup"] = reply_markup
                         if batch.method == "video":
@@ -322,6 +342,36 @@ class DeliveryJobHandler:
         # Encode and check channel permissions before persisting the send boundary.
         path: Path | None = None
         note_url: str | None = None
+        guide = payload.get("guide")
+        audio: str | None = None
+        if isinstance(update_id := payload.get("song_update"), int):
+            async with self.sessions() as db:
+                update = await db.get_one(TelegramUpdateRow, update_id)
+                msg = parse_update(update.raw_payload).message
+            if (
+                not msg
+                or not msg.from_user
+                or msg.from_user.id != chat_id
+                or msg.chat.id != chat_id
+                or msg.chat.type != "private"
+                or not (cmd := parse_command(msg.text or ""))
+                or cmd.name != "/song"
+            ):
+                raise PermanentJobError("Invalid song request", "delivery_disabled")
+            query = song_query(cmd.argument)
+            matches = await self.catalog.search(query)
+            text = song_answer(query, matches)
+            supplied = own_audio(msg.raw or {}, chat_id)
+            if supplied and matches and matches[0].rank(set(query.split())) == 100:
+                audio = supplied
+                text = matches[0].caption
+            elif matches:
+                text += "\n\nЧтобы получить своё аудио с источником, ответьте на него командой /song с названием и исполнителем."
+        manual: Path | None = None
+        if guide in ("md", "txt"):
+            manual = Path(__file__).parents[1] / "telegram" / f"MyBots.{guide}"
+            if not manual.is_file():
+                raise PermanentJobError("Guide missing", "asset_file_missing")
         ids: list[int] = []
         sender = 0
         async with AsyncExitStack() as stack:
@@ -384,6 +434,12 @@ class DeliveryJobHandler:
                     for result in copies:
                         self._message_id(result)
                     response = copies[0]
+                elif manual is not None:
+                    response = await self.gateway.send_document(chat_id, manual, caption=text)
+                elif audio:
+                    response = await self.gateway.send_audio_by_file_id(
+                        chat_id, audio, caption=text
+                    )
                 elif path is not None:
                     response = await self.gateway.send_video_note(
                         chat_id,

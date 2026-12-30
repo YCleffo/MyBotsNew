@@ -31,6 +31,7 @@ from mybots.downloads.handler import AssetAcquisitionJobHandler, DownloadJobHand
 from mybots.downloads.service import DownloadRequestService
 from mybots.jobs.handlers import JobHandlerRegistry
 from mybots.jobs.models import JobResourceClass
+from mybots.jobs.pressure import LoadLimits
 from mybots.jobs.scheduler import JobScheduler
 from mybots.jobs.service import JobService
 from mybots.jobs.terminal import JobTerminalReconciler
@@ -66,6 +67,7 @@ from mybots.sources.public_video import (
     PublicVideoResolver,
 )
 from mybots.sources.registry import SourceRegistry
+from mybots.sources.songs import SongCatalog
 from mybots.sources.youtube.adapter import YouTubeAdapter
 from mybots.sources.youtube.classifier import classify_youtube_error
 from mybots.storage.http import SafeHttpClient
@@ -365,6 +367,7 @@ class Runtime:
                             max_upload_bytes=settings.telegram.max_upload_bytes
                         ),
                         job_service,
+                        catalog=SongCatalog(safe_http_client),
                         encoder=VideoNoteEncoder(
                             settings.media.ffmpeg_bin, settings.media.ffprobe_bin, video=video
                         ),
@@ -400,73 +403,78 @@ class Runtime:
             await job_scheduler.start()
             stack.push_async_callback(job_scheduler.stop)
 
-            telegram_worker = JobWorker(
-                session_factory=session_factory,
-                repository=job_repo,
-                handler_registry=job_handler_registry,
-                worker_id=f"{settings.jobs.worker_id}-telegram",
-                max_concurrency=settings.jobs.telegram_concurrency,
-                lease_seconds=settings.jobs.lease_seconds,
-                heartbeat_seconds=settings.jobs.heartbeat_seconds,
-                poll_interval_seconds=settings.jobs.poll_interval_seconds,
-                per_user_concurrency=settings.jobs.per_user_concurrency,
-                resource_classes=[JobResourceClass.TELEGRAM],
-                terminal_observer=terminal_reconciler,
-            )
-            network_worker = JobWorker(
-                session_factory=session_factory,
-                repository=job_repo,
-                handler_registry=job_handler_registry,
-                worker_id=f"{settings.jobs.worker_id}-network",
-                max_concurrency=settings.jobs.network_concurrency,
-                lease_seconds=settings.jobs.lease_seconds,
-                heartbeat_seconds=settings.jobs.heartbeat_seconds,
-                poll_interval_seconds=settings.jobs.poll_interval_seconds,
-                per_user_concurrency=settings.jobs.per_user_concurrency,
-                resource_classes=[JobResourceClass.NETWORK],
-                terminal_observer=terminal_reconciler,
-            )
-            io_worker = JobWorker(
-                session_factory=session_factory,
-                repository=job_repo,
-                handler_registry=job_handler_registry,
-                worker_id=f"{settings.jobs.worker_id}-io",
-                max_concurrency=settings.jobs.io_concurrency,
-                lease_seconds=settings.jobs.lease_seconds,
-                heartbeat_seconds=settings.jobs.heartbeat_seconds,
-                poll_interval_seconds=settings.jobs.poll_interval_seconds,
-                per_user_concurrency=settings.jobs.per_user_concurrency,
-                resource_classes=[JobResourceClass.IO],
-                terminal_observer=terminal_reconciler,
-            )
-            cpu_worker = JobWorker(
-                session_factory=session_factory,
-                repository=job_repo,
-                handler_registry=job_handler_registry,
-                worker_id=f"{settings.jobs.worker_id}-cpu",
-                max_concurrency=settings.jobs.cpu_concurrency,
-                lease_seconds=settings.jobs.lease_seconds,
-                heartbeat_seconds=settings.jobs.heartbeat_seconds,
-                poll_interval_seconds=settings.jobs.poll_interval_seconds,
-                per_user_concurrency=settings.jobs.per_user_concurrency,
-                resource_classes=[JobResourceClass.CPU],
-                terminal_observer=terminal_reconciler,
-            )
-            gpu_worker = JobWorker(
-                session_factory=session_factory,
-                repository=job_repo,
-                handler_registry=job_handler_registry,
-                worker_id=f"{settings.jobs.worker_id}-gpu",
-                max_concurrency=settings.jobs.gpu_concurrency,
-                lease_seconds=settings.jobs.lease_seconds,
-                heartbeat_seconds=settings.jobs.heartbeat_seconds,
-                poll_interval_seconds=settings.jobs.poll_interval_seconds,
-                per_user_concurrency=settings.jobs.per_user_concurrency,
-                resource_classes=[JobResourceClass.GPU],
-                terminal_observer=terminal_reconciler,
-            )
+            cfg = settings.jobs
+            load_limits = LoadLimits() if cfg.adaptive_concurrency else None
 
-            job_workers = [telegram_worker, network_worker, io_worker, cpu_worker, gpu_worker]
+            def pool(
+                name: str,
+                maximum: int,
+                resource: JobResourceClass,
+                *,
+                types: frozenset[str] | None = None,
+                adaptive: bool = False,
+                queue: str = "default",
+            ) -> JobWorker:
+                return JobWorker(
+                    session_factory=session_factory,
+                    repository=job_repo,
+                    handler_registry=job_handler_registry,
+                    worker_id=f"{cfg.worker_id}-{name}",
+                    max_concurrency=maximum,
+                    lease_seconds=cfg.lease_seconds,
+                    heartbeat_seconds=cfg.heartbeat_seconds,
+                    poll_interval_seconds=min(cfg.poll_interval_seconds, 0.2)
+                    if queue == "commands"
+                    else cfg.poll_interval_seconds,
+                    per_user_concurrency=cfg.per_user_concurrency,
+                    resource_classes=[resource],
+                    terminal_observer=terminal_reconciler,
+                    queue_name=queue,
+                    job_types=types,
+                    load_limits=load_limits if adaptive else None,
+                )
+
+            # Existing pending jobs keep their queue. Only the claim filters change.
+            resolution = frozenset({"download"})
+            network_worker = pool(
+                "network",
+                cfg.network_concurrency,
+                JobResourceClass.NETWORK,
+                types=job_handler_registry.registered_types - resolution,
+                adaptive=True,
+            )
+            job_workers = [
+                pool("telegram", cfg.telegram_concurrency, JobResourceClass.TELEGRAM),
+                network_worker,
+                pool(
+                    "resolve",
+                    cfg.resolve_concurrency,
+                    JobResourceClass.NETWORK,
+                    types=resolution,
+                    adaptive=True,
+                ),
+                pool("io", cfg.io_concurrency, JobResourceClass.IO, adaptive=True),
+                pool("cpu", cfg.cpu_concurrency, JobResourceClass.CPU, adaptive=True),
+                pool("gpu", cfg.gpu_concurrency, JobResourceClass.GPU, adaptive=True),
+            ]
+            if workspace:
+                job_workers.extend(
+                    [
+                        pool("songs", 1, JobResourceClass.TELEGRAM, queue="songs"),
+                        pool(
+                            "commands",
+                            cfg.command_concurrency,
+                            JobResourceClass.IO,
+                            queue="commands",
+                        ),
+                        pool(
+                            "replies",
+                            cfg.command_concurrency,
+                            JobResourceClass.TELEGRAM,
+                            queue="commands",
+                        ),
+                    ]
+                )
             for worker in job_workers:
                 await worker.start()
                 stack.push_async_callback(worker.stop)

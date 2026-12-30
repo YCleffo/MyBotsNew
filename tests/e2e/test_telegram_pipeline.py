@@ -33,6 +33,7 @@ from mybots.jobs.handlers import JobHandlerRegistry
 from mybots.jobs.terminal import JobTerminalReconciler
 from mybots.jobs.worker import JobWorker
 from mybots.media.audio_delivery import AudioDeliveryJobHandler
+from mybots.sources.backends.yt_dlp import YtDlpRunner
 from mybots.telegram.cleanup import TelegramCleanupJobHandler
 from mybots.telegram.client import TelegramBotApiClient
 from mybots.telegram.delivery import TelegramDeliveryPlanner
@@ -108,9 +109,18 @@ class BotPipeline(Pipeline):
         responder: Any,
         fake: FakeTelegram,
         max_upload_bytes: int = 4096,
+        *,
+        instagram_runner: YtDlpRunner | None = None,
     ) -> None:
         only = load_settings().runtime.telegram_only
-        super().__init__(sessions, temp, responder, telegram_only=only)
+        super().__init__(
+            sessions,
+            temp,
+            responder,
+            telegram_only=only,
+            instagram_runner=instagram_runner,
+            durable_fanout=instagram_runner is not None,
+        )
         self.http.max_bytes = 100_000
         self.adapter.max_asset_bytes = 100_000
         self.handler.max_total_bytes_per_item = 100_000
@@ -312,6 +322,8 @@ class BotPipelineFactory(Protocol):
         responder: Callable[[httpx.Request], Any],
         fake: FakeTelegram,
         max_upload_bytes: int = 4096,
+        *,
+        instagram_runner: YtDlpRunner | None = None,
     ) -> BotPipeline: ...
 
 
@@ -328,8 +340,17 @@ async def bot_pipeline(tmp_path: Path) -> AsyncGenerator[BotPipelineFactory, Non
             responder: Callable[[httpx.Request], Any],
             fake: FakeTelegram,
             max_upload_bytes: int = 4096,
+            *,
+            instagram_runner: YtDlpRunner | None = None,
         ) -> BotPipeline:
-            return BotPipeline(sessions, tmp_path, responder, fake, max_upload_bytes)
+            return BotPipeline(
+                sessions,
+                tmp_path,
+                responder,
+                fake,
+                max_upload_bytes,
+                instagram_runner=instagram_runner,
+            )
 
         yield factory
     finally:

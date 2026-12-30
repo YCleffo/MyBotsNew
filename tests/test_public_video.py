@@ -369,3 +369,13 @@ async def test_threads_order_filter_and_single_snapshot_for_gallery() -> None:
     assert calls == ["/@demo/post/Post_12", "/photo.jpg", "/clip.mp4"]
     with pytest.raises(PermanentJobError):
         parse_post(thread_html(), "unrelated")
+
+
+async def test_tiktok_restricted_post_reports_access_problem() -> None:
+    failure = YtDlpExecutionError(
+        "unavailable", 1, "Your IP address is blocked from accessing this post"
+    )
+    adapter = PublicVideoAdapter("tiktok", resolver(Runner(failure)))
+    with pytest.raises(PermanentJobError) as caught:
+        await adapter.resolve(context(PUBLIC["tiktok"]))
+    assert caught.value.code == "source_access_private_or_restricted"

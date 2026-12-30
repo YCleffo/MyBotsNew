@@ -11,6 +11,7 @@ from uuid import UUID, uuid4
 
 import structlog
 from sqlalchemy import String, cast, select
+from sqlalchemy import text as sql_text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from mybots.access.provisioning import UserProvisioningService
@@ -31,10 +32,12 @@ from mybots.downloads.url_extractor import extract_urls
 from mybots.jobs.models import JobResourceClass
 from mybots.jobs.service import JobService
 from mybots.media.video_note import VideoNoteError
+from mybots.sources.songs import song_query
 from mybots.telegram.attribution import asset_links
 from mybots.telegram.channels import CHANNEL_COMMANDS, channel_command
 from mybots.telegram.cleanup import enqueue_cleanup
 from mybots.telegram.commands import (
+    FAST_COMMANDS,
     LIBRARY_COMMANDS,
     ParsedCommand,
     help_text,
@@ -52,6 +55,7 @@ from mybots.telegram.models import (
 )
 from mybots.telegram.notes import attached_video, clip_options
 from mybots.telegram.repository import TelegramUpdateRepository
+from mybots.telegram.song import library_song, own_audio
 from mybots.telegram.workspace_commands import (
     ADMIN_COMMANDS,
     PAGES,
@@ -200,6 +204,9 @@ class TelegramUpdateRouter:
                             reply_to_message_id=reply_id,
                             message_thread_id=message.message_thread_id,
                             text=response,
+                            queue_name="commands"
+                            if command and command.name in FAST_COMMANDS
+                            else None,
                             reply_markup=None if self._telegram_only else markup(message, self._ws),
                         )
                     await self._updates.mark_processed(session, update.update_id)
@@ -588,6 +595,37 @@ class TelegramUpdateRouter:
                     f'<a href="{html.escape(link.url)}">Войти в MyBots</a>',
                 )
                 return None
+            if name in {"/song", "/guide", "/guide_md"}:
+                private_only(message)
+                key = f"telegram_response:{self._bot_key}:{target.update_id}"
+                song = name == "/song"
+                if song:
+                    query = song_query(command.argument)
+                    if not query or len(query) > 160 or extract_urls(command.argument):
+                        return "Укажите название и исполнителя, например <code>/song Mango Mister Lambo</code>. До 160 символов, без ссылок."
+                    if (
+                        not self._telegram_only
+                        and not own_audio(message.raw or {}, actor.telegram_id)
+                        and await library_song(
+                            session, self._delivery, self._jobs, user_id, target, query, key
+                        )
+                    ):
+                        return None
+                await self._delivery.enqueue_telegram_text(
+                    session,
+                    self._jobs,
+                    key=key,
+                    user_id=user_id,
+                    chat_id=target.chat_id,
+                    telegram_chat_id=target.telegram_id,
+                    reply_to_message_id=target.reply_id,
+                    message_thread_id=target.thread_id,
+                    text="Поиск трека" if song else "MyBots · Все команды и примеры",
+                    song_update=target.update_id if song else None,
+                    queue_name="songs" if song else "default",
+                    guide=None if song else ("md" if name == "/guide_md" else "txt"),
+                )
+                return None
             if name == "/search":
                 return await self._submit(
                     session, actor, target, search_url(command.argument), DownloadAction.AUTO
@@ -717,6 +755,26 @@ class TelegramUpdateRouter:
             "received": "принято",
         }
         lines = ["<b>Активные загрузки</b>" if active else "<b>Последние загрузки · UTC</b>"]
+        positions: dict[UUID, int] = {}
+        if active:
+            # Count requests rather than child tasks. Do not expose another user's data.
+            ranks = await db.execute(
+                sql_text("""
+                WITH ranked AS (
+                    SELECT r.id,r.user_id,row_number() OVER (ORDER BY r.created_at,r.id) AS place
+                    FROM downloads.requests r
+                    WHERE r.status IN ('received','queued','running')
+                      AND NOT EXISTS (SELECT 1 FROM downloads.deferred f WHERE f.request_id=r.id)
+                )
+                SELECT id,place FROM ranked WHERE user_id=:uid
+            """),
+                {"uid": actor.id},
+            )
+            positions = {r.id: r.place for r in ranks}
+            if positions:
+                lines.append(
+                    "Место среди активных заявок по времени приёма. Файлы могут прийти в другом порядке."
+                )
         for item in queue.items:
             key = str(item.id)[-8:]
             status = "отложено" if item.deferred else labels[item.status.value]
@@ -726,6 +784,8 @@ class TelegramUpdateRouter:
                     status = "отправляется"
                 elif item.delivery == "failed":
                     status = "ошибка отправки"
+            if item.id in positions:
+                status += f" · место №{positions[item.id]}"
             suffix = f"/cancel_{key}" if active and cancellable else f"<code>{key}</code>"
             lines.append(
                 f"{item.queued_at:%d.%m %H:%M} · {html.escape(item.source)} · {status} · {suffix}"

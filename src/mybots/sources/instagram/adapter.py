@@ -135,6 +135,8 @@ class InstagramAdapter:
                 continue
             variants: list[MediaVariant] = []
             if action != "metadata_only":
+                # A file download must not reuse an iPhone conversion or replace it in cache.
+                keep_video = context.as_document and choice.kind == "video"
                 variants.append(
                     MediaVariant(
                         kind=choice.kind,
@@ -142,11 +144,12 @@ class InstagramAdapter:
                         fetch_spec=FetchSpec(
                             SOURCE_KEY,
                             target.url,
-                            f"instagram_{choice.kind}",
+                            "instagram_video_file" if keep_video else f"instagram_{choice.kind}",
                             metadata={
                                 "item_id": identifier,
                                 "kind": choice.kind,
                                 "is_collection": is_collection,
+                                **({"preserve_original": True} if keep_video else {}),
                             },
                             source_key=self.key,
                             max_bytes=MAX_ASSET_BYTES,

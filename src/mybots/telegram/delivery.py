@@ -61,39 +61,37 @@ class TelegramDeliveryPlanner:
 
         batches: list[TelegramDeliveryBatch] = []
         compatible: list[TelegramDeliveryAsset] = []
-        compatible_bytes = 0
 
         def flush_compatible() -> None:
-            nonlocal compatible, compatible_bytes
-            if len(compatible) == 1:
-                batches.append(
-                    TelegramDeliveryBatch(self._single_method(compatible[0]), tuple(compatible))
-                )
-            elif compatible:
-                for start in range(0, len(compatible), 10):
-                    chunk = compatible[start : start + 10]
-                    if len(chunk) == 1:
-                        batches.append(
-                            TelegramDeliveryBatch(self._single_method(chunk[0]), tuple(chunk))
-                        )
-                    else:
-                        batches.append(TelegramDeliveryBatch("media_group", tuple(chunk)))
-            compatible = []
-            compatible_bytes = 0
+            start = 0
+            while start < len(compatible):
+                end = start
+                size = 0
+                while end < min(start + 10, len(compatible)):
+                    added = compatible[end].size_bytes or 0
+                    if self._max_upload_bytes is not None and size + added > self._max_upload_bytes:
+                        break
+                    end += 1
+                    size += added
+                # Keep the last two slides together when possible (11 -> 9 + 2).
+                if len(compatible) - end == 1 and end - start > 2:
+                    pair = sum(a.size_bytes or 0 for a in compatible[-2:])
+                    if self._max_upload_bytes is None or pair <= self._max_upload_bytes:
+                        end -= 1
+                chunk = tuple(compatible[start:end])
+                method = self._single_method(chunk[0]) if len(chunk) == 1 else "media_group"
+                batches.append(TelegramDeliveryBatch(method, chunk))
+                start = end
+            compatible.clear()
 
         for asset in ordered:
-            if self._is_visual(asset):
-                size = asset.size_bytes or 0
-                if compatible and (
-                    len(compatible) == 10
-                    or (
-                        self._max_upload_bytes is not None
-                        and compatible_bytes + size > self._max_upload_bytes
-                    )
-                ):
+            # Telegram permits photos and videos together, but documents only
+            # with other documents. Never reorder slides across these boundaries.
+            document = asset.media_kind == "document"
+            if document or self._is_visual(asset):
+                if compatible and (compatible[0].media_kind == "document") != document:
                     flush_compatible()
                 compatible.append(asset)
-                compatible_bytes += size
             else:
                 flush_compatible()
                 batches.append(TelegramDeliveryBatch(self._single_method(asset), (asset,)))

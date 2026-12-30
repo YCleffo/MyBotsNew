@@ -140,6 +140,7 @@ class DownloadContext:
     action: str
     preferred_auth_profile_id: str | None = None
     allow_operator_auth: bool = False
+    as_document: bool = False
 
 
 @dataclass(frozen=True, slots=True)

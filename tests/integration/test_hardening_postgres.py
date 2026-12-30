@@ -694,3 +694,41 @@ async def test_webapp_auth_lifecycle_and_replay_defense(
         async with session.begin():
             with pytest.raises(UserBlockedAuthError, match="blocked"):
                 await auth_service.authenticate_init_data(session, fresh_init_data)
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_command_owner_slots_are_isolated(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    repo = JobRepositoryImpl()
+    service = JobService(repo)
+    kind = f"speed_{uuid.uuid4().hex}"
+    async with session_factory() as session:
+        # The entire exercise is rolled back on close.
+        owner = await UserRepositoryImpl().create_user(session, display_name="Queue owner")
+        for index, queue in enumerate(("default", "commands", "commands", "default")):
+            await service.enqueue(
+                session,
+                kind,
+                JobResourceClass.TELEGRAM,
+                f"{kind}_{index}",
+                {},
+                owner_user_id=owner.id,
+                queue_name=queue,
+            )
+        for queue, allowed in [
+            ("default", True),
+            ("commands", True),
+            ("commands", False),
+            ("default", False),
+        ]:
+            claim = await repo.claim_next_job(
+                session,
+                "reserved",
+                90,
+                allowed_job_types=[kind],
+                queue_name=queue,
+                per_user_concurrency=1,
+            )
+            assert bool(claim) is allowed

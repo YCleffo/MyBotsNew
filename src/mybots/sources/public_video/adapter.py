@@ -77,6 +77,7 @@ def _classify(exc: YtDlpError) -> Exception:
             "captcha",
             "challenge",
             "http error 403",
+            "ip address is blocked",
             "drm",
         )
     ):

@@ -2,6 +2,8 @@
 
 MyBots downloads media from public links and sends the result to Telegram. The service includes a personal gallery, video notes, YouTube search and optional source-specific channels. See the [Russian command guide](docs/TELEGRAM.md) for the source catalog, examples and limits.
 
+Справочник Telegram для телефона · [TXT](src/mybots/telegram/MyBots.txt) · [Markdown](src/mybots/telegram/MyBots.md) · команды `/guide` и `/guide_md`.
+
 Instagram supports Reels, photo and video posts, and ordered mixed carousels. Individual video Stories require an authorized operator session. See [Source Access & Cookies](docs/SOURCE_ACCESS.md) for setup and [Testing](docs/TESTING.md) for the optional Instagram smoke.
 
 ## Quick Start
