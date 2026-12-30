@@ -103,6 +103,8 @@ def page(
         f"{POST}?si=tracking#foo",
         f"https://m.youtube.com/channel/UC123/community?lb={POST_ID}&foo=1",
         f"https://youtube.com/@author/community?lb={POST_ID}",
+        f"https://youtube.com/@author/posts?lb={POST_ID}",
+        f"https://youtube.com/channel/UC123/posts?lb={POST_ID}",
         f"https://youtube.com/community?lb={POST_ID}",
     ],
 )
@@ -120,6 +122,7 @@ async def test_post_canonical_link(url: str) -> None:
         "https://youtube.com/post/a%2Fb",
         "https://youtube.com/channel/UC123/community?lb=one&lb=two",
         "https://youtube.com/channel/UC123/community",
+        "https://youtube.com/@author/posts",
         "https://youtu.be/post/Ugx123",
         "https://www.youtube.com.evil.example/post/Ugx123",
     ],
@@ -140,6 +143,34 @@ async def test_text_post_has_no_asset_and_is_versioned_after_edit() -> None:
     with pytest.raises(PermanentJobError) as absent:
         await adapter(page()).resolve(context("image"))
     assert absent.value.code == "no_matching_media"
+
+
+async def test_shared_video_stays_a_post_with_a_separate_watch_link() -> None:
+    attachment = {"videoRenderer": {"videoId": "sdqmf-ZuWJ4", "url": "https://outside.example/"}}
+    result = await adapter(page(attachment)).resolve(context())
+    assert result.description == "Привет\n<&> }\n\nhttps://www.youtube.com/watch?v=sdqmf-ZuWJ4"
+    assert result.items[0].metadata["url"] == POST
+    assert not result.items[0].variants
+    with pytest.raises(PermanentJobError) as absent:
+        await adapter(page(attachment)).resolve(context("image"))
+    assert absent.value.code == "no_matching_media"
+
+
+async def test_poll_includes_choices_in_order_without_signin_endpoints() -> None:
+    attachment = {
+        "pollRenderer": {
+            "choices": [
+                {
+                    "text": {"runs": [{"text": "Да"}]},
+                    "signinEndpoint": {"url": "https://outside.example/"},
+                },
+                {"text": {"simpleText": "Нет"}},
+            ]
+        }
+    }
+    result = await adapter(page(attachment)).resolve(context())
+    assert result.description == "Привет\n<&> }\n\n• Да\n• Нет"
+    assert result.items[0].metadata["text_only"] is True
 
 
 @pytest.mark.parametrize("names", [["photo"], ["third", "first", "second"]])
@@ -168,6 +199,7 @@ async def test_only_requested_post_images_in_original_order(names: list[str]) ->
     "response",
     [
         page(identifier="another"),
+        page({"videoRenderer": {"videoId": "../bad-path"}}),
         page({"backstageImageRenderer": {"image": {"thumbnails": [{"url": "http://localhost/"}]}}}),
         httpx.Response(200, text="var ytInitialData = {bad json};"),
         httpx.Response(200, text="<html>missing</html>"),

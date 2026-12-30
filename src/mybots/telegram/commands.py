@@ -54,6 +54,7 @@ def tagged_action(text: str) -> DownloadAction | None:
 
 
 MENU = {
+    "start": "Начать сначала",
     "app": "Открыть MyBots",
     "upload": "Загрузка с телефона или компьютера",
     "save": "Сохранить вложение в медиатеку",
@@ -73,12 +74,15 @@ MENU = {
     "circleoff": "Отключить автокружочки",
     "remux": "Перепаковать видео в MP4",
     "video": "Скачать видео",
+    "image": "Фото по ссылке",
     "audio": "Аудиодорожка",
     "cover": "Обложка или фото",
     "all": "Все вложения по ссылке",
     "file": "Отправить как файл",
     "fileon": "Отправлять загрузки как файлы",
     "fileoff": "Вернуть отправку как медиа",
+    "file__on": "Включить отправку файлами",
+    "file__off": "Выключить отправку файлами",
     "history": "Мои последние загрузки",
     "me": "Мой ID для настройки доступа",
     "queue": "Активные загрузки",
@@ -90,26 +94,78 @@ MENU = {
     "unbind": "Удалить привязку канала",
 }
 
-HELP = (
-    "<b>Пришлите ссылку или несколько ссылок</b>\n"
-    "До 40 адресов через пробел, запятую или перенос строки. /sources — список сайтов.\n\n"
+LIBRARY_COMMANDS = frozenset(
+    {
+        "/app",
+        "/upload",
+        "/save",
+        "/files",
+        "/music",
+        "/playlists",
+        "/shares",
+        "/safe",
+        "/settings",
+        "/browser",
+        "/gallery",
+        "/get",
+        "/remux",
+        "/mon",
+        "/moff",
+    }
+)
+
+
+def private_commands(current: list[dict[str, str]], *, telegram_only: bool) -> list[dict[str, str]]:
+    wanted = [{"command": name, "description": label} for name, label in MENU.items()]
+    wanted.extend(item for item in current if item.get("command") not in MENU)
+    if telegram_only:
+        wanted = [
+            item
+            for item in wanted
+            if (cmd := parse_command("/" + item["command"])) and cmd.name not in LIBRARY_COMMANDS
+        ]
+    return wanted
+
+
+_LIBRARY_HELP = (
     "<b>Медиатека</b> · /app · /browser\n"
     "/save — сохранить вложение, /upload — загрузить с устройства\n"
     "/files · /music · /playlists · /safe · /shares · /settings\n\n"
-    "<b>Найти и открыть</b>\n"
-    "<code>/search северное сияние</code> — найти видео на YouTube\n"
     "<code>/gallery</code> — мои файлы. Можно добавить слово или название сайта.\n\n"
+)
+
+_DOWNLOAD_HELP = (
+    "<code>/search северное сияние</code> — найти видео на YouTube\n\n"
     "<b>Выбрать результат</b>\n"
     "/video · /audio · /image · /cover · /all — команда и ссылка\n"
-    "/file — разово отправить файлом\n/fileon · /fileoff — запомнить режим для обычных ссылок\n\n"
+    "После ссылки можно написать @video, @img, @audio или @file.\n"
+    "/file — разово отправить файлом\n/fileon · /fileoff — запомнить режим для обычных ссылок\n"
+    "Также работают /file__on и /file__off.\n\n"
     "<b>Кружочки</b>\n"
     "Пришлите видео с подписью /circle, ответьте на него или выберите кнопку под загрузкой.\n"
     "<code>/circle 0:15 20</code> — взять 20 секунд с отметки 0:15. Можно дописать ссылку. Максимум 60 секунд.\n\n"
     "<b>Каналы</b>\n"
     "<code>/bind yt @channel</code> — привязать YouTube. Для закрытого канала ответьте на пересланный пост командой /bind yt.\n"
+    "/bind_yt · /bind_inst · /bind_th · /bind_vk · /bind_sp · /bind_ym · /bind_sc\n"
     "/mirrors · /mirroron yt · /mirroroff yt · /unbind yt\n\n"
-    "/history — история · /queue — очередь · /cancel — отмена"
+    "/history — история · /queue — очередь · /cancel — отмена одной задачи. Если их несколько, выберите номер в /queue."
 )
+
+
+def help_text(*, telegram_only: bool, maximum: int) -> str:
+    settings = "" if telegram_only else " Оставлять ссылки можно в /settings."
+    library = "" if telegram_only else _LIBRARY_HELP
+    return (
+        "<b>Пришлите ссылку или несколько ссылок</b>\n"
+        f"До {maximum} адресов через пробел, запятую или перенос строки. /sources — список сайтов.\n"
+        f"В личном чате бот убирает команды и принятые ссылки.{settings}\n"
+        "Нажмите название сайта рядом со словом «Источник», чтобы открыть оригинал.\n\n"
+        + library
+        + _DOWNLOAD_HELP
+    )
+
+
+HELP = help_text(telegram_only=False, maximum=40)
 
 
 def parse_command(text: str) -> ParsedCommand | None:

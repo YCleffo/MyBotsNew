@@ -109,6 +109,7 @@ class Pipeline:
         total_limit: int = 4096,
         durable_fanout: bool = False,
         instagram_runner: YtDlpRunner | None = None,
+        telegram_only: bool = False,
     ) -> None:
         self.sessions = sessions
         self.calls: list[str] = []
@@ -141,7 +142,7 @@ class Pipeline:
             DownloadRepositoryImpl(), self.sources, self.source_repository, self.job_service
         )
         self.media = MediaService(MediaRepository())
-        self.storage = StorageService(temp / "media", temp / "tmp")
+        self.storage = StorageService(temp / "media", temp / "tmp", telegram_only=telegram_only)
         self.handler = DownloadJobHandler(
             sessions,
             self.downloads,
@@ -423,7 +424,7 @@ async def test_instagram_carousel_durable_pipeline(
             )
             assert len(delivered) == (2 if missing_photo else 3)
             assert "Carousel caption" in (delivered[0].caption or "")
-            assert all(item.caption is None for item in delivered[1:])
+            assert all(item.caption == delivered[0].caption for item in delivered)
             delivery_job = await session.scalar(
                 select(JobRow).where(JobRow.request_id == request_id, JobRow.type == "delivery")
             )
@@ -538,6 +539,43 @@ async def test_collection_order_and_total_budget(pipeline: PipelineFactory) -> N
     assert len([asset for asset in rows["assets"] if asset.state == "available"]) == 2
     assert "https://media.example/3.png" not in app.calls
     assert not list(app.storage.temp_root.glob("mybots-*"))
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("reason", "expected"),
+    [
+        ("source_access_challenge_required", "source_access_challenge_required"),
+        ("unexpected_internal_failure", "asset_acquisition_failed"),
+    ],
+)
+async def test_failed_asset_keeps_safe_reason_when_last_sibling_succeeds(
+    pipeline: PipelineFactory, reason: str, expected: str
+) -> None:
+    def respond(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/html"},
+            text='<img src="/one.png"><img src="/two.png">',
+        )
+
+    app = pipeline(respond, durable_fanout=True)
+    request_id, parent = await app.create("https://media.example/article")
+    await app.run_one()
+    async with app.sessions() as db, db.begin():
+        failed, success = (
+            await db.scalars(select(JobRow).where(JobRow.parent_job_id == parent))
+        ).all()
+        failed.status = "failed"
+        failed.last_error_code = reason
+        failed.last_error_message = "private extractor details"
+        success.status = "succeeded"
+        await db.flush()
+        await app.terminal.reconcile_job(db, success.id)
+    item = (await app.rows(request_id))["items"][0]
+    assert item.status == "failed" and item.error_code == expected
+    assert "private extractor details" not in item.error_message
 
 
 @pytest.mark.integration

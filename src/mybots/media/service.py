@@ -25,6 +25,8 @@ class MediaService:
         content: ResolvedContent,
         request_item_id: UUID,
         source_id: UUID | None,
+        *,
+        transient: bool = False,
     ) -> PersistedContent:
         collection = None
         if content.content_type == "collection":
@@ -47,7 +49,10 @@ class MediaService:
                 request_item_id=request_item_id,
                 position=item.position,
                 source_id=source_id,
-                external_id=item.external_id,
+                # A transient download belongs to exactly one request position.
+                # Keep retries idempotent via the origin, without sharing files
+                # with a concurrent download or an existing library entry.
+                external_id=None if transient else item.external_id,
                 kind=item.media_kind,
                 canonical_url=str(item.metadata.get("url", content.canonical_url)),
                 title=item.title,

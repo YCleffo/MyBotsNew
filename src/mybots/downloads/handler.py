@@ -164,10 +164,7 @@ class DownloadJobHandler:
         )
         if owner is None:
             return False
-        allowed = self.allowed_users_by_source.get(key)
-        if not allowed:
-            return True
-        return owner in allowed
+        return owner in self.allowed_users_by_source.get(key, frozenset())
 
     @staticmethod
     def job_error(exc: Exception) -> Exception:
@@ -250,7 +247,9 @@ class DownloadJobHandler:
                     )
                     if converted is not None:
                         self.storage.publish(converted, storage_key)
-                        inspection = await self._inspect(final_path, kind, None)
+                        inspection = await self._inspect(
+                            final_path, kind, "video/mp4" if kind == "video" else "audio/mpeg"
+                        )
                 digest = await asyncio.to_thread(_file_sha256, final_path)
                 size_bytes = final_path.stat().st_size
                 await budget.add_and_check(size_bytes)
@@ -297,7 +296,9 @@ class DownloadJobHandler:
                         temporary = converted
                         size_bytes = converted_size
                         digest = await asyncio.to_thread(_file_sha256, converted)
-                        inspection = await self._inspect(temporary, kind, None)
+                        inspection = await self._inspect(
+                            temporary, kind, "video/mp4" if kind == "video" else "audio/mpeg"
+                        )
 
             context.raise_if_cancelled()
             async with self.sessions() as session:
@@ -418,7 +419,7 @@ class DownloadJobHandler:
         async with self.sessions() as session:
             async with session.begin():
                 graph = await self.media.persist_resolved_content(
-                    session, resolved, item_id, source.id
+                    session, resolved, item_id, source.id, transient=self.storage.telegram_only
                 )
                 available_assets = (
                     (
@@ -465,7 +466,9 @@ class DownloadJobHandler:
                             else ("audio" if variant.kind == "audio" else "video")
                         )
                         prefix = (
-                            "media_storage/ym"
+                            "transient"
+                            if self.storage.telegram_only
+                            else "media_storage/ym"
                             if variant.fetch_spec.backend_key == "open_audio"
                             else "assets"
                         )
@@ -479,6 +482,10 @@ class DownloadJobHandler:
                             variant.kind,
                             m_kind,
                         )
+                        if key != asset.storage_key:
+                            raise PermanentJobError(
+                                "Storage mode changed during download", "storage_mode_changed"
+                            )
                         selected_ids.append(str(asset.id))
                         valid_available = self._asset_file_is_valid(asset)
                         if not valid_available:

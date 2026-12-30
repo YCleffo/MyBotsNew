@@ -33,9 +33,28 @@ _SAFE_DOWNLOAD_ERRORS = {
     "source_access_private_or_restricted": "Source access is restricted",
     "source_access_not_found": "The publication is unavailable",
     "source_access_rate_limited": "The source is rate limiting requests",
+    "source_access_temporary_block": "The source temporarily blocked downloads",
     "source_access_challenge_required": "The source requires account verification",
     "source_access_network": "Could not reach the source",
     "source_audio_unavailable": "No audio track is available",
+}
+
+_ASSET_ERRORS = {
+    *_SAFE_DOWNLOAD_ERRORS,
+    "music_not_found",
+    "music_catalog_unavailable",
+    "music_preview_only",
+    "music_audio_invalid",
+    "music_audio_too_large",
+    "spotify_not_found",
+    "spotify_metadata_unavailable",
+    "spotify_url_invalid",
+    "soundcloud_not_found",
+    "soundcloud_metadata_unavailable",
+    "soundcloud_url_invalid",
+    "media_transcode_failed",
+    "asset_size_limit_exceeded",
+    "youtube_asset_too_large",
 }
 
 
@@ -74,18 +93,17 @@ class JobTerminalReconciler:
             ).scalar_one_or_none()
             if item is None or item.status in {"completed", "failed", "cancelled"}:
                 return
-            statuses = (
-                (
-                    await session.execute(
-                        select(JobRow.status).where(
-                            JobRow.type == "asset_acquisition",
-                            JobRow.request_item_id == item.id,
-                        )
+            children = (
+                await session.execute(
+                    select(JobRow.status, JobRow.last_error_code)
+                    .where(
+                        JobRow.type == "asset_acquisition",
+                        JobRow.request_item_id == item.id,
                     )
+                    .order_by(JobRow.created_at, JobRow.id)
                 )
-                .scalars()
-                .all()
-            )
+            ).all()
+            statuses = {status for status, _ in children}
             if not statuses or any(
                 status in {"pending", "leased", "running", "retry_wait"} for status in statuses
             ):
@@ -97,33 +115,26 @@ class JobTerminalReconciler:
                 if "cancelled" in statuses
                 else DownloadItemStatus.COMPLETED
             )
+            # The last job to finish may be a successful sibling of the failed asset.
+            error = None
+            if target == DownloadItemStatus.FAILED:
+                error = next(
+                    (
+                        code
+                        for status, code in children
+                        if status == "failed" and code in _ASSET_ERRORS
+                    ),
+                    "asset_acquisition_failed",
+                )
             await self.download_service.transition_item_status(
                 session,
                 item.id,
                 target,
-                error_code=(
-                    job.last_error_code
-                    if job.last_error_code
-                    in {
-                        "music_not_found",
-                        "music_catalog_unavailable",
-                        "music_preview_only",
-                        "music_audio_invalid",
-                        "music_audio_too_large",
-                        "spotify_not_found",
-                        "spotify_metadata_unavailable",
-                        "spotify_url_invalid",
-                        "soundcloud_not_found",
-                        "soundcloud_metadata_unavailable",
-                        "soundcloud_url_invalid",
-                        "media_transcode_failed",
-                    }
-                    else "asset_acquisition_failed"
+                error_code=error,
+                error_message=_SAFE_DOWNLOAD_ERRORS.get(
+                    error, "One or more media assets could not be acquired"
                 )
-                if target == DownloadItemStatus.FAILED
-                else None,
-                error_message="One or more media assets could not be acquired"
-                if target == DownloadItemStatus.FAILED
+                if error
                 else None,
             )
             return

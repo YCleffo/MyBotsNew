@@ -133,7 +133,8 @@ async def test_mirror_owner_consent_and_copy(bot_pipeline: BotPipelineFactory, c
         body = json.loads(next(b for m, b in fake.calls if m == "copyMessages"))
         assert body["message_ids"] == [item.telegram_message_id for item in items]
         assert body["from_chat_id"] == owner and body["chat_id"] == -100123456789
-        assert body["remove_caption"] is True
+        assert not body.get("remove_caption")
+        assert all("Источник:" in (item.caption or "") for item in items)
     else:
         assert saved.status == "cancelled" and fake.count("copyMessages") == 0
     assert "удалена" in await answer(app, await message(app, owner, "/unbind web"))

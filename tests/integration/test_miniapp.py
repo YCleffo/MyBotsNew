@@ -373,14 +373,14 @@ async def test_private_music_link_roundtrip(
             assert payload["chat_id"] == owner
             deleted.append(payload["message_id"])
             return True
-        if method == "sendMessage" and "Начинаю скачивание" in payload["text"]:
-            assert "reply_parameters" not in payload
-            sends.append("status")
-            return {"message_id": len(sends) + 400}
+        if method == "sendChatAction":
+            assert payload["action"] == "typing"
+            return True
         assert (
             method == "sendMessage"
             and "карточку трека" in payload["text"]
-            and "https://" not in payload["text"]
+            and 'Источник: <a href="https://music.yandex.ru/' in payload["text"]
+            and "utm_source" not in payload["text"]
         )
         assert "reply_parameters" not in payload
         sends.append(method)
@@ -426,10 +426,12 @@ async def test_private_music_link_roundtrip(
         uid = await login(client, owner)
         stranger = await login(other, owner + 1)
         await message(10, text=url)
-        assert deleted == [10] and sends == ["status"]
+        assert not deleted and not sends and await cleanup_count() == 1
+        await dispatch(runtime, uid, "telegram_cleanup")
+        assert deleted == [10]
         await dispatch(runtime, uid, "download", failure="music_metadata_unavailable")
         await dispatch(runtime, uid, "delivery")
-        assert sends[-1] == "sendMessage" and await cleanup_count() == 0
+        assert sends[-1] == "sendMessage" and await cleanup_count() == 1
         fields: dict[str, Any] = {
             "audio": {"file_id": "test", "file_name": "silence.mp3", "file_size": len(audio)}
         }
@@ -440,20 +442,19 @@ async def test_private_music_link_roundtrip(
         await message(11, **fields)
         await dispatch(runtime, uid, "telegram_import")
         await dispatch(runtime, uid, "delivery")
-        assert sends[-1] == "sendAudio" and await cleanup_count() == 0
-        await message(12, text=alias)
-        assert 12 in deleted and sends[-1] == "status"
-        await dispatch(runtime, uid, "download")
-        assert await cleanup_count() == 0
-        await dispatch(runtime, uid, "delivery")
         assert sends[-1] == "sendAudio" and await cleanup_count() == 1
+        await message(12, text=alias)
+        assert deleted == [10] and await cleanup_count() == 2
         await dispatch(runtime, uid, "telegram_cleanup")
-        assert 12 in deleted
+        await dispatch(runtime, uid, "download")
+        await dispatch(runtime, uid, "delivery")
+        assert sends[-1] == "sendAudio" and await cleanup_count() == 2
+        assert deleted == [10, 12]
         assert (await client.put("/api/preferences", json={"keep_links": True})).status_code == 200
         await message(13, text=url)
         await dispatch(runtime, uid, "download")
         await dispatch(runtime, uid, "delivery")
-        assert sends[-1] == "sendAudio" and await cleanup_count() == 1
+        assert sends[-1] == "sendAudio" and await cleanup_count() == 2
         assert (
             await other.post("/api/submit", json={"text": url, "key": str(uuid4())})
         ).status_code == 200
@@ -467,7 +468,7 @@ async def test_private_music_link_roundtrip(
         await message(14, text=url)
         await dispatch(runtime, uid, "download", failure="music_metadata_unavailable")
         await dispatch(runtime, uid, "delivery")
-        assert sends[-1] == "sendMessage" and await cleanup_count() == 1
+        assert sends[-1] == "sendMessage" and await cleanup_count() == 2
 
 
 @pytest.mark.parametrize("scenario", ["full", "miss", "invalid", "network"])
@@ -477,7 +478,7 @@ async def test_open_audio_catalogues(
     owner = runtime.settings.telegram.owner_id
     ws = runtime.workspace
     assert owner and ws
-    track = uuid4().int % 10**11
+    track = str(uuid4().int % 10**11)
     url = f"https://music.yandex.ru/album/123/track/{track}"
     mp3 = tmp_path / "silence.mp3"
     await asyncio.to_thread(
@@ -519,7 +520,7 @@ async def test_open_audio_catalogues(
                                 "available": True,
                                 "coverUri": "https://avatars.yandex.net/test",
                                 "artists": [{"name": "Test Artist"}],
-                                "albums": [{"id": 123}],
+                                "albums": [{"id": "123"}],
                             }
                         ]
                     },
@@ -569,12 +570,12 @@ async def test_open_audio_catalogues(
         return {"message_id": 45}
 
     async def call(_self: object, method: str, payload: dict[str, Any]) -> object:
+        if method == "sendChatAction":
+            sent.append(method)
+            return True
         if method == "sendMessage":
-            if "Начинаю скачивание" in payload["text"]:
-                sent.append("status")
-                return {"message_id": 46}
             assert scenario in {"miss", "invalid", "network"}
-            assert "https://" not in payload["text"]
+            assert f'Источник: <a href="{url}">Яндекс Музыка</a>' in payload["text"]
             expected = {
                 "miss": "полную запись",
                 "invalid": "повреждённый",
@@ -617,6 +618,8 @@ async def test_open_audio_catalogues(
                 }
             )
         )
+        await dispatch(runtime, uid, "telegram_cleanup")
+        assert sent == ["sendChatAction", "deleteMessage"]
         if scenario == "network":
             await dispatch(runtime, uid, "download", failure="music_metadata_unavailable")
         else:
@@ -625,20 +628,18 @@ async def test_open_audio_catalogues(
             await dispatch(runtime, uid, "asset_acquisition", failure=failure)
         await dispatch(runtime, uid, "delivery")
         if scenario == "network":
-            assert order == ["api.music.yandex.ru"]
+            assert order == ["api.music.yandex.ru", "api.music.yandex.ru"]
         else:
             assert order[:2] == ["api.music.yandex.ru", "api.music.yandex.ru"]
         assert (await client.get("/api/bookmarks")).json() == []
         queue = (await client.get("/api/queue")).json()["items"][0]
         if scenario != "full":
             assert sent[-1] == "sendMessage" and queue["status"] == "failed"
-            assert "status" in sent and "deleteMessage" in sent
             assert not list(ws.storage.root.rglob("*.mp3"))
         else:
-            await dispatch(runtime, uid, "telegram_cleanup")
-            assert sent[-1] == "deleteMessage" and queue["delivery"] == "sent"
-            assert "sendAudio" in sent and "status" in sent
+            assert sent[-1] == "sendAudio" and queue["delivery"] == "sent"
             assert len(list((ws.storage.root / "media_storage" / "ym").rglob("*.mp3"))) == 1
+        assert sent.count("deleteMessage") == 1
         assert not list(ws.storage.temp_root.glob("*.mp3"))
 
 
@@ -685,7 +686,7 @@ async def test_miniapp_bookmark_delivery(runtime: Runtime, monkeypatch: pytest.M
                 )
             ).status_code == 409
             await dispatch(runtime, uid, "delivery")
-            assert url not in sent[-1] and "аудиофайл" in sent[-1]
+            assert f'href="{url}"' in sent[-1] and "аудиофайл" in sent[-1]
             assert not (await client.get("/api/queue?active=true")).json()["items"]
             bookmark = (await client.get("/api/bookmarks")).json()[0]
             assert bookmark["source"] == key and bookmark["url"] == url
@@ -819,6 +820,7 @@ async def test_source_to_library(
         return httpx.Response(200, headers={"Content-Type": "video/mp4"}, content=data)
 
     sent: list[str] = []
+    delivered: list[bytes] = []
 
     async def send(
         _self: object,
@@ -826,7 +828,12 @@ async def test_source_to_library(
         fields: dict[str, Any],
         files: dict[str, tuple[str, Any, str | None]],
     ) -> dict[str, int]:
-        assert fields["chat_id"] == owner and files["video"][1].read() == data
+        assert fields["chat_id"] == owner and method == "sendVideo"
+        assert f'Источник: <a href="{urls[source]}">' in fields["caption"]
+        assert fields["parse_mode"] == "HTML"
+        video = files["video"][1].read()
+        assert video.index(b"moov") < video.index(b"mdat")
+        delivered.append(video)
         sent.append(method)
         return {"message_id": 1}
 
@@ -851,7 +858,18 @@ async def test_source_to_library(
         assert page["total"] == 1
         file = page["items"][0]
         assert file["source"] == source and file["kind"] == "video" and file["duration"]
-        assert (await client.get("/api/media/" + file["id"])).content == data
+        assert (await client.get("/api/media/" + file["id"])).content == delivered[0]
+        if source == "youtube":
+            # A replay of a legacy faststart MP4 must still use sendVideo.
+            async with ws.sessions.begin() as db:
+                await db.execute(
+                    text("UPDATE media.assets SET mime_type=NULL WHERE id=:id"),
+                    {"id": UUID(file["id"])},
+                )
+            replay = await client.post("/api/send", json={"ids": [file["id"]], "key": str(uuid4())})
+            assert replay.status_code == 200
+            await dispatch(runtime, uid, "delivery")
+            assert sent == ["sendVideo", "sendVideo"] and delivered[0] == delivered[1]
 
 
 async def test_admin_approval_maintenance_and_block(runtime: Runtime) -> None:

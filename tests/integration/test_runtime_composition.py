@@ -22,9 +22,11 @@ from mybots.sources.public_video import PUBLIC_VIDEO_SOURCES
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-@pytest.mark.parametrize("telegram_enabled", [False, True])
+@pytest.mark.parametrize(
+    "telegram_enabled,telegram_only", [(False, False), (True, False), (True, True)]
+)
 async def test_runtime_registries_are_frozen_and_capability_filtered(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, telegram_enabled: bool
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, telegram_enabled: bool, telegram_only: bool
 ) -> None:
     url = os.getenv("MYBOTS_TEST_DATABASE_URL")
     if not url:
@@ -36,6 +38,8 @@ async def test_runtime_registries_are_frozen_and_capability_filtered(
     monkeypatch.setenv("POSTGRES_PASSWORD", parsed.password or "")
     monkeypatch.setenv("POSTGRES_DB", parsed.path.lstrip("/"))
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "fixture-token" if telegram_enabled else "")
+    monkeypatch.setenv("APP_TELEGRAM_ONLY", str(telegram_only))
+    monkeypatch.setenv("WEBAPP_ENABLED", str(telegram_only))
     monkeypatch.setenv("MEDIA_ROOT", str(tmp_path / "media"))
     monkeypatch.setenv("MEDIA_TEMP_ROOT", str(tmp_path / "tmp"))
     load_settings.cache_clear()
@@ -73,6 +77,13 @@ async def test_runtime_registries_are_frozen_and_capability_filtered(
                     "telegram_import",
                 }
             )
+        if telegram_only:
+            expected_handlers.difference_update(
+                {"media_edit", "telegram_import", "audio_derivation"}
+            )
+            assert runtime.workspace and runtime.workspace.storage.telegram_only
+            assert not runtime.settings.webapp.enabled and not runtime.workspace.base
+            assert not (tmp_path / "media").exists()
         assert runtime.job_worker.handler_registry.registered_types == expected_handlers
         dummy = cast(Any, SimpleNamespace(key="invalid", job_type="invalid"))
         with pytest.raises(Exception, match="frozen"):

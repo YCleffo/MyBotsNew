@@ -13,10 +13,12 @@ class Site:
     hosts: str
     extractors: str
     media_domains: str
+    # Shared CDN providers also host unrelated tenants. Match distributions exactly.
+    cdn_hosts: tuple[str, ...] = ()
 
     def allows_network_host(self, host: str) -> bool:
         host = host.lower()
-        return any(
+        return host in self.cdn_hosts or any(
             host == domain or host.endswith("." + domain) for domain in self.media_domains.split()
         )
 
@@ -57,6 +59,7 @@ SITES = {
         "twitch.tv www.twitch.tv m.twitch.tv clips.twitch.tv",
         "twitch:vod,twitch:clips",
         "twitch.tv ttvnw.net twitchcdn.net twitchsvc.net jtvnw.net",
+        cdn_hosts=("d1ndex63qxojbr.cloudfront.net",),
     ),
     "reddit": Site(
         "Reddit",
@@ -99,6 +102,7 @@ SITES = {
         "www.bilibili.com bilibili.com m.bilibili.com b23.tv",
         "bilibili",
         "bilibili.com bilivideo.com bilivideo.cn bilivideo.net hdslb.com biliimg.com",
+        cdn_hosts=("upos-hz-mirrorakam.akamaized.net",),
     ),
     "likee": Site(
         "Likee",

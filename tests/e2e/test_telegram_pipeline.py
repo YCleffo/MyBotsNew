@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import re
 import shutil
@@ -19,6 +20,7 @@ from sqlalchemy import select, update
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+from mybots.config import load_settings
 from mybots.db.models.delivery import DeliveryItemRow, DeliveryRow
 from mybots.db.models.downloads import DownloadRequestItemRow, DownloadRequestRow
 from mybots.db.models.jobs import JobRow
@@ -30,6 +32,8 @@ from mybots.delivery.reconciler import DeliveryReconciler
 from mybots.jobs.handlers import JobHandlerRegistry
 from mybots.jobs.terminal import JobTerminalReconciler
 from mybots.jobs.worker import JobWorker
+from mybots.media.audio_delivery import AudioDeliveryJobHandler
+from mybots.telegram.cleanup import TelegramCleanupJobHandler
 from mybots.telegram.client import TelegramBotApiClient
 from mybots.telegram.delivery import TelegramDeliveryPlanner
 from mybots.telegram.gateway import TelegramGateway
@@ -48,6 +52,7 @@ class FakeTelegram:
         self.failures: dict[str, list[int]] = {}
         self.lose_response: set[str] = set()
         self.next_message_id = 1000
+        self.commands = [{"command": "extra", "description": "Custom command"}]
 
     def respond(self, request: httpx.Request) -> httpx.Response:
         method = request.url.path.rsplit("/", 1)[-1]
@@ -72,6 +77,14 @@ class FakeTelegram:
             result: Any = {"id": 1, "is_bot": True, "first_name": "fixture"}
         elif method == "getUpdates":
             result = self.updates
+        elif method in {"getMyCommands", "setMyCommands"}:
+            payload = json.loads(body)
+            assert payload["scope"] == {"type": "all_private_chats"}
+            if method == "setMyCommands":
+                self.commands = payload["commands"]
+                result = True
+            else:
+                result = self.commands
         elif method == "sendMediaGroup":
             count = len(re.findall(rb"attach://file\d+", body))
             result = [self._message() for _ in range(count)]
@@ -96,7 +109,8 @@ class BotPipeline(Pipeline):
         fake: FakeTelegram,
         max_upload_bytes: int = 4096,
     ) -> None:
-        super().__init__(sessions, temp, responder)
+        only = load_settings().runtime.telegram_only
+        super().__init__(sessions, temp, responder, telegram_only=only)
         self.http.max_bytes = 100_000
         self.adapter.max_asset_bytes = 100_000
         self.handler.max_total_bytes_per_item = 100_000
@@ -106,7 +120,7 @@ class BotPipeline(Pipeline):
             token=SecretStr("test-token"),
             client=httpx.AsyncClient(transport=httpx.MockTransport(fake.respond)),
         )
-        self.gateway = TelegramGateway(self.client)
+        self.gateway = TelegramGateway(self.client, telegram_only=only)
         self.delivery_repository = DeliveryRepositoryImpl()
         self.router = TelegramUpdateRouter(
             session_factory=sessions,
@@ -119,8 +133,12 @@ class BotPipeline(Pipeline):
         update_handlers.register(TelegramUpdateJobHandler(self.router))
         update_handlers.freeze()
         self.update_worker = JobWorker(sessions, self.jobs, update_handlers)
-        self.delivery_reconciler = DeliveryReconciler(self.delivery_repository, self.job_service)
+        self.delivery_reconciler = DeliveryReconciler(
+            self.delivery_repository, self.job_service, telegram_only=only
+        )
         registry = JobHandlerRegistry()
+        registry.register(AudioDeliveryJobHandler(sessions, self.gateway, self.storage))
+        registry.register(TelegramCleanupJobHandler(self.gateway))
         registry.register(
             DeliveryJobHandler(
                 sessions,
@@ -251,13 +269,16 @@ class BotPipeline(Pipeline):
                 return delivery.id
 
     async def send_one(self) -> None:
+        await self.run_telegram_job("delivery")
+
+    async def run_telegram_job(self, kind: str) -> None:
         async with self.sessions() as session:
             async with session.begin():
                 claimed = await self.jobs.claim_next_job(
                     session,
                     "phase7-e2e",
                     90,
-                    allowed_job_types=["delivery"],
+                    allowed_job_types=[kind],
                     queue_name=self.queue,
                 )
         assert claimed is not None
@@ -317,6 +338,76 @@ async def bot_pipeline(tmp_path: Path) -> AsyncGenerator[BotPipelineFactory, Non
 
 @pytest.mark.integration
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("body", "cleanup"),
+    [
+        ("/help", True),
+        ("/heph@FixtureBot", True),
+        ("/file__on", True),
+        ("/queue", True),
+        ("/cancel", True),
+        ("/video https://media.example/a.mp4", True),
+        ("Текст https://media.example/image.png @img", True),
+        ("https://media.example/1.png,https://media.example/2.png", True),
+        ("/unknown", False),
+        ("без ссылки", False),
+        ("/video bad-url", False),
+    ],
+)
+async def test_private_input_cleanup_is_durable_and_does_not_quote_deleted_messages(
+    bot_pipeline: BotPipelineFactory, body: str, cleanup: bool
+) -> None:
+    fake = FakeTelegram()
+    app = bot_pipeline(lambda _: httpx.Response(404), fake)
+    owner = uuid.uuid4().int % 10**12 + 1000
+    uid = uuid.uuid4().int % 10**14
+    update = parse_update(
+        {
+            "update_id": uid,
+            "message": {
+                "message_id": 89,
+                "from": {"id": owner, "first_name": "Fixture"},
+                "chat": {"id": owner, "type": "private"},
+                "text": body,
+            },
+        }
+    )
+    await app.router.handle(update)
+    await app.router.handle(update)
+    assert fake.count("deleteMessage") == fake.count("sendMessage") == 0
+    async with app.sessions.begin() as db:
+        job = (
+            await db.execute(
+                select(JobRow).where(
+                    JobRow.type == "telegram_cleanup",
+                    JobRow.idempotency_key == f"telegram_cleanup:{owner}:89",
+                )
+            )
+        ).scalar_one_or_none()
+        result = (
+            await db.execute(
+                select(DeliveryRow).where(
+                    DeliveryRow.telegram_chat_id == owner, DeliveryRow.target_kind == "telegram"
+                )
+            )
+        ).scalar_one()
+        assert result.reply_to_message_id == (None if cleanup else 89)
+        if not cleanup:
+            assert job is None
+            return
+        assert job is not None and job.payload == {"chat_id": owner, "message_id": 89}
+        job.queue_name = app.queue
+    fake.failures["deleteMessage"] = [429]
+    await app.run_telegram_job("telegram_cleanup")
+    await app.retry_now(job.id)
+    await app.run_telegram_job("telegram_cleanup")
+    assert fake.count("deleteMessage") == 2
+    async with app.sessions() as db:
+        assert (await db.get_one(JobRow, job.id)).status == "succeeded"
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
 async def test_full_image_update_download_delivery(bot_pipeline: BotPipelineFactory) -> None:
     fake = FakeTelegram()
     app = bot_pipeline(
@@ -332,6 +423,7 @@ async def test_full_image_update_download_delivery(bot_pipeline: BotPipelineFact
     assert fake.count("sendPhoto") == 1
     upload = next(body for method, body in fake.calls if method == "sendPhoto")
     assert b'name="caption"' in upload and b'name="text"' not in upload
+    assert 'Источник: <a href="https://media.example/image.png">Generic Web</a>'.encode() in upload
     async with app.sessions() as session:
         assert (
             len(
@@ -452,6 +544,12 @@ async def test_full_video_and_document(
     assert fake.count(method) == 1
     body = next(body for name, body in fake.calls if name == method)
     assert b"777" in body and b"42" in body  # chat and reply target
+    if kind == "video":
+        assert b'name="width"\r\n\r\n16\r\n' in body
+        assert b'name="height"\r\n\r\n16\r\n' in body
+        assert b'name="duration"\r\n\r\n1\r\n' in body
+    else:
+        assert b'name="duration"' not in body
 
 
 @pytest.mark.integration
@@ -483,6 +581,7 @@ async def test_visual_collection_order_and_23_item_chunking(
     assert [item.position for item in items] == list(range(1, 24))
     groups = [body for name, body in fake.calls if name == "sendMediaGroup"]
     assert [len(re.findall(rb"attach://file\d+", body)) for body in groups] == [10, 10, 3]
+    assert all(group.count(b"https://media.example/gallery") == 1 for group in groups)
     assert all(item.status == "sent" for item in items)
 
 
@@ -559,6 +658,11 @@ async def test_three_urls_and_cancel(bot_pipeline: BotPipelineFactory) -> None:
     delivery, items, _job = await app.delivery_rows(delivery_id)
     assert delivery.status == "sent" and [item.position for item in items] == [1, 2, 3]
     assert fake.count("sendMediaGroup") == 1
+    group = next(body for name, body in fake.calls if name == "sendMediaGroup")
+    for i, item in enumerate(items, 1):
+        url = f"https://media.example/{i}.png"
+        assert f'Источник: <a href="{url}">' in (item.caption or "")
+        assert group.count(url.encode()) == 1
 
     active_id = await app.accept("https://media.example/cancel.png")
     cancel_update = parse_update(
@@ -628,6 +732,11 @@ async def test_polling_burst_persists_backlog_and_checkpoint(
 
     poller = TelegramPollingService(app.gateway, accept, initial_offset=base)
     await asyncio.wait_for(poller.run(), timeout=60)
+    await poller.check_readiness()
+    assert fake.count("setMyCommands") == 1
+    assert {"help", "start", "file__on", "file__off", "extra"} <= {
+        entry["command"] for entry in fake.commands
+    }
     async with app.sessions() as session:
         rows = (
             (
@@ -886,6 +995,8 @@ async def test_failed_download_sends_terminal_failure_response(
     delivery, items, job = await app.delivery_rows(delivery_id)
     assert delivery.status == "sent" and job.status == "succeeded" and not items
     assert fake.count("sendMessage") == 1
+    body = json.loads(next(data for method, data in fake.calls if method == "sendMessage"))
+    assert 'Источник: <a href="https://media.example/missing.png">' in body["text"]
 
 
 @pytest.mark.integration
@@ -958,6 +1069,11 @@ async def test_mixed_collection_preserves_valid_telegram_order(
     await app.download_all(request_id)
     rows = await app.rows(request_id)
     assert rows["request"].status == "completed" and len(rows["assets"]) == 5
+    # Files converted by previous versions can lack a stored MIME type.
+    async with app.sessions.begin() as db:
+        for asset in rows["assets"]:
+            if asset.media_kind == "audio":
+                (await db.get_one(MediaAssetRow, asset.id)).mime_type = None
     delivery_id = await app.queue_delivery(request_id)
     await app.send_one()
     delivery, items, job = await app.delivery_rows(delivery_id)
@@ -967,3 +1083,8 @@ async def test_mixed_collection_preserves_valid_telegram_order(
         name for name, _body in fake.calls if name.startswith("send") and name != "sendMessage"
     ]
     assert sends == ["sendMediaGroup", "sendAudio", "sendPhoto", "sendDocument"]
+    group = next(body for name, body in fake.calls if name == "sendMediaGroup")
+    assert b'"width": 16' in group and b'"height": 16' in group and b'"duration": 1' in group
+    for method, body in fake.calls:
+        if method in sends:
+            assert body.count(b"https://media.example/mixed") == 1

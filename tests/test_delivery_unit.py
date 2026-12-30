@@ -7,6 +7,7 @@ import pytest
 from pydantic import SecretStr
 
 from mybots.db.models.delivery import DeliveryItemRow, DeliveryRow
+from mybots.telegram.attribution import SourceLink
 from mybots.telegram.client import TelegramBotApiClient
 from mybots.telegram.commands import parse_command
 from mybots.telegram.delivery import TelegramDeliveryAsset, TelegramDeliveryPlanner
@@ -56,6 +57,32 @@ def test_delivery_planner_chunks_and_preserves_mixed_order() -> None:
         "photo",
         "document",
     ]
+
+
+def test_source_on_every_long_text_chunk_is_escaped_only_once() -> None:
+    link = SourceLink("https://example.org/?x=1&y=2", "News & more")
+    messages = list(link.messages("x" * 3499 + "&<tag>"))
+    prefix = 'Источник: <a href="https://example.org/?x=1&amp;y=2">News &amp; more</a>\n'
+    assert messages == [prefix + "x" * 3499 + "&amp;", prefix + "&lt;tag&gt;"]
+
+
+async def test_delete_distinguishes_already_removed_message_from_other_errors() -> None:
+    descriptions = iter(["Bad Request: message to delete not found", "private detail"])
+
+    def respond(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(400, json={"ok": False, "description": next(descriptions)})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        gateway = TelegramGateway(
+            TelegramBotApiClient(
+                base_url="http://telegram.local", token=SecretStr("fixture"), client=http
+            )
+        )
+        with pytest.raises(TelegramApiError, match="message to delete not found"):
+            await gateway.delete_message(123, 456)
+        with pytest.raises(TelegramApiError, match="request failed") as error:
+            await gateway.delete_message(123, 456)
+        assert "private detail" not in str(error.value)
 
 
 def test_delivery_orm_matches_execution_migration_contract() -> None:

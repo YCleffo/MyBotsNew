@@ -30,6 +30,54 @@ python -m mybots.bot
 
 ## 2. Docker & Compose Deployment
 
+### Telegram-only production
+
+For a server without the Mini App, include `compose.telegram-only.yaml` last. It sets
+`APP_TELEGRAM_ONLY=true` and builds the `bot` stage without the frontend. Omit the
+Mini App, tunnel and GPU overlays on a CPU-only VPS. Set these values in the server's
+`.env` alongside the existing database, bot and local Telegram API settings.
+
+```dotenv
+APP_ENV=production
+COMPOSE_FILE=compose.yaml:compose.telegram.yaml:compose.telegram-only.yaml
+MYBOTS_IMAGE=mybots:telegram-only
+JOBS_CPU_CONCURRENCY=1
+JOBS_NETWORK_CONCURRENCY=2
+JOBS_PER_USER_CONCURRENCY=1
+DOWNLOADS_MAX_ITEMS_PER_REQUEST=10
+```
+
+Use a semicolon between Compose files on Windows. The concurrency settings above
+are a starting point for a 4 GB server. Follow the normal first startup and
+migration steps below. The bot does not require a public web origin or link secret.
+Run `docker compose exec -T mybots-app python -m mybots.diagnostics` and check
+`telegram_only=true`, `webapp_enabled=false` and `status=RUNNING`.
+
+When switching an existing installation, drain active uploads and jobs first.
+Stop its Mini App tunnel using the old Compose configuration. Change the Compose
+files and image tag, then rebuild and recreate only the app.
+
+```sh
+docker compose build mybots-app
+docker compose up -d --no-deps --no-build --wait mybots-app
+```
+
+The app accepts private messages, retains channel bindings and copies confirmed
+messages within Telegram. It skips gallery indexing, audio imports and bookmarks.
+New files live under `MEDIA_TEMP_ROOT/telegram-only` during processing and retries.
+Confirmed sends release them immediately. Scheduler maintenance retries cleanup
+every 30 seconds, including terminal failures and cancellations. Later audio and
+video-note actions can fetch the sent video again using its Telegram file ID.
+PostgreSQL still holds job and message metadata. The local Telegram Bot API manages
+its own data volume. Monitor free space for that volume and for temporary downloads.
+
+To restore the full app, drain the queue, remove the Telegram-only overlay, ensure
+`APP_TELEGRAM_ONLY=false`, restore the Mini App configuration and build the full
+image. Start the configured services again. Existing library files are untouched.
+Telegram-only downloads are never imported retroactively.
+
+### Standard deployment
+
 Use `compose.yaml` with an existing database at the matching revision. For a new volume, follow the [first startup sequence](../README.md#quick-start). Use a unique database password and set `APP_ENV=production`. Build the application once with `docker compose build mybots-app`. Both the migration service and the bot use `MYBOTS_IMAGE`. Only the bot receives the bot token.
 
 ```powershell
@@ -57,7 +105,7 @@ On Windows hosts with NVIDIA support in Docker, append `;compose.gpu.yaml` to `C
 
 Use `docker compose config --services` to confirm which services are selected. The unfiltered configuration contains secrets. Inspect health with `docker compose ps` and run diagnostics inside the running application so it can read the polling heartbeat. Allow at least one long poll for readiness. An API health check alone only confirms a local listener.
 
-Check the bot identity and private chat commands with `.\scripts\sync-telegram-menu.ps1`. Run it with `-Apply` after a release that changes commands. It reads the running application's command list, retains extra operator commands, updates the private menu and verifies the result. The default and language-specific scopes remain unchanged.
+The poller syncs the private command menu on startup and retains extra operator commands. The default and language-specific scopes remain unchanged. Check the bot identity and menu with `.\scripts\sync-telegram-menu.ps1`. If the startup sync failed, run the script with `-Apply` to retry and verify the result.
 
 ### Cookie Directory Mount
 Operator cookie files are mounted read-only into the application container:

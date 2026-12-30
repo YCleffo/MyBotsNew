@@ -214,7 +214,10 @@ class Runtime:
             async with session_factory() as session:
                 source_registry.report_mismatches(await source_repo.list_all(session))
 
-            storage_service = StorageService(settings.media.root, settings.media.temp_root)
+            telegram_only = settings.runtime.telegram_only
+            storage_service = StorageService(
+                settings.media.root, settings.media.temp_root, telegram_only=telegram_only
+            )
             ffmpeg = FfmpegRunner(settings.media.ffmpeg_bin)
             fetch_backend_registry = FetchBackendRegistry()
             fetch_backend_registry.register(
@@ -308,8 +311,9 @@ class Runtime:
                     storage_service,
                     cookie_profile_registry,
                 )
-                job_handler_registry.register(MediaWorker(workspace, "media_edit"))
-                job_handler_registry.register(MediaWorker(workspace, "telegram_import"))
+                if not telegram_only:
+                    job_handler_registry.register(MediaWorker(workspace, "media_edit"))
+                    job_handler_registry.register(MediaWorker(workspace, "telegram_import"))
                 job_handler_registry.register(
                     TelegramUpdateJobHandler(
                         TelegramUpdateRouter(
@@ -324,7 +328,12 @@ class Runtime:
                 )
                 job_handler_registry.register(TelegramCleanupJobHandler(telegram_gateway))
                 job_handler_registry.register(
-                    AudioDeliveryJobHandler(session_factory, telegram_gateway, storage_service)
+                    AudioDeliveryJobHandler(
+                        session_factory,
+                        telegram_gateway,
+                        storage_service,
+                        settings.media.ffmpeg_bin,
+                    )
                 )
                 job_handler_registry.register(
                     DeliveryJobHandler(
@@ -341,17 +350,20 @@ class Runtime:
                         ),
                     )
                 )
-                delivery_reconciler = DeliveryReconciler(delivery_repo, job_service)
-                download_service.set_delivery_reconciler(delivery_reconciler)
-            job_handler_registry.register(
-                AudioDerivationJobHandler(
-                    session_factory=session_factory,
-                    storage=storage_service,
-                    media=media_service,
-                    ffmpeg_bin=settings.media.ffmpeg_bin,
-                    media_probe=MediaProbe(settings.media.ffprobe_bin),
+                delivery_reconciler = DeliveryReconciler(
+                    delivery_repo, job_service, telegram_only=telegram_only
                 )
-            )
+                download_service.set_delivery_reconciler(delivery_reconciler)
+            if not telegram_only:
+                job_handler_registry.register(
+                    AudioDerivationJobHandler(
+                        session_factory=session_factory,
+                        storage=storage_service,
+                        media=media_service,
+                        ffmpeg_bin=settings.media.ffmpeg_bin,
+                        media_probe=MediaProbe(settings.media.ffprobe_bin),
+                    )
+                )
             job_handler_registry.freeze()
 
             # Background worker and scheduler
@@ -360,6 +372,7 @@ class Runtime:
                 job_service=job_service,
                 delivery_reconciler=delivery_reconciler,
                 terminal_reconciler=terminal_reconciler,
+                storage=storage_service,
             )
             await job_scheduler.start()
             stack.push_async_callback(job_scheduler.stop)
@@ -437,6 +450,7 @@ class Runtime:
 
             log.info(
                 "runtime_ready",
+                telegram_only=telegram_only,
                 postgres="ready",
                 schema=EXPECTED_ALEMBIC_REVISION,
                 workers=[w.worker_id for w in job_workers],

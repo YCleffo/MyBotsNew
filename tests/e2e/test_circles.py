@@ -103,11 +103,14 @@ async def test_circle_link_downloads_once_and_delivers_note(
     circle_app: telegram.BotPipeline,
 ) -> None:
     app = circle_app
-    request_id = await app.accept(f"/circle 0:00 1 https://media.example/{uuid4().hex}.mp4")
+    url = f"https://media.example/{uuid4().hex}.mp4"
+    request_id = await app.accept(f"/circle 0:00 1 {url}")
     await app.download_all(request_id)
     delivery_id = await app.queue_delivery(request_id)
     await app.send_one()
     job = await _assert_sent(app, delivery_id, 42)
+    upload = next(body for method, body in app.fake.calls if method == "sendVideoNote")
+    assert b'name="reply_markup"' in upload and url.encode() in upload
     assert job.payload["start"] == 0 and job.payload["duration"] == 1
     _, items, _ = await app.delivery_rows(delivery_id)
     assert len(items) == 1 and items[0].status == "sent"

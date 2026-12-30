@@ -1,14 +1,38 @@
 """Command grammar, input selection and the local Bot API staging boundary."""
 
+import os
+from io import BytesIO
 from pathlib import Path
 
 import pytest
 
 from mybots.downloads.models import DownloadAction
 from mybots.media.video_note import VideoNoteError
+from mybots.storage.service import StorageError, StorageService
 from mybots.telegram.channels import parse_channel
 from mybots.telegram.commands import ParsedCommand, parse_command, tagged_action
+from mybots.telegram.models import parse_message
 from mybots.telegram.notes import attached_video, clip_options, copy_local_video
+
+
+def test_telegram_only_storage_cannot_publish_to_library(tmp_path: Path) -> None:
+    storage = StorageService(tmp_path / "library", tmp_path / "tmp", telegram_only=True)
+    with pytest.raises(StorageError, match="disabled"):
+        storage.write_stream(BytesIO(b"media"), "assets/old/original")
+    assert not storage.root.exists()
+    fresh = storage.temporary_path(".video")
+    stale = storage.temporary_path(".mp4")
+    os.utime(stale, (1, 1))
+    key = "transient/test/original"
+    storage.write_stream(BytesIO(b"pending"), key)
+    pending = storage.resolve_path(key)
+    os.utime(pending, (1, 1))
+    storage.prune_staging()
+    assert not stale.exists() and fresh.exists() and pending.exists()
+    with pytest.raises(StorageError):
+        storage.discard_transient("assets/old/original")
+    storage.discard_transient(key)
+    assert not pending.exists()
 
 
 @pytest.mark.parametrize(
@@ -40,6 +64,31 @@ def test_media_tags_must_be_separate_words() -> None:
     assert tagged_action("@Music\nhttps://example.test/video") == DownloadAction.AUDIO
     assert tagged_action("@pic") == DownloadAction.IMAGE
     assert tagged_action("@file") == DownloadAction.DOCUMENT
+
+
+@pytest.mark.parametrize(
+    ("field", "entities"), [("text", "entities"), ("caption", "caption_entities")]
+)
+def test_hidden_source_uses_utf16_positions_and_preserves_following_urls(
+    field: str, entities: str
+) -> None:
+    message = parse_message(
+        {
+            "message_id": 4,
+            "chat": {"id": 123},
+            field: "🎬 Сайт @video https://example.org/2",
+            entities: [
+                {"type": "text_link", "offset": 3, "length": 4, "url": "https://example.org/1"}
+            ],
+        }
+    )
+    assert message and message.text
+    assert message.text.split() == [
+        "🎬",
+        "https://example.org/1",
+        "@video",
+        "https://example.org/2",
+    ]
 
 
 def test_channel_from_command_or_forwarded_post() -> None:

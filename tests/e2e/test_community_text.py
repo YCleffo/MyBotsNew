@@ -44,7 +44,10 @@ async def test_text_only_post_survives_telegram_retry_without_downloading_assets
     await app.send_one()
     pending, items, job = await app.delivery_rows(delivery_id)
     assert pending.status != "sent" and job.status == "retry_wait"
-    assert items == [] and job.payload["text"] == html.escape(post.description)
+    expected = (
+        f'Источник: <a href="{community.POST}">Generic Web</a>\n{html.escape(post.description)}'
+    )
+    assert items == [] and job.payload["text"] == expected
     await app.retry_now(job.id)
     await app.send_one()
     delivered, items, finished = await app.delivery_rows(delivery_id)
@@ -55,7 +58,7 @@ async def test_text_only_post_survives_telegram_retry_without_downloading_assets
     assert [name for name, _ in sends] == ["sendMessage", "sendMessage"]
     assert sends[0][1] == sends[1][1]
     payload = json.loads(sends[-1][1])
-    assert payload["text"] == html.escape(post.description)
+    assert payload["text"] == expected
     assert payload["chat_id"] == 777 and payload["reply_parameters"]["message_id"] == 42
     assert payload["parse_mode"] == "HTML" and not app.calls
 

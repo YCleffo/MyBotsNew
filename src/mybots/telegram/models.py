@@ -72,6 +72,42 @@ def parse_chat(data: dict[str, Any]) -> TelegramChat:
     )
 
 
+def _message_text(message: dict[str, Any]) -> str | None:
+    """Expand hidden HTTP links at Telegram's UTF-16 offsets, preserving link order."""
+    field = "text" if isinstance(message.get("text"), str) else "caption"
+    text = message.get(field)
+    if not isinstance(text, str):
+        return None
+    entities = message.get("entities" if field == "text" else "caption_entities")
+    if not isinstance(entities, list):
+        return text
+    encoded = text.encode("utf-16-le")
+    parts: list[str] = []
+    cursor = 0
+    for raw in cast(list[object], entities):
+        if not isinstance(raw, dict):
+            continue
+        entity = cast(dict[str, object], raw)
+        url = entity.get("url")
+        offset, length = entity.get("offset"), entity.get("length")
+        if (
+            entity.get("type") != "text_link"
+            or not isinstance(url, str)
+            or not url.lower().startswith(("https://", "http://"))
+            or type(offset) is not int
+            or type(length) is not int
+            or not cursor <= offset * 2 < (offset + length) * 2 <= len(encoded)
+        ):
+            continue
+        parts.append(encoded[cursor : offset * 2].decode("utf-16-le", errors="replace"))
+        parts.append(f" {url} ")
+        cursor = (offset + length) * 2
+    if not parts:
+        return text
+    parts.append(encoded[cursor:].decode("utf-16-le", errors="replace"))
+    return "".join(parts).strip()
+
+
 def parse_message(parsed_message: dict[str, Any]) -> TelegramMessage | None:
     if not isinstance(parsed_message.get("chat"), dict):
         return None
@@ -81,11 +117,7 @@ def parse_message(parsed_message: dict[str, Any]) -> TelegramMessage | None:
         message_id=int(parsed_message["message_id"]),
         chat=parse_chat(chat_data),
         from_user=parse_user(cast(dict[str, Any], sender)) if isinstance(sender, dict) else None,
-        text=parsed_message["text"]
-        if isinstance(parsed_message.get("text"), str)
-        else (
-            parsed_message["caption"] if isinstance(parsed_message.get("caption"), str) else None
-        ),
+        text=_message_text(parsed_message),
         message_thread_id=parsed_message["message_thread_id"]
         if isinstance(parsed_message.get("message_thread_id"), int)
         else None,

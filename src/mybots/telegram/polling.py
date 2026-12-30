@@ -10,7 +10,7 @@ from tempfile import NamedTemporaryFile, gettempdir
 
 import structlog
 
-from mybots.telegram.errors import TelegramApiError
+from mybots.telegram.errors import TelegramApiError, TelegramTransportError
 from mybots.telegram.gateway import TelegramGateway
 from mybots.telegram.models import TelegramUpdate
 
@@ -54,6 +54,11 @@ class TelegramPollingService:
     async def check_readiness(self) -> None:
         me = await self._gateway.get_me()
         log.info("telegram_gateway_ready", bot_id=me.id, username=me.username)
+        try:
+            async with asyncio.timeout(5):
+                await self._gateway.sync_private_commands()
+        except (TimeoutError, TelegramApiError, TelegramTransportError):
+            log.warning("telegram_menu_sync_failed", bot_id=me.id)
 
     def stop(self) -> None:
         self._stopping.set()

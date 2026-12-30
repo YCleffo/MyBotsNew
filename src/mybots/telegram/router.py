@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import html
 import re
+from contextlib import nullcontext
 from datetime import UTC, datetime
 from uuid import UUID, uuid4
 
@@ -26,10 +28,20 @@ from mybots.delivery.service import DeliveryService
 from mybots.downloads.models import DownloadAction
 from mybots.downloads.service import DownloadRequestService
 from mybots.downloads.url_extractor import extract_urls
+from mybots.jobs.models import JobResourceClass
 from mybots.jobs.service import JobService
 from mybots.media.video_note import VideoNoteError
+from mybots.telegram.attribution import asset_links
 from mybots.telegram.channels import CHANNEL_COMMANDS, channel_command
-from mybots.telegram.commands import HELP, parse_command, tagged_action
+from mybots.telegram.cleanup import enqueue_cleanup
+from mybots.telegram.commands import (
+    LIBRARY_COMMANDS,
+    ParsedCommand,
+    help_text,
+    parse_command,
+    tagged_action,
+)
+from mybots.telegram.errors import TelegramApiError, TelegramTransportError
 from mybots.telegram.gallery import gallery_command
 from mybots.telegram.gateway import TelegramGateway
 from mybots.telegram.models import (
@@ -90,6 +102,11 @@ class TelegramUpdateRouter:
             )
         )
         self._owner = self._ops.settings.telegram.owner_id
+        self._telegram_only = self._ops.settings.runtime.telegram_only
+        self._help = help_text(
+            telegram_only=self._telegram_only,
+            maximum=self._ops.settings.downloads.max_items_per_request,
+        )
 
     async def initial_offset(self) -> int | None:
         async with self._session_factory() as session:
@@ -105,6 +122,7 @@ class TelegramUpdateRouter:
 
     async def process_persisted(self, update_id: int) -> None:
         callback_info: tuple[TelegramUpdate, TelegramCallbackQuery] | None = None
+        progress: Target | None = None
         async with self._session_factory() as session:
             async with session.begin():
                 row = await session.get(TelegramUpdateRow, update_id, with_for_update=True)
@@ -118,15 +136,41 @@ class TelegramUpdateRouter:
                     callback_info = (update, update.callback_query)
                 else:
                     message = update.message
-                    if message is None or message.from_user is None:
+                    if message is None or message.from_user is None or message.from_user.is_bot:
+                        await self._updates.mark_processed(session, update.update_id)
+                        return
+                    private = (
+                        message.chat.type == "private" and message.chat.id == message.from_user.id
+                    )
+                    if self._telegram_only and not private:
                         await self._updates.mark_processed(session, update.update_id)
                         return
                     user, chat = await self._resolve_identity(session, message)
                     if user.status != UserStatus.ACTIVE:
                         await self._updates.mark_processed(session, update.update_id)
                         return
+                    command = parse_command(message.text or "")
+                    urls = extract_urls(message.text or "")
+                    reply_id: int | None = message.message_id
                     try:
-                        response = await self._dispatch(session, update, message, user.id, chat.id)
+                        actor = await actor_for(session, user.id, self._owner)
+                        target = Target(
+                            chat.id,
+                            message.chat.id,
+                            update.update_id,
+                            message.message_id,
+                            message.message_thread_id,
+                            remove_input=(
+                                private
+                                and bool((message.raw or {}).get("text"))
+                                and bool(command or urls)
+                                and (
+                                    self._telegram_only
+                                    or not (urls and actor.preferences.keep_links)
+                                )
+                            ),
+                        )
+                        response = await self._dispatch(session, message, actor, target, command)
                     except (VideoNoteError, Problem) as exc:
                         response = html.escape(str(exc))
                     except (
@@ -135,6 +179,16 @@ class TelegramUpdateRouter:
                         InputSizeLimitError,
                     ):
                         response = "Не удалось разобрать ссылку. Отправьте один полный адрес http или https. Список сайтов — /sources."
+                    else:
+                        # A deferred or rejected link still has a text response. Only
+                        # accepted submissions return None and have a durable intent.
+                        if target.remove_input and (not urls or response is None):
+                            await enqueue_cleanup(
+                                session, self._jobs, actor.id, message.chat.id, message.message_id
+                            )
+                            reply_id = None
+                        if private and urls and response is None:
+                            progress = target
                     if response is not None:
                         await self._delivery.enqueue_telegram_text(
                             session,
@@ -143,12 +197,21 @@ class TelegramUpdateRouter:
                             user_id=user.id,
                             chat_id=chat.id,
                             telegram_chat_id=message.chat.id,
-                            reply_to_message_id=message.message_id,
+                            reply_to_message_id=reply_id,
                             message_thread_id=message.message_thread_id,
                             text=response,
-                            reply_markup=markup(message, self._ws),
+                            reply_markup=None if self._telegram_only else markup(message, self._ws),
                         )
                     await self._updates.mark_processed(session, update.update_id)
+
+        if progress is not None:
+            try:
+                async with asyncio.timeout(3):
+                    await self._gateway.send_chat_action(
+                        progress.telegram_id, "typing", message_thread_id=progress.thread_id
+                    )
+            except (TimeoutError, TelegramApiError, TelegramTransportError):
+                log.warning("telegram_progress_unavailable", chat_id=progress.telegram_id)
 
         if callback_info is not None:
             cb_update, cb_query = callback_info
@@ -177,6 +240,12 @@ class TelegramUpdateRouter:
             else callback_query.from_user.id
         )
         msg_id = callback_query.message.message_id if callback_query.message else None
+        if self._telegram_only and (
+            callback_query.message is None
+            or callback_query.message.chat.type != "private"
+            or chat_id != callback_query.from_user.id
+        ):
+            return
 
         if not data.startswith("act:"):
             return
@@ -230,7 +299,11 @@ class TelegramUpdateRouter:
                         item = await s.get(MediaItemRow, tok.media_item_id)
                         desc = item.description if item else None
                 audio_asset_id = None
-                if tok.action_kind == "audio" and tok.media_item_id is not None:
+                if (
+                    not self._telegram_only
+                    and tok.action_kind == "audio"
+                    and tok.media_item_id is not None
+                ):
                     audio_asset = (
                         (
                             await s.execute(
@@ -294,6 +367,18 @@ class TelegramUpdateRouter:
                 return
 
             clean_desc = normalize_text(description)
+            if action_token.asset_id and token_owner_id and action_token.request_id:
+                aid = action_token.asset_id
+                async with (
+                    nullcontext(session) if session is not None else self._session_factory()
+                ) as db:
+                    links = await asset_links(db, token_owner_id, [aid], action_token.request_id)
+                if aid in links:
+                    for message in links[aid].messages(clean_desc):
+                        await self._gateway.send_message(
+                            chat_id, message, reply_to_message_id=msg_id
+                        )
+                    return
             chunks = [clean_desc[i : i + 4000] for i in range(0, len(clean_desc), 4000)]
             for chunk in chunks:
                 await self._gateway.send_message(
@@ -317,6 +402,7 @@ class TelegramUpdateRouter:
                     if callback_query.message
                     else None,
                     key=f"note:callback:{callback_query.id}",
+                    request_id=action_token.request_id,
                     source={
                         "asset_id": str(action_token.asset_id),
                         "original_id": str(action_token.delivery_id),
@@ -356,6 +442,33 @@ class TelegramUpdateRouter:
         elif action_token.action_kind == "audio" and token_owner_id and media_item_id:
 
             async def _enqueue_job(s: AsyncSession) -> None:
+                source = (
+                    await s.get(MediaAssetRow, action_token.asset_id)
+                    if action_token.asset_id
+                    else None
+                )
+                if self._telegram_only or (source and source.storage_key.startswith("transient/")):
+                    if not source or not action_token.delivery_id:
+                        return
+                    await self._jobs.enqueue(
+                        s,
+                        "audio_send",
+                        JobResourceClass.CPU,
+                        f"audio_send:{callback_query.id}",
+                        {
+                            "media_item_id": str(media_item_id),
+                            "chat_id": chat_id,
+                            "asset_id": str(source.id),
+                            "original_id": str(action_token.delivery_id),
+                        },
+                        owner_user_id=token_owner_id,
+                        request_id=action_token.request_id,
+                        dedupe_key=f"audio_send:{source.id}:{chat_id}:temporary",
+                        priority=40,
+                        max_attempts=3,
+                        timeout_seconds=1200,
+                    )
+                    return
                 await send_audio(
                     s,
                     self._jobs,
@@ -373,10 +486,6 @@ class TelegramUpdateRouter:
                 async with self._session_factory() as s:
                     async with s.begin():
                         await _enqueue_job(s)
-
-            await self._gateway.send_message(
-                chat_id, "Извлечение аудио запущено...", reply_to_message_id=msg_id
-            )
 
     async def _resolve_identity(self, session: AsyncSession, message: TelegramMessage):
         if message.from_user is None:
@@ -405,31 +514,25 @@ class TelegramUpdateRouter:
     async def _dispatch(
         self,
         session: AsyncSession,
-        update: TelegramUpdate,
         message: TelegramMessage,
-        user_id: UUID,
-        chat_id: UUID,
+        actor: Actor,
+        target: Target,
+        command: ParsedCommand | None,
     ) -> str | None:
         text = message.text or ""
-        command = parse_command(text)
-        actor = await actor_for(session, user_id, self._owner)
-        target = Target(
-            chat_id,
-            message.chat.id,
-            update.update_id,
-            message.message_id,
-            message.message_thread_id,
-        )
+        user_id = actor.id
         ws = self._ws
         if command and command.name == "/start" and command.argument.startswith("i_"):
             private_only(message)
             await identity.consume(session, "invite", command.argument[2:], actor.id)
-            return "Доступ открыт.\n\n" + HELP
+            return "Доступ открыт.\n\n" + self._help
         actor.check()
         if command:
             name = command.name
+            if self._telegram_only and name in LIBRARY_COMMANDS:
+                return "Медиатека отключена. Пришлите ссылку для загрузки в этот чат. Каналы — /mirrors."
             if name in ("/start", "/help"):
-                return HELP + (
+                return self._help + (
                     "\n\n/admin — управление ботом"
                     if actor.admin and message.chat.type == "private"
                     else ""
@@ -541,32 +644,27 @@ class TelegramUpdateRouter:
                 return (
                     "Откройте MyBots по кнопке ниже. Для входа с компьютера используйте /browser."
                 )
-            return "Неизвестная команда. Используйте /help."
+            raise Problem("Неизвестная команда. Используйте /help.")
         raw = message.raw or {}
         if message.chat.type == "private" and any(
             raw.get(k)
             for k in ("photo", "audio", "voice", "document", "video", "video_note", "animation")
         ):
-            if attached_track(raw, actor.telegram_id):
+            if not self._telegram_only and attached_track(raw, actor.telegram_id):
                 await queue_import(session, self._jobs, actor, target, raw)
                 return None
             if actor.preferences.auto_circle and attached_video(raw):
                 await self._note(session, actor, target, 0, 60)
                 return None
             if not extract_urls(text):
+                if self._telegram_only:
+                    return "Пришлите ссылку для загрузки. Для кружочка ответьте на видео командой /circle."
                 if actor.policy.audio_archive and (raw.get("audio") or raw.get("voice")):
                     return await queue_import(session, self._jobs, actor, target, raw)
                 return "Ответьте на вложение командой /save, чтобы сохранить его в медиатеку. Для видео также доступны /circle и /remux."
-        urls = extract_urls(text)
-        if not urls:
+        if not extract_urls(text):
             return "Отправьте ссылку или используйте /help. Для кружочка ответьте на видео командой /circle."
-        remaining = text
-        for url in urls:
-            remaining = remaining.replace(url, " ")
-        plain_link = not (message.raw or {}).get("caption") and not remaining.strip(" \t\r\n,;")
-        return await self._submit(
-            session, actor, target, text, tagged_action(text), plain_link=plain_link
-        )
+        return await self._submit(session, actor, target, text, tagged_action(text))
 
     async def _note(
         self, db: AsyncSession, actor: Actor, target: Target, start: int, duration: int
@@ -577,7 +675,7 @@ class TelegramUpdateRouter:
             user_id=actor.id,
             chat_id=target.chat_id,
             telegram_chat_id=target.telegram_id,
-            reply_to_message_id=target.message_id,
+            reply_to_message_id=target.reply_id,
             message_thread_id=target.thread_id,
             key=f"note:update:{target.update_id}",
             source={"start": start, "duration": duration, "update_id": target.update_id},
@@ -592,7 +690,6 @@ class TelegramUpdateRouter:
         action: DownloadAction | None,
         start: int = 0,
         duration: int = 60,
-        plain_link: bool = False,
     ) -> str | None:
         if len(value) > 4096:
             raise Problem("Разделите сообщение на части до 4096 символов.")
@@ -600,29 +697,6 @@ class TelegramUpdateRouter:
         result = await self._ops.submit(db, actor, item, target)
         if result.deferred:
             return "Загрузка отложена. Она запустится автоматически после обслуживания."
-        if target.telegram_id > 0:
-            if plain_link and not actor.preferences.keep_links and target.message_id is not None:
-                try:
-                    await self._gateway.delete_message(target.telegram_id, target.message_id)
-                except Exception as exc:
-                    log.warning(
-                        "telegram_incoming_delete_failed",
-                        chat_id=target.telegram_id,
-                        message_id=target.message_id,
-                        error=str(exc),
-                    )
-            try:
-                await self._gateway.send_message(
-                    target.telegram_id,
-                    "Принял ссылку. Начинаю скачивание...",
-                    message_thread_id=target.thread_id,
-                )
-            except Exception as exc:
-                log.warning(
-                    "telegram_status_send_failed",
-                    chat_id=target.telegram_id,
-                    error=str(exc),
-                )
         return None
 
     async def _history(self, db: AsyncSession, actor: Actor, active: bool) -> str:
@@ -671,12 +745,12 @@ class TelegramUpdateRouter:
         if argument:
             query = query.where(cast(DownloadRequestRow.id, String).endswith(argument.lower()))
         ids = (
-            await session.scalars(
-                query.order_by(DownloadRequestRow.created_at.desc()).limit(2 if argument else 1)
-            )
+            await session.scalars(query.order_by(DownloadRequestRow.created_at.desc()).limit(2))
         ).all()
         if not ids:
             return "Нет активной загрузки для отмены."
         if len(ids) != 1:
+            if not argument:
+                return "В очереди несколько загрузок. Выберите команду отмены у нужной задачи в /queue."
             return "Номер совпал у нескольких загрузок. Отмену не выполнял."
         return (await self._ops.cancel(session, actor, ids[0])).message

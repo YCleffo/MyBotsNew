@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import os
 import tempfile
+import time
 from collections.abc import AsyncGenerator, AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -24,18 +25,25 @@ class StorageError(ValueError):
 
 
 class StorageService:
-    def __init__(self, root: Path, temp_root: Path | None = None) -> None:
+    def __init__(
+        self, root: Path, temp_root: Path | None = None, *, telegram_only: bool = False
+    ) -> None:
+        self.telegram_only = telegram_only
         self.root = root.resolve()
-        self.temp_root = (temp_root or root).resolve()
-        self.root.mkdir(parents=True, exist_ok=True)
+        temp = (temp_root or root).resolve()
+        self.transient_root = temp / "telegram-only"
+        self.temp_root = self.transient_root / "work" if telegram_only else temp
+        if not telegram_only:
+            self.root.mkdir(parents=True, exist_ok=True)
         self.temp_root.mkdir(parents=True, exist_ok=True)
 
     def _path(self, storage_key: str) -> Path:
         key = PurePosixPath(storage_key)
         if not storage_key or key.is_absolute() or ".." in key.parts or "\\" in storage_key:
             raise StorageError("storage_key must be a non-empty relative POSIX path")
-        path = (self.root / Path(*key.parts)).resolve()
-        if self.root not in path.parents:
+        root = self.transient_root if storage_key.startswith("transient/") else self.root
+        path = (root / Path(*key.parts)).resolve()
+        if root not in path.parents:
             raise StorageError("storage_key escapes storage root")
         return path
 
@@ -58,12 +66,40 @@ class StorageService:
         return StoredObject(storage_key, size, digest.hexdigest())
 
     def publish(self, temporary_path: Path, storage_key: str) -> None:
+        if self.telegram_only and not storage_key.startswith("transient/"):
+            raise StorageError("Permanent storage is disabled")
         temporary_path = temporary_path.resolve()
         if self.temp_root not in temporary_path.parents:
             raise StorageError("temporary file is outside the temporary root")
         destination = self._path(storage_key)
         destination.parent.mkdir(parents=True, exist_ok=True)
         os.replace(temporary_path, destination)
+
+    def discard_transient(self, storage_key: str) -> None:
+        path = self._path(storage_key)
+        if path.parent.parent != self.transient_root / "transient" or not storage_key.startswith(
+            "transient/"
+        ):
+            raise StorageError("Expected a transient asset")
+        path.unlink(missing_ok=True)
+        # Another variant may still be waiting for delivery.
+        try:
+            path.parent.rmdir()
+        except OSError:
+            pass
+
+    def prune_staging(self) -> None:
+        """Collect abandoned partial writes after a crash. Published files use DB state."""
+        folder = self.transient_root / "work"
+        if folder.resolve() != folder:
+            return
+        cutoff = time.time() - 86400
+        for path in folder.glob("mybots-*"):
+            try:
+                if not path.is_symlink() and path.is_file() and path.stat().st_mtime < cutoff:
+                    path.unlink(missing_ok=True)
+            except FileNotFoundError:
+                continue
 
     def write_stream(self, chunks: BinaryIO, storage_key: str) -> StoredObject:
         temporary = self.temporary_path()

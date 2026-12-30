@@ -1,0 +1,8 @@
+# Use after compose.yaml and compose.telegram.yaml, without Mini App or tunnels.
+services:
+  mybots-app:
+    build:
+      target: bot
+    environment:
+      APP_TELEGRAM_ONLY: "true"
+      WEBAPP_ENABLED: "false"

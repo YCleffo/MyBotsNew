@@ -13,11 +13,16 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from mybots.core.errors import PermanentJobError, RetryableJobError
 from mybots.db.models.delivery import TelegramFileCacheRow
-from mybots.db.models.media import MediaAssetRow
+from mybots.db.models.media import MediaAssetRow, MediaItemRow
 from mybots.jobs.models import JobExecutionContext, JobResult
+from mybots.media.ffmpeg import FfmpegError, FfmpegRunner
+from mybots.media.probe import LOCAL_FORMATS
+from mybots.media.video_note import VideoNoteError
 from mybots.storage.service import StorageService
+from mybots.telegram.attribution import asset_links
 from mybots.telegram.errors import TelegramApiError, TelegramTransportError
 from mybots.telegram.gateway import TelegramGateway
+from mybots.telegram.notes import delivered_video
 
 
 class AudioDeliveryJobHandler:
@@ -28,10 +33,68 @@ class AudioDeliveryJobHandler:
         session_factory: async_sessionmaker[AsyncSession],
         gateway: TelegramGateway,
         storage: StorageService,
+        ffmpeg_bin: str = "ffmpeg",
     ) -> None:
         self.sessions = session_factory
         self.gateway = gateway
         self.storage = storage
+        self.ffmpeg = FfmpegRunner(ffmpeg_bin, timeout_seconds=900)
+
+    async def _from_video(
+        self, context: JobExecutionContext, chat_id: int, original_id: UUID, asset_id: UUID
+    ) -> JobResult:
+        owner = context.job.owner_user_id
+        if not owner or chat_id <= 0:
+            raise PermanentJobError("Missing private delivery", "invalid_audio_delivery")
+        async with self.sessions() as db:
+            links = await asset_links(db, owner, [asset_id], context.job.request_id)
+            item = await db.scalar(
+                select(MediaItemRow).join(MediaAssetRow).where(MediaAssetRow.id == asset_id)
+            )
+        if item is None or asset_id not in links:
+            raise PermanentJobError("Missing video source", "source_asset_missing")
+        caption = links[asset_id].caption
+        output = self.storage.temporary_path(".m4a")
+        try:
+            async with delivered_video(
+                self.sessions, self.storage, self.gateway, owner, chat_id, original_id, asset_id
+            ) as video:
+                await self.ffmpeg.run(
+                    [
+                        "-y",
+                        "-protocol_whitelist",
+                        "file",
+                        "-format_whitelist",
+                        LOCAL_FORMATS,
+                        "-i",
+                        str(video),
+                        "-vn",
+                        "-c:a",
+                        "aac",
+                        "-b:a",
+                        "192k",
+                        str(output),
+                    ],
+                    output=output,
+                )
+            context.raise_if_cancelled()
+            await self.gateway.send_audio(
+                chat_id,
+                output,
+                filename="audio.m4a",
+                caption=caption,
+                title=item.title,
+                performer=item.author_name,
+                duration=max(1, (item.duration_ms + 500) // 1000) if item.duration_ms else None,
+            )
+        except (VideoNoteError, FfmpegError):
+            await self.gateway.send_message(chat_id, f"Не удалось извлечь аудио.\n{caption}")
+            raise PermanentJobError("Audio extraction failed", "ffmpeg_extraction_failed") from None
+        except (TelegramApiError, TelegramTransportError) as exc:
+            raise self._telegram_error(exc) from exc
+        finally:
+            output.unlink(missing_ok=True)
+        return JobResult(True, {"source_asset_id": str(asset_id)})
 
     async def execute(
         self, context: JobExecutionContext, payload: Mapping[str, object]
@@ -46,32 +109,54 @@ class AudioDeliveryJobHandler:
             ) from exc
 
         context.raise_if_cancelled()
-        async with self.sessions() as session:
-            asset = (
-                (
-                    await session.execute(
-                        select(MediaAssetRow)
-                        .where(
-                            MediaAssetRow.media_item_id == media_item_id,
-                            MediaAssetRow.media_kind == "audio",
-                            MediaAssetRow.state == "available",
-                        )
-                        .order_by((MediaAssetRow.variant_key == f"audio:{quality}").desc())
-                    )
-                )
-                .scalars()
-                .first()
+        if "original_id" in payload:
+            return await self._from_video(
+                context, chat_id, UUID(str(payload["original_id"])), UUID(str(payload["asset_id"]))
             )
-            if asset is None:
+        if self.storage.telegram_only:
+            raise PermanentJobError("Library audio is disabled", "library_unavailable")
+        async with self.sessions() as session:
+            row = (
+                await session.execute(
+                    select(MediaAssetRow, MediaItemRow)
+                    .join(MediaItemRow, MediaItemRow.id == MediaAssetRow.media_item_id)
+                    .where(
+                        MediaAssetRow.media_item_id == media_item_id,
+                        MediaAssetRow.media_kind == "audio",
+                        MediaAssetRow.state == "available",
+                    )
+                    .order_by((MediaAssetRow.variant_key == f"audio:{quality}").desc())
+                    .limit(1)
+                )
+            ).first()
+            if row is None:
                 raise RetryableJobError("Audio derivative is not available", "audio_not_ready")
+            asset, item = row
+            duration_ms = asset.duration_ms or item.duration_ms
+            duration = max(1, (duration_ms + 500) // 1000) if duration_ms else None
+            title, performer = item.title, item.author_name
             cached = await session.get(TelegramFileCacheRow, asset.id)
             asset_id, storage_key = asset.id, asset.storage_key
             file_id = cached.file_id if cached is not None else None
+            caption = None
+            if context.job.owner_user_id:
+                links = await asset_links(
+                    session, context.job.owner_user_id, [asset_id], context.job.request_id
+                )
+                if asset_id in links:
+                    caption = links[asset_id].caption
 
         response: object | None = None
         if file_id:
             try:
-                response = await self.gateway.send_audio_by_file_id(chat_id, file_id)
+                response = await self.gateway.send_audio_by_file_id(
+                    chat_id,
+                    file_id,
+                    caption=caption,
+                    duration=duration,
+                    title=title,
+                    performer=performer,
+                )
             except TelegramApiError as exc:
                 if exc.status_code != 400:
                     raise self._telegram_error(exc) from exc
@@ -83,7 +168,14 @@ class AudioDeliveryJobHandler:
                 raise RetryableJobError("Audio file is missing", "audio_file_missing")
             context.raise_if_cancelled()
             try:
-                response = await self.gateway.send_audio(chat_id, path)
+                response = await self.gateway.send_audio(
+                    chat_id,
+                    path,
+                    caption=caption,
+                    duration=duration,
+                    title=title,
+                    performer=performer,
+                )
             except (TelegramApiError, TelegramTransportError) as exc:
                 raise self._telegram_error(exc) from exc
 

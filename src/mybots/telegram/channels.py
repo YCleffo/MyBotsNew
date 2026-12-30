@@ -13,6 +13,7 @@ from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from mybots.core.ids import new_id
+from mybots.core.presentation import source_caption
 from mybots.db.models.sources import SourceRow
 from mybots.db.repositories.delivery import DeliveryRepositoryImpl
 from mybots.delivery.models import Delivery, DeliveryTargetKind
@@ -169,7 +170,7 @@ async def change_channel(
         if not changed:
             raise Problem("Нет привязок. " + _BIND_HELP, 404)
         return (
-            "Включена публикация новых загрузок без подписей."
+            "Включена публикация новых загрузок с подписью и ссылкой на источник."
             if enabled
             else "Публикация остановлена."
         ) + f" Каналов по источникам — {len(changed)}."
@@ -327,14 +328,19 @@ async def enqueue_copies(
 
 
 async def index_links(
-    session: AsyncSession, delivery: Delivery, jobs: JobService, repository: DeliveryRepositoryImpl
+    session: AsyncSession,
+    delivery: Delivery,
+    jobs: JobService,
+    repository: DeliveryRepositoryImpl,
+    *,
+    save: bool = True,
 ) -> None:
     """Archive eligible cards after confirmed delivery. Channel copies contain only canonical links."""
     if not delivery.download_request_id or delivery.target_kind != DeliveryTargetKind.TELEGRAM:
         return
     records = await session.execute(
         text("""
-        SELECT DISTINCT s.adapter_key,m.canonical_url,m.title,p.audio_archive,
+        SELECT DISTINCT s.adapter_key,s.title,m.canonical_url,m.title,p.audio_archive,
               r.id AS rule,t.target_key
         FROM downloads.requests q JOIN downloads.request_items i ON i.request_id=q.id AND i.status='completed'
         JOIN sources.sources s ON s.id=i.source_id AND s.capabilities->>'links_only'='true'
@@ -353,8 +359,8 @@ async def index_links(
         },
     )
     groups: dict[tuple[UUID, int], list[str]] = {}
-    for source, url, title, archive, rule, target in records:
-        if archive:
+    for source, source_title, url, title, archive, rule, target in records:
+        if save and archive:
             await session.execute(
                 text("""
                 INSERT INTO gallery.bookmarks(id,user_id,source_key,url,title)
@@ -364,9 +370,9 @@ async def index_links(
                 {"uid": delivery.user_id, "source": source, "url": url, "title": title},
             )
         if target:
-            groups.setdefault((rule, int(target)), []).append(url)
+            groups.setdefault((rule, int(target)), []).append(source_caption(url, source_title))
     for (rule, channel), links in groups.items():
-        for index, url in enumerate(links):
+        for index, caption in enumerate(links):
             key = f"card:{delivery.id}:{rule}:{index}"
             intent = await repository.create_intent(
                 session,
@@ -388,7 +394,7 @@ async def index_links(
                     "rule": str(rule),
                     "from_chat": delivery.telegram_chat_id,
                     "message_ids": [],
-                    "text": html.escape(url),
+                    "text": caption,
                     "card": True,
                 },
                 owner_user_id=delivery.user_id,

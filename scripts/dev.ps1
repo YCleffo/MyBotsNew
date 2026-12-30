@@ -120,6 +120,9 @@ try {
         $compose += @("-f", "compose.yaml")
         if ($containerApi) { $compose += @("-f", "compose.telegram.yaml") }
         $compose += @("-f", "compose.gpu.yaml")
+        if (($env:COMPOSE_FILE -split ";") -contains "compose.telegram-only.yaml") {
+            $compose += @("-f", "compose.telegram-only.yaml")
+        }
     }
     $compose += @("up", "--build", "--remove-orphans")
 

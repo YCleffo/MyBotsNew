@@ -20,8 +20,9 @@ from mybots.jobs.models import JobExecutionContext, JobResult
 from mybots.jobs.service import JobService
 from mybots.media.video_note import VideoNoteEncoder, VideoNoteError
 from mybots.storage.service import StorageService
+from mybots.storage.transient import release_transient
+from mybots.telegram.attribution import asset_links, failure_text
 from mybots.telegram.channels import enqueue_copies, index_links, still_bound
-from mybots.telegram.cleanup import after_file_sent
 from mybots.telegram.delivery import (
     TelegramDeliveryAsset,
     TelegramDeliveryPlanner,
@@ -32,6 +33,30 @@ from mybots.telegram.gateway import TelegramGateway
 from mybots.telegram.notes import NoteRenderer
 from mybots.workspace.failures import FAILURE_MESSAGES
 from mybots.workspace.library import index_delivery
+
+
+def _delivery_mime_type(asset: MediaAssetRow) -> str | None:
+    # Older converted files lost their MIME type at the second ffprobe pass.
+    if not asset.mime_type:
+        if (
+            asset.media_kind == "video"
+            and asset.container in {"mov", "mp4"}
+            and asset.video_codec == "h264"
+        ):
+            return "video/mp4"
+        if asset.media_kind == "audio" and asset.container == "mp3" and asset.audio_codec == "mp3":
+            return "audio/mpeg"
+    return asset.mime_type
+
+
+def _video_fields(asset: MediaAssetRow) -> dict[str, int]:
+    # Desktop shows an unloaded video as 00:00 and 320x320 without these fields.
+    fields: dict[str, int] = {}
+    if asset.width and asset.height and min(asset.width, asset.height) > 0:
+        fields.update(width=asset.width, height=asset.height)
+    if asset.duration_ms and asset.duration_ms > 0:
+        fields["duration"] = max(1, (asset.duration_ms + 500) // 1000)
+    return fields
 
 
 def _extract_actions_markup(payload: Mapping[str, object]) -> dict[str, object] | None:
@@ -97,11 +122,21 @@ class DeliveryJobHandler:
                 chat_id = delivery.telegram_chat_id
         if chat_id is None:
             raise PermanentJobError("Telegram chat is missing", "delivery_target_missing")
+        if self.storage.telegram_only and delivery.target_kind != DeliveryTargetKind.MIRROR:
+            if chat_id <= 0 or payload.get("library_track"):
+                raise PermanentJobError(
+                    "Delivery disabled in Telegram-only mode", "delivery_disabled"
+                )
         text = payload.get("text")
         if payload.get("message_only") == "failed":
-            text = FAILURE_MESSAGES.get(
-                str(payload.get("error_code")), "Не удалось загрузить содержимое ссылки."
-            )
+            async with self.sessions() as session:
+                text = await failure_text(
+                    session,
+                    delivery.download_request_id,
+                    FAILURE_MESSAGES.get(
+                        str(payload.get("error_code")), "Не удалось загрузить содержимое ссылки."
+                    ),
+                )
         if (
             isinstance(text, str)
             or payload.get("video_note")
@@ -138,7 +173,7 @@ class DeliveryJobHandler:
                 str(asset.id),
                 index,
                 "document" if payload.get("as_document") else asset.media_kind,
-                asset.mime_type,
+                _delivery_mime_type(asset),
                 asset.filename,
                 asset.size_bytes,
                 (asset.duration_ms // 1000) if asset.duration_ms else None,
@@ -168,18 +203,21 @@ class DeliveryJobHandler:
 
                 try:
                     if batch.method == "media_group":
-                        media = [
-                            {
+                        # Telegram shows a shared caption when only the first
+                        # element has one. Keep different sources on their own files.
+                        seen: set[str] = set()
+                        media: list[dict[str, object]] = []
+                        for i, (di, asset, _item) in enumerate(selected):
+                            entry: dict[str, object] = {
                                 "type": "photo" if asset.media_kind == "image" else "video",
                                 "media": f"attach://file{i}",
-                                **(
-                                    {"caption": di.caption, "parse_mode": "HTML"}
-                                    if i == 0 and di.caption
-                                    else {}
-                                ),
                             }
-                            for i, (di, asset, _item) in enumerate(selected)
-                        ]
+                            if asset.media_kind == "video":
+                                entry.update(_video_fields(asset))
+                            if di.caption and di.caption not in seen:
+                                entry.update(caption=di.caption, parse_mode="HTML")
+                                seen.add(di.caption)
+                            media.append(entry)
                         responses = await self.gateway.send_media_group(
                             chat_id,
                             media,
@@ -192,7 +230,7 @@ class DeliveryJobHandler:
                             message_thread_id=delivery.message_thread_id,
                         )
                     else:
-                        di, _asset, media_item = selected[0]
+                        di, asset, media_item = selected[0]
                         kwargs: dict[str, object] = {
                             "caption": di.caption,
                             "reply_to_message_id": reply,
@@ -202,7 +240,9 @@ class DeliveryJobHandler:
                             kwargs["filename"] = batch.assets[0].filename
                         if reply_markup is not None:
                             kwargs["reply_markup"] = reply_markup
-                        if batch.method == "audio":
+                        if batch.method == "video":
+                            kwargs.update(_video_fields(asset))
+                        elif batch.method == "audio":
                             kwargs["duration"] = batch.assets[0].duration_seconds
                             kwargs["title"] = media_item.title
                             kwargs["performer"] = media_item.author_name
@@ -249,15 +289,24 @@ class DeliveryJobHandler:
                         telegram_chat_id=chat_id,
                         reply_to_message_id=None,
                         message_thread_id=delivery.message_thread_id,
-                        text="Часть файлов загрузить не удалось.",
+                        text=await failure_text(
+                            session,
+                            delivery.download_request_id,
+                            "Часть файлов загрузить не удалось.",
+                            partial=True,
+                        ),
                         queue_name=context.job.queue_name,
                     )
                 await self.repository.mark_sent(session, delivery_id)
-                if rows and not payload.get("partial"):
-                    await after_file_sent(session, self.jobs, delivery)
-                await index_delivery(session, delivery_id)
-                await index_links(session, delivery, self.jobs, self.repository)
+                save = not self.storage.telegram_only and not any(
+                    asset.storage_key.startswith("transient/") for _, asset, _ in rows
+                )
+                if save:
+                    await index_delivery(session, delivery_id)
+                await index_links(session, delivery, self.jobs, self.repository, save=save)
                 await enqueue_copies(session, delivery, self.jobs, self.repository)
+            if not save and delivery.download_request_id:
+                await release_transient(self.sessions, self.storage, delivery.download_request_id)
             return JobResult(True, {"delivery_id": str(delivery_id)})
         except TelegramPlanningError as exc:
             raise PermanentJobError(str(exc), exc.code) from exc
@@ -272,6 +321,7 @@ class DeliveryJobHandler:
     ) -> JobResult:
         # Encode and check channel permissions before persisting the send boundary.
         path: Path | None = None
+        note_url: str | None = None
         ids: list[int] = []
         sender = 0
         async with AsyncExitStack() as stack:
@@ -287,9 +337,23 @@ class DeliveryJobHandler:
                             await self.repository.mark_cancelled(session, delivery.id)
                         return JobResult(True, {"cancelled": True})
                 elif payload.get("video_note"):
+                    if payload.get("asset_id"):
+                        aid = UUID(str(payload["asset_id"]))
+                        async with self.sessions() as session:
+                            links = await asset_links(
+                                session,
+                                delivery.user_id,
+                                [aid],
+                                delivery.download_request_id or context.job.request_id,
+                            )
+                        if aid in links:
+                            note_url = links[aid].url
                     path = await stack.enter_async_context(self.notes.render(delivery, payload))
             except VideoNoteError as exc:
                 text = str(exc)
+                if delivery.download_request_id:
+                    async with self.sessions() as session:
+                        text = await failure_text(session, delivery.download_request_id, text)
             except (TelegramApiError, TelegramTransportError) as exc:
                 if isinstance(exc, TelegramTransportError) or exc.retryable:
                     raise RetryableJobError(
@@ -324,6 +388,7 @@ class DeliveryJobHandler:
                     response = await self.gateway.send_video_note(
                         chat_id,
                         path,
+                        source_url=note_url,
                         reply_to_message_id=delivery.reply_to_message_id,
                         message_thread_id=delivery.message_thread_id,
                     )
@@ -355,10 +420,16 @@ class DeliveryJobHandler:
                 await self.repository.mark_sent(
                     session, delivery.id, telegram_message_id=message_id
                 )
-                if path is not None:
-                    await after_file_sent(session, self.jobs, delivery)
                 if text and not payload.get("message_only"):
-                    await index_links(session, delivery, self.jobs, self.repository)
+                    await index_links(
+                        session,
+                        delivery,
+                        self.jobs,
+                        self.repository,
+                        save=not self.storage.telegram_only,
+                    )
+        if self.storage.telegram_only and delivery.download_request_id:
+            await release_transient(self.sessions, self.storage, delivery.download_request_id)
         return JobResult(True, {"delivery_id": str(delivery.id)})
 
     @staticmethod

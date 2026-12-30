@@ -25,6 +25,7 @@ class RuntimeSettings(_Settings):
     env: Literal["development", "test", "production"] = "development"
     log_level: str = "INFO"
     run_forever: bool = True
+    telegram_only: bool = False
 
 
 class PostgresSettings(_Settings):
@@ -264,6 +265,15 @@ class AppSettings:
         self.downloads = downloads or DownloadsSettings()
         self.youtube = youtube or YoutubeSettings()
         self.webapp = webapp or WebAppSettings()
+        if self.runtime.telegram_only:
+            self.webapp = self.webapp.model_copy(
+                update={
+                    "enabled": False,
+                    "quick_tunnel": False,
+                    "public_url": None,
+                    "public_origin": None,
+                }
+            )
         self.source_auth = source_auth or SourceAuthSettings()
         self.yandex_music = yandex_music or YandexMusicSettings()
 

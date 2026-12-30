@@ -6,7 +6,7 @@ import html
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from mybots.telegram.commands import ParsedCommand
+from mybots.telegram.commands import ParsedCommand, parse_command
 from mybots.telegram.models import TelegramMessage
 from mybots.workspace import admin, identity
 from mybots.workspace.access import Actor
@@ -30,14 +30,15 @@ ADMIN_COMMANDS = {
     "/admin",
 }
 
+_ARCHIVE_HELP = "/mon · /moff — архив аудио и ссылок\n"
 ADMIN_HELP = (
     "<b>Управление ботом</b>\n"
     "/users · /user ID · /searchusername имя\n"
     "/user_on ID · /user_off ID · /approve · /tgn\n"
     "/cookie — состояние доступа к источникам\n"
     "/off · /on — отложить или возобновить новые загрузки\n"
-    "/mon · /moff — архив аудио и ссылок\n"
-    "/log 0–3 — подробность журнала"
+    + _ARCHIVE_HELP
+    + "/log 0–3 — подробность журнала"
 )
 PAGES = {
     "/app": "",
@@ -71,10 +72,10 @@ def private_only(message: TelegramMessage) -> None:
 def markup(message: TelegramMessage, ws: Workspace | None) -> dict[str, object] | None:
     if not ws or not ws.base or message.chat.type != "private":
         return None
-    name = (message.text or "").split(" ", 1)[0].split("@", 1)[0].lower()
-    if name not in PAGES:
+    command = parse_command(message.text or "")
+    if command is None or command.name not in PAGES:
         return None
-    page = PAGES[name]
+    page = PAGES[command.name]
     # Telegram adds its own launch fragment. Use a query parameter for navigation.
     url = ws.base + "/" + (f"?page={page}" if page else "")
     return {"inline_keyboard": [[{"text": "Открыть MyBots", "web_app": {"url": url}}]]}
@@ -87,6 +88,8 @@ async def handle_admin(
     name, arg = cmd.name, cmd.argument.strip()
     owner = ws.ops.settings.telegram.owner_id
     if name == "/approve" and not arg:
+        if not ws.bot:
+            ws.bot = (await ws.gateway.get_me()).username or ""
         link = await identity.issue(db, actor, "invite", ws.bot)
         await ws.gateway.send_private_notice(
             actor.telegram_id,
@@ -144,6 +147,8 @@ async def handle_admin(
             + "\nПроверка локальных файлов, без запросов к сайтам."
         )
     if name == "/admin":
+        if ws.ops.settings.runtime.telegram_only:
+            return ADMIN_HELP.replace(_ARCHIVE_HELP, "")
         return ADMIN_HELP
     if name == "/log" and arg not in ("0", "1", "2", "3"):
         return f"Уровень — {actor.policy.log_level}. Используйте /log 0, 1, 2 или 3."

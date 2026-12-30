@@ -141,6 +141,24 @@ def test_unknown_profiles_private_links_and_live_routes_are_not_claimed(url: str
         parse_url(url)
 
 
+@pytest.mark.parametrize(
+    ("key", "host"),
+    [
+        ("twitch", "d1ndex63qxojbr.cloudfront.net"),
+        ("bilibili", "upos-hz-mirrorakam.akamaized.net"),
+    ],
+)
+def test_shared_cdn_only_allows_the_exact_source_distribution(key: str, host: str) -> None:
+    guard(SITES[key], "socket.getaddrinfo", (host, 443))
+    for other in (f"another.{host}", "another." + host.split(".", 1)[1], f"{host}.invalid"):
+        with pytest.raises(PermissionError):
+            guard(SITES[key], "socket.getaddrinfo", (other, 443))
+    with pytest.raises(PermissionError):
+        guard(SITES[key], "socket.getaddrinfo", (host, 80))
+    with pytest.raises(PermissionError):
+        guard(SITES["vk"], "socket.getaddrinfo", (host, 443))
+
+
 def test_worker_only_allows_service_and_public_https_media() -> None:
     site = SITES["twitter"]
     guard(site, "socket.getaddrinfo", (b"video.twimg.com", 443))

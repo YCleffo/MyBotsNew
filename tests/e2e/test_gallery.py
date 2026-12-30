@@ -96,6 +96,7 @@ async def test_gallery_replay_reuses_asset_without_download_or_mirror(
     saved, items, job = await app.delivery_rows(replay.id)
     assert saved.status == "sent" and job.status == "succeeded"
     assert [item.asset_id for item in items if item.status == "sent"] == [asset]
+    assert 'Источник: <a href="https://media.example/' in (items[0].caption or "")
     assert app.fake.count("sendPhoto") == 2 and app.fake.count("copyMessages") == 0
     assert (await answer(app, await message(app, owner, "/gallery"))).count(key) == 1
     assert app.calls == source_calls
@@ -200,6 +201,7 @@ async def test_private_account_keys_queue_and_only_selected_cancellation(
     short = str(first.id)[-8:]
     queue = await answer(app, await message(app, owner, "/queue"))
     assert f"/cancel_{short}" in queue and str(second.id)[-8:] in queue
+    assert "несколько" in await answer(app, await message(app, owner, "/cancel"))
     await message(app, owner, f"/cancel_{short}")
     async with app.sessions() as session:
         assert (await session.get_one(DownloadRequestRow, first.id)).status == "cancelled"

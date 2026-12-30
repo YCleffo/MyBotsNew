@@ -70,8 +70,12 @@ class TelegramBotApiClient:
         if response.is_error or not body.get("ok", False):
             parameters = cast(dict[str, Any], body.get("parameters", {}))
             retry_after = parameters.get("retry_after")
+            # Keep remote descriptions out of logs while recognizing an idempotent delete.
+            missing = body.get("description") == "Bad Request: message to delete not found"
             raise TelegramApiError(
-                response.status_code, "request failed", int(retry_after) if retry_after else None
+                response.status_code,
+                "message to delete not found" if missing else "request failed",
+                int(retry_after) if retry_after else None,
             )
         return body.get("result")
 

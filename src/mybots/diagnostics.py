@@ -177,6 +177,8 @@ async def diagnose() -> dict[str, object]:
         database, telegram = await asyncio.gather(_db(engine), _telegram(settings.telegram))
         report: dict[str, object] = {
             "status": _production_status(database, telegram),
+            "telegram_only": settings.runtime.telegram_only,
+            "webapp_enabled": settings.webapp.enabled,
             "postgres": database,
             "ffmpeg": asdict(
                 await _run_version(settings.media.ffmpeg_bin, "-hide_banner", "-version")

@@ -62,6 +62,11 @@ def source_label_fallback(source_key: str, title: str | None = None) -> str:
     return source_key.replace("_", " ").title()
 
 
+def source_caption(url: str, label: str) -> str:
+    """Render the public source, keeping the URL and label separate from user HTML."""
+    return f'Источник: <a href="{html.escape(url)}">{html.escape(label)}</a>'
+
+
 @dataclass(frozen=True, slots=True)
 class ResultPresentation:
     """Transport-neutral presentation of a completed download result."""
@@ -124,10 +129,9 @@ class ResultPresentation:
         if label_limit < 1:
             raise ValueError("Caption limit leaves no room for the source link")
         label = self.source_label[:label_limit]
-        source_link = f'<a href="{html.escape(link_url)}">{html.escape(label)}</a>'
         visible_length = len(prefix) + len(label)
         clean_title, clean_description = normalize_for_caption(self.title, self.description)
-        parts = [f"{prefix}{source_link}"]
+        parts = [source_caption(link_url, label)]
         remaining = max_caption_length - visible_length
         if clean_title and len(clean_title) + 1 > remaining:
             if remaining >= 2:

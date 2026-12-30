@@ -8,6 +8,9 @@ from typing import TYPE_CHECKING
 import structlog
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from mybots.storage.service import StorageService
+from mybots.storage.transient import release_transient
+
 if TYPE_CHECKING:
     from mybots.delivery.reconciler import DeliveryReconciler
     from mybots.jobs.service import JobService
@@ -26,12 +29,14 @@ class JobScheduler:
         recovery_interval_seconds: float = 30.0,
         delivery_reconciler: DeliveryReconciler | None = None,
         terminal_reconciler: JobTerminalReconciler | None = None,
+        storage: StorageService | None = None,
     ) -> None:
         self._session_factory = session_factory
         self._service = job_service
         self._interval = recovery_interval_seconds
         self._delivery_reconciler = delivery_reconciler
         self._terminal_reconciler = terminal_reconciler
+        self._storage = storage
         self._task: asyncio.Task[None] | None = None
         self._running = False
         self._stop_event = asyncio.Event()
@@ -73,6 +78,8 @@ class JobScheduler:
                             await self._terminal_reconciler.reconcile(session)
                         if self._delivery_reconciler is not None:
                             await self._delivery_reconciler.reconcile(session)
+                if self._storage and self._storage.transient_root.exists():
+                    await release_transient(self._session_factory, self._storage)
             except asyncio.CancelledError:
                 break
             except Exception as exc:

@@ -59,16 +59,16 @@ def _canonical(url: str) -> tuple[str, str, str]:
         if len(parts) == 2 and parts[0] == "post":
             identifier = parts[1]
         elif (
-            parts == ["community"]
+            parts in (["community"], ["posts"])
             or (
                 len(parts) == 3
                 and parts[0] == "channel"
-                and parts[2] == "community"
+                and parts[2] in {"community", "posts"}
                 and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", parts[1])
             )
             or (
                 len(parts) == 2
-                and parts[1] == "community"
+                and parts[1] in {"community", "posts"}
                 and re.fullmatch(r"@[\w.-]{1,128}", parts[0])
             )
         ) and len(query.get("lb", [])) == 1:

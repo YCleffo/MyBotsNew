@@ -8,7 +8,6 @@ from hashlib import sha256
 from sqlalchemy import text
 
 from mybots.bootstrap import Runtime
-from mybots.modules.api.server import serve
 from mybots.telegram.client import TelegramBotApiClient
 from mybots.telegram.gateway import TelegramGateway
 from mybots.telegram.ingress import TelegramIngress
@@ -26,7 +25,8 @@ async def run() -> None:
             base_url=runtime.settings.telegram.bot_api_base_url,
             token=token,
             timeout_seconds=runtime.settings.telegram.request_timeout_seconds,
-        )
+        ),
+        telegram_only=runtime.settings.runtime.telegram_only,
     )
     try:
         lock_key = int.from_bytes(
@@ -80,6 +80,8 @@ async def run() -> None:
                 watched = {task, stop_task}
                 web = None
                 if runtime.workspace and runtime.settings.webapp.enabled:
+                    from mybots.modules.api.server import serve
+
                     web = asyncio.create_task(serve(runtime.workspace), name="miniapp")
                     watched.add(web)
                 try:

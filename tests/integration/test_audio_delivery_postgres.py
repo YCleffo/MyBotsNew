@@ -14,6 +14,7 @@ import pytest
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from mybots.db.models.delivery import TelegramFileCacheRow
+from mybots.db.models.media import MediaItemRow
 from mybots.jobs.models import Job, JobExecutionContext, JobResourceClass, JobStatus
 from mybots.media.audio_delivery import AudioDeliveryJobHandler
 from mybots.media.derivation import AudioDerivationJobHandler
@@ -42,13 +43,18 @@ async def test_audio_delivery_caches_file_id_and_recovers_invalid_cache(tmp_path
     try:
         request_id, _ = await app.create("https://media.example/audio-action.png")
         await app.run_one()
-        media_item_id = (await app.rows(request_id))["media"][0].id
+        rows = await app.rows(request_id)
+        media_item_id = rows["media"][0].id
         storage_key = f"assets/{media_item_id}/audio_standard.m4a"
         path = app.storage.resolve_path(storage_key)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(b"audio-fixture")
         async with sessions() as session:
             async with session.begin():
+                item = await session.get_one(MediaItemRow, media_item_id)
+                item.title = "Sounds of Mars"
+                item.author_name = "NASA"
+                item.duration_ms = 89_000
                 asset = await app.media.repository.reserve_asset(
                     session,
                     media_item_id,
@@ -77,6 +83,8 @@ async def test_audio_delivery_caches_file_id_and_recovers_invalid_cache(tmp_path
                 resource_class=JobResourceClass.TELEGRAM,
                 status=JobStatus.RUNNING,
                 idempotency_key=uuid.uuid4().hex,
+                owner_user_id=rows["request"].user_id,
+                request_id=request_id,
             ),
             attempt_no=1,
             worker_id="audio-test",
@@ -89,8 +97,18 @@ async def test_audio_delivery_caches_file_id_and_recovers_invalid_cache(tmp_path
             assert cache is not None and cache.file_id == "first-file-id"
 
         assert (await handler.execute(context, payload)).success
-        gateway.send_audio.assert_awaited_once()
-        gateway.send_audio_by_file_id.assert_awaited_once_with(123, "first-file-id")
+        caption = 'Источник: <a href="https://media.example/audio-action.png">Generic Web</a>'
+        gateway.send_audio.assert_awaited_once_with(
+            123, path, caption=caption, duration=89, title="Sounds of Mars", performer="NASA"
+        )
+        gateway.send_audio_by_file_id.assert_awaited_once_with(
+            123,
+            "first-file-id",
+            caption=caption,
+            duration=89,
+            title="Sounds of Mars",
+            performer="NASA",
+        )
 
         gateway.send_audio_by_file_id.side_effect = TelegramApiError(400, "wrong file identifier")
         gateway.send_audio.return_value = {"audio": {"file_id": "replacement-file-id"}}

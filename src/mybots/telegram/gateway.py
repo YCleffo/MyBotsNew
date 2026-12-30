@@ -9,13 +9,15 @@ from pathlib import Path
 from typing import Any, cast
 
 from mybots.telegram.client import TelegramBotApiClient
+from mybots.telegram.commands import private_commands
 from mybots.telegram.errors import TelegramApiError
 from mybots.telegram.models import TelegramUpdate, TelegramUser, parse_update, parse_user
 
 
 class TelegramGateway:
-    def __init__(self, client: TelegramBotApiClient) -> None:
+    def __init__(self, client: TelegramBotApiClient, *, telegram_only: bool = False) -> None:
         self._client = client
+        self._telegram_only = telegram_only
 
     async def close(self) -> None:
         await self._client.close()
@@ -25,6 +27,22 @@ class TelegramGateway:
         if not isinstance(result, dict):
             raise TelegramApiError(500, "Invalid getMe response payload")
         return parse_user(cast(dict[str, Any], result))
+
+    async def sync_private_commands(self) -> None:
+        scope = {"scope": {"type": "all_private_chats"}}
+        result: object = await self._client.call("getMyCommands", scope)
+        if not isinstance(result, list):
+            raise TelegramApiError(500, "Invalid command list")
+        current = cast(list[dict[str, str]], result)
+        wanted = private_commands(current, telegram_only=self._telegram_only)
+        if len(wanted) > 100:
+            raise TelegramApiError(400, "Too many private commands")
+        if current != wanted:
+            await self._client.call("setMyCommands", {**scope, "commands": wanted})
+        if self._telegram_only and await self.menu_url():
+            await self._client.call(
+                "setChatMenuButton", {"menu_button": json.dumps({"type": "commands"})}
+            )
 
     async def get_updates(
         self, *, offset: int | None = None, poll_timeout: int = 50
@@ -53,6 +71,8 @@ class TelegramGateway:
         payload = self._message_payload(chat_id, text, reply_to_message_id, message_thread_id)
         if parse_mode:
             payload["parse_mode"] = parse_mode
+            if 'Источник: <a href="' in text:
+                payload["link_preview_options"] = {"is_disabled": True}
         if reply_markup:
             payload["reply_markup"] = json.dumps(reply_markup)
         return await self._client.call("sendMessage", payload)
@@ -148,7 +168,6 @@ class TelegramGateway:
                 "chat_id": channel_id,
                 "from_chat_id": from_chat_id,
                 "message_ids": ids,
-                "remove_caption": True,
                 "disable_notification": True,
             },
         )
@@ -192,6 +211,9 @@ class TelegramGateway:
         chat_id: int,
         path: Path,
         *,
+        width: int | None = None,
+        height: int | None = None,
+        duration: int | None = None,
         filename: str | None = None,
         caption: str | None = None,
         reply_to_message_id: int | None = None,
@@ -199,7 +221,11 @@ class TelegramGateway:
         parse_mode: str | None = "HTML",
         reply_markup: dict[str, Any] | None = None,
     ) -> Any:
-        extra: dict[str, Any] = {}
+        extra: dict[str, Any] = {
+            key: value
+            for key, value in {"width": width, "height": height, "duration": duration}.items()
+            if value is not None
+        }
         if parse_mode:
             extra["parse_mode"] = parse_mode
         if reply_markup:
@@ -253,11 +279,27 @@ class TelegramGateway:
         )
 
     async def send_audio_by_file_id(
-        self, chat_id: int, file_id: str, *, reply_to_message_id: int | None = None
+        self,
+        chat_id: int,
+        file_id: str,
+        *,
+        reply_to_message_id: int | None = None,
+        caption: str | None = None,
+        duration: int | None = None,
+        title: str | None = None,
+        performer: str | None = None,
     ) -> Any:
         payload = self._message_payload(chat_id, None, reply_to_message_id, None)
         payload.pop("text", None)
         payload["audio"] = file_id
+        if duration is not None:
+            payload["duration"] = duration
+        if title:
+            payload["title"] = title
+        if performer:
+            payload["performer"] = performer
+        if caption:
+            payload.update(caption=caption, parse_mode="HTML")
         return await self._client.call("sendAudio", payload)
 
     async def send_document(
@@ -294,9 +336,16 @@ class TelegramGateway:
         chat_id: int,
         path: Path,
         *,
+        source_url: str | None = None,
         reply_to_message_id: int | None = None,
         message_thread_id: int | None = None,
     ) -> Any:
+        # Telegram video notes do not support captions.
+        extra: dict[str, str] = {}
+        if source_url:
+            extra["reply_markup"] = json.dumps(
+                {"inline_keyboard": [[{"text": "Источник", "url": source_url}]]}
+            )
         return await self._send_file(
             "sendVideoNote",
             "video_note",
@@ -305,6 +354,7 @@ class TelegramGateway:
             None,
             reply_to_message_id,
             message_thread_id,
+            extra,
         )
 
     async def send_media_group(

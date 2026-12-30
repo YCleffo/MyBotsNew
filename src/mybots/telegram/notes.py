@@ -6,7 +6,7 @@ import asyncio
 import re
 import shutil
 from collections.abc import AsyncGenerator, Mapping
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 from typing import Any
 from uuid import UUID
@@ -100,6 +100,53 @@ def copy_local_file(
         raise VideoNoteError(_ERROR) from None
 
 
+@asynccontextmanager
+async def delivered_video(
+    sessions: async_sessionmaker[AsyncSession],
+    storage: StorageService,
+    gateway: TelegramGateway,
+    owner: UUID,
+    chat_id: int | None,
+    original_id: UUID,
+    asset_id: UUID,
+) -> AsyncGenerator[Path]:
+    """Use the original owner's confirmed Telegram send for a later button press."""
+    async with sessions() as session:
+        row = (
+            await session.execute(
+                select(MediaAssetRow, DeliveryItemRow.telegram_file_id)
+                .join(DeliveryItemRow, DeliveryItemRow.asset_id == MediaAssetRow.id)
+                .join(DeliveryRow, DeliveryRow.id == DeliveryItemRow.delivery_id)
+                .where(
+                    DeliveryRow.id == original_id,
+                    DeliveryRow.user_id == owner,
+                    DeliveryRow.telegram_chat_id == chat_id,
+                    DeliveryItemRow.status == "sent",
+                    MediaAssetRow.id == asset_id,
+                    MediaAssetRow.media_kind == "video",
+                )
+            )
+        ).one_or_none()
+    if not row:
+        raise VideoNoteError(_ERROR)
+    asset, file_id = row
+    if not storage.telegram_only and not asset.storage_key.startswith("transient/"):
+        if asset.state != "available":
+            raise VideoNoteError(_ERROR)
+        yield storage.resolve_path(asset.storage_key)
+        return
+    if not file_id:
+        raise VideoNoteError(_ERROR)
+    staging = storage.temporary_path(".video")
+    try:
+        await receive_attachment(
+            gateway, file_id, staging, max(asset.size_bytes or 0, _MAX_INPUT), video_only=True
+        )
+        yield staging
+    finally:
+        staging.unlink(missing_ok=True)
+
+
 class NoteRenderer:
     def __init__(
         self,
@@ -157,16 +204,29 @@ class NoteRenderer:
         self, delivery: Delivery, payload: Mapping[str, object]
     ) -> AsyncGenerator[Path]:
         output = self.storage.temporary_path(".mp4")
-        staging = None
-        try:
-            if "asset_id" in payload:
+        async with AsyncExitStack() as files:
+            files.callback(output.unlink, missing_ok=True)
+            if "original_id" in payload:
+                source = await files.enter_async_context(
+                    delivered_video(
+                        self.sessions,
+                        self.storage,
+                        self.gateway,
+                        delivery.user_id,
+                        delivery.telegram_chat_id,
+                        UUID(str(payload["original_id"])),
+                        UUID(str(payload["asset_id"])),
+                    )
+                )
+            elif "asset_id" in payload:
                 source = await self._asset(
                     delivery,
                     UUID(str(payload["asset_id"])),
-                    UUID(str(payload.get("original_id", delivery.id))),
+                    delivery.id,
                 )
             else:
                 staging = self.storage.temporary_path(".video")
+                files.callback(staging.unlink, missing_ok=True)
                 await self._download(delivery, int(str(payload["update_id"])), staging)
                 source = staging
             await self.encoder.encode(
@@ -176,10 +236,6 @@ class NoteRenderer:
                 duration_seconds=int(str(payload.get("duration", MAX_DURATION_SECONDS))),
             )
             yield output
-        finally:
-            output.unlink(missing_ok=True)
-            if staging:
-                staging.unlink(missing_ok=True)
 
 
 async def receive_attachment(

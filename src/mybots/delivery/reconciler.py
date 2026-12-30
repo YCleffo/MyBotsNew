@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import html
 import secrets
 import uuid
 from datetime import UTC, datetime, timedelta
@@ -21,12 +20,16 @@ from mybots.delivery.service import DeliveryService
 from mybots.jobs.models import JobResourceClass
 from mybots.jobs.service import JobService
 from mybots.sources.bookmarks import bookmark_notice, track_link
+from mybots.telegram.attribution import request_link
 from mybots.workspace.library import linked_recording
 
 
 class DeliveryReconciler:
-    def __init__(self, repository: DeliveryRepositoryImpl, jobs: JobService) -> None:
+    def __init__(
+        self, repository: DeliveryRepositoryImpl, jobs: JobService, *, telegram_only: bool = False
+    ) -> None:
         self.repository, self.jobs = repository, jobs
+        self.telegram_only = telegram_only
 
     async def reconcile(self, session: AsyncSession, request_id: UUID | None = None) -> int:
         query = (
@@ -64,18 +67,25 @@ class DeliveryReconciler:
                 continue
             note = requested is not None and requested.action == "video_note"
             as_document = requested is not None and requested.action == "document"
+            # A request can contain unrelated links, including several from one site.
+            # Keep attribution tied to the request item even when media was reused.
+            origins = {
+                item.id: (request_link(item, source), source, collection)
+                for item, source, collection in await session.execute(
+                    select(
+                        DownloadRequestItemRow, Nullable(SourceRow), Nullable(MediaCollectionRow)
+                    )
+                    .outerjoin(SourceRow, SourceRow.id == DownloadRequestItemRow.source_id)
+                    .outerjoin(
+                        MediaCollectionRow,
+                        MediaCollectionRow.request_item_id == DownloadRequestItemRow.id,
+                    )
+                    .where(DownloadRequestItemRow.request_id == delivery.download_request_id)
+                )
+            }
             assets = (
                 await session.execute(
-                    select(
-                        MediaAssetRow,
-                        MediaItemRow,
-                        DownloadRequestItemRow.position,
-                        MediaOriginRow.resolved_position,
-                        DownloadRequestItemRow.action,
-                        DownloadRequestItemRow.options,
-                        DownloadRequestItemRow.id,
-                        DownloadRequestItemRow.original_url,
-                    )
+                    select(MediaAssetRow, MediaItemRow, DownloadRequestItemRow)
                     .join(MediaItemRow, MediaItemRow.id == MediaAssetRow.media_item_id)
                     .join(MediaOriginRow, MediaOriginRow.media_item_id == MediaItemRow.id)
                     .join(
@@ -93,13 +103,13 @@ class DeliveryReconciler:
                 row
                 for row in assets
                 if (
-                    not isinstance(selected := row[5].get("selected_assets"), list)
+                    not isinstance(selected := row[2].options.get("selected_assets"), list)
                     or str(row[0].id) in selected
                 )
                 and (not note or row[0].media_kind == "video")
                 and (
-                    row[0].media_kind == row[4]
-                    if row[4] in {"audio", "image", "video"}
+                    row[0].media_kind == row[2].action
+                    if row[2].action in {"audio", "image", "video"}
                     else row[0].kind not in {"thumbnail", "cover", "subtitle", "metadata"}
                 )
             ]
@@ -115,6 +125,7 @@ class DeliveryReconciler:
                             MediaItemRow.canonical_url,
                             MediaItemRow.metadata_["content_kind"].as_string(),
                             MediaItemRow.title,
+                            DownloadRequestItemRow.id,
                         )
                         .join(MediaOriginRow, MediaOriginRow.media_item_id == MediaItemRow.id)
                         .join(
@@ -130,7 +141,8 @@ class DeliveryReconciler:
                     )
                 ).all()
                 if (
-                    not assets
+                    not self.telegram_only
+                    and not assets
                     and item_count == 1
                     and len(posts) == 1
                     and request_status == "completed"
@@ -156,14 +168,18 @@ class DeliveryReconciler:
                         )
                         count += 1
                         continue
-                body = "\n\n".join(
-                    bookmark_notice(url or "", title or "Музыка")
-                    if kind == "bookmark"
-                    else post or ""
-                    for post, url, kind, title in posts
-                    if post or kind == "bookmark"
-                )
-                if body:
+                messages: list[str] = []
+                for post, url, kind, title, origin_id in posts:
+                    body = (
+                        bookmark_notice(
+                            url or "", title or "Музыка", library=not self.telegram_only
+                        )
+                        if kind == "bookmark"
+                        else post
+                    )
+                    if body:
+                        messages.extend(origins[origin_id][0].messages(body))
+                if messages:
                     if (
                         not assets
                         and len(posts) == 1
@@ -172,7 +188,7 @@ class DeliveryReconciler:
                     ):
                         # Avoid quoting the same URL and its preview back to the sender.
                         delivery.reply_to_message_id = None
-                    for offset in range(0, len(body), 3500):
+                    for offset, message in enumerate(messages):
                         await DeliveryService(self.repository).enqueue_telegram_text(
                             session,
                             self.jobs,
@@ -184,7 +200,7 @@ class DeliveryReconciler:
                             telegram_chat_id=delivery.telegram_chat_id,
                             reply_to_message_id=delivery.reply_to_message_id,
                             message_thread_id=delivery.message_thread_id,
-                            text=html.escape(body[offset : offset + 3500]),
+                            text=message,
                         )
                     if not assets:
                         count += 1
@@ -226,7 +242,10 @@ class DeliveryReconciler:
                 continue
             if note and requested is not None and delivery.telegram_chat_id:
                 asset = assets[0][0]
-                await self.repository.populate_items(session, delivery.id, [(asset.id, 1, None)])
+                link = origins[assets[0][2].id][0]
+                await self.repository.populate_items(
+                    session, delivery.id, [(asset.id, 1, link.caption)]
+                )
                 await DeliveryService(self.repository).enqueue_note(
                     session,
                     self.jobs,
@@ -247,23 +266,7 @@ class DeliveryReconciler:
                 count += 1
                 continue
 
-            first_item = assets[0][1]
             first_asset = assets[0][0]
-
-            # Read metadata once for the exact request item that selected the first asset.
-            source_row, collection = (
-                await session.execute(
-                    select(Nullable(SourceRow), Nullable(MediaCollectionRow))
-                    .select_from(DownloadRequestItemRow)
-                    .outerjoin(SourceRow, SourceRow.id == DownloadRequestItemRow.source_id)
-                    .outerjoin(
-                        MediaCollectionRow,
-                        MediaCollectionRow.request_item_id == DownloadRequestItemRow.id,
-                    )
-                    .where(DownloadRequestItemRow.id == assets[0][6])
-                    .limit(1)
-                )
-            ).one()
 
             result_assets = [
                 ResultAsset(
@@ -280,25 +283,30 @@ class DeliveryReconciler:
                 for index, (asset, *_rest) in enumerate(assets, 1)
             ]
 
-            description = collection.description if collection else first_item.description
-            presentation = ResultPresentationBuilder.build(
-                request_id=delivery.download_request_id or delivery.id,
-                source_key=source_row.adapter_key if source_row else "web",
-                source_title=source_row.title if source_row else None,
-                original_url=first_item.canonical_url
-                if first_item.metadata_.get("content_kind") in {"open_audio", "yandex_music"}
-                and first_item.canonical_url
-                else assets[0][7],
-                canonical_url=collection.canonical_url if collection else first_item.canonical_url,
-                content_kind="collection" if collection else "single",
-                collection_kind=collection.kind if collection else None,
-                title=collection.title if collection else first_item.title,
-                description=description,
-                author=collection.author_name if collection else first_item.author_name,
-                assets=result_assets,
-            )
-
-            caption_html, description_truncated = presentation.build_telegram_html_caption()
+            captions: dict[UUID, str] = {}
+            actions: list[tuple[str, str, UUID, UUID | None]] = []
+            for asset, media, origin in assets:
+                origin_id = origin.id
+                if origin_id in captions:
+                    continue
+                link, source, album = origins[origin_id]
+                info = album or media
+                presentation = ResultPresentationBuilder.build(
+                    request_id=delivery.download_request_id or delivery.id,
+                    source_key=source.adapter_key if source else "web",
+                    source_title=link.label,
+                    original_url=link.url,
+                    canonical_url=info.canonical_url,
+                    content_kind="collection" if album else "single",
+                    collection_kind=album.kind if album else None,
+                    title=info.title,
+                    description=info.description,
+                    author=info.author_name,
+                )
+                captions[origin_id], truncated = presentation.build_telegram_html_caption()
+                if truncated and presentation.has_description and len(actions) < 10:
+                    label = "Описание" if item_count == 1 else f"Описание {len(captions)}"
+                    actions.append(("description", label, media.id, asset.id))
 
             telegram_user_id = identity_id or delivery.telegram_chat_id or 0
 
@@ -306,25 +314,22 @@ class DeliveryReconciler:
             token_expires_at = now + timedelta(days=7)
             actions_payload: list[dict[str, str]] = []
 
-            actions: list[tuple[str, str, UUID, UUID | None]] = []
-            if description_truncated and description and description.strip():
-                actions.append(("description", "Описание", first_item.id, None))
-            audio_result = next(
-                (asset for asset in presentation.assets if asset.supports_audio), None
-            )
+            audio_result = next((asset for asset in result_assets if asset.supports_audio), None)
             if audio_result is not None:
                 audio_asset, audio_item, *_ = assets[audio_result.position - 1]
                 actions.append(("audio", "Аудио", audio_item.id, audio_asset.id))
-            videos = [(a, i) for a, i, *_ in assets if a.media_kind == "video"]
+            videos = [
+                (a, i, origins[origin.id][1]) for a, i, origin in assets if a.media_kind == "video"
+            ]
             if (
                 videos
-                and source_row
-                and source_row.adapter_key not in {"instagram", "generic_web"}
+                and videos[0][2]
+                and videos[0][2].adapter_key not in {"instagram", "generic_web"}
                 and delivery.telegram_chat_id == telegram_user_id
                 and videos[0][1].canonical_url
             ):
                 actions.append(("cover", "Обложка", videos[0][1].id, videos[0][0].id))
-            for n, (video, item) in enumerate(videos[:10], 1):
+            for n, (video, item, _) in enumerate(videos[:10], 1):
                 actions.append(
                     (
                         "video_note",
@@ -360,8 +365,8 @@ class DeliveryReconciler:
                 delivery_id=delivery.id,
                 user_id=delivery.user_id,
                 items=[
-                    (asset.id, index, caption_html if index == 1 else None)
-                    for index, (asset, *_unused) in enumerate(assets, 1)
+                    (asset.id, index, captions[origin.id])
+                    for index, (asset, _, origin) in enumerate(assets, 1)
                 ],
                 first_kind=first_asset.media_kind,
                 request_id=delivery.download_request_id,

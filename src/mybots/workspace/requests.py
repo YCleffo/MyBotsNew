@@ -22,6 +22,7 @@ from mybots.jobs.service import JobService
 from mybots.sources.bookmarks import track_link
 from mybots.sources.youtube.search import canonical_search, search_hits
 from mybots.storage.http import SafeHttpClient
+from mybots.telegram.attribution import asset_links
 from mybots.workspace.access import Actor, user_lock
 from mybots.workspace.admin import read_policy
 from mybots.workspace.contracts import (
@@ -47,6 +48,11 @@ class Target:
     update_id: int | None = None
     message_id: int | None = None
     thread_id: int | None = None
+    remove_input: bool = False
+
+    @property
+    def reply_id(self) -> int | None:
+        return None if self.remove_input else self.message_id
 
 
 def search_url(term: str) -> str:
@@ -121,7 +127,8 @@ class Operations:
                 raise Problem("Для кружочка выберите одну ссылку.")
             options = {"start": item.start, "duration": item.duration}
         if (
-            len(urls) == 1
+            not self.settings.runtime.telegram_only
+            and len(urls) == 1
             and (not target or target.telegram_id == actor.telegram_id)
             and action
             in (
@@ -182,7 +189,7 @@ class Operations:
             user_id=actor.id,
             chat_id=destination.chat_id,
             telegram_chat_id=destination.telegram_id,
-            reply_to_message_id=destination.message_id,
+            reply_to_message_id=destination.reply_id,
             message_thread_id=destination.thread_id,
             download_request_id=rid,
         )
@@ -282,15 +289,21 @@ class Operations:
             user_id=actor.id,
             chat_id=destination.chat_id,
             telegram_chat_id=destination.telegram_id,
-            reply_to_message_id=destination.message_id,
+            reply_to_message_id=destination.reply_id,
             message_thread_id=destination.thread_id,
             idempotency_key=key,
         )
         if intent.job_id:
             return Enqueued(id=intent.id)
-        assets: list[tuple[UUID, int, str | None]] = [
-            (file.id, pos, caption if pos == 1 else None) for pos, file in enumerate(files, 1)
-        ]
+        links = await asset_links(db, actor.id, [file.id for file in files])
+        assets: list[tuple[UUID, int, str | None]] = []
+        for pos, file in enumerate(files, 1):
+            label = caption if pos == 1 else None
+            if not label and file.id in links:
+                label = links[file.id].caption
+            if not label and file.url and (track := track_link(file.url)):
+                label = track.caption()
+            assets.append((file.id, pos, label))
         if item.kind == "video_note":
             await self.delivery.repository.populate_items(db, intent.id, assets)
             await self.delivery.enqueue_note(
@@ -299,7 +312,7 @@ class Operations:
                 user_id=actor.id,
                 chat_id=destination.chat_id,
                 telegram_chat_id=destination.telegram_id,
-                reply_to_message_id=destination.message_id,
+                reply_to_message_id=destination.reply_id,
                 message_thread_id=destination.thread_id,
                 key=key,
                 existing_id=intent.id,

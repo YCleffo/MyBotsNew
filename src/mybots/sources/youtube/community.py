@@ -14,6 +14,7 @@ from mybots.core.types import JSONObject
 from mybots.sources.fetch import FetchSpec
 from mybots.sources.models import MediaVariant, ResolvedContent, ResolvedItem
 from mybots.sources.youtube.public_page import (
+    VIDEO_ID,
     as_dict,
     as_list,
     load_initial_data,
@@ -86,8 +87,25 @@ def _largest_image(data: object) -> str:
     return best
 
 
-def _images(post: dict[str, object], limit: int) -> list[str]:
-    attachment = as_dict(post.get("backstageAttachment") or post.get("attachment"))
+def _attachment_text(attachment: dict[str, object]) -> str | None:
+    # A shared video can be a long broadcast. Keep the post and link to the
+    # video without following arbitrary navigation endpoints or starting a second job.
+    if "videoRenderer" in attachment:
+        video_id = as_dict(attachment["videoRenderer"]).get("videoId")
+        if not isinstance(video_id, str) or not VIDEO_ID.fullmatch(video_id):
+            raise unavailable()
+        return f"https://www.youtube.com/watch?v={video_id}"
+    if "pollRenderer" in attachment:
+        choices = as_list(as_dict(attachment["pollRenderer"]).get("choices"))
+        return "\n".join(
+            f"• {label}"
+            for choice in choices[:10]
+            if (label := text(as_dict(choice).get("text"), 255))
+        )
+    return None
+
+
+def _images(attachment: dict[str, object], limit: int) -> list[str]:
     if not attachment:
         return []
     multi = attachment.get("postMultiImageRenderer") or attachment.get("multiImageRenderer")
@@ -112,7 +130,13 @@ async def resolve_post(
         raise sign_in_required()
     description = text(post.get("contentText") or post.get("content"), 4000)
     author = text(post.get("authorText") or post.get("author"), 255)
-    urls = _images(post, settings.max_playlist_items)
+    attachment = as_dict(post.get("backstageAttachment") or post.get("attachment"))
+    extra = _attachment_text(attachment)
+    if extra is not None:
+        description = "\n\n".join(part for part in (description, extra) if part)
+        urls = []
+    else:
+        urls = _images(attachment, settings.max_playlist_items)
     if not urls:
         if not description:
             raise unavailable()

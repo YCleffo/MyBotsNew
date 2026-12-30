@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import hashlib
-import html
 import re
 from dataclasses import dataclass
 from urllib.parse import unquote, urlsplit
 
 from mybots.core.errors import SourceNotSupportedError
+from mybots.core.presentation import source_caption
 from mybots.core.types import JSONObject
 from mybots.sources.models import DownloadContext, NormalizedSource, ResolvedContent, ResolvedItem
 
@@ -48,7 +48,7 @@ class TrackLink:
     key: str
 
     def caption(self) -> str:
-        return f'Источник: <a href="{html.escape(self.url)}">{SERVICES[self.service][0]}</a>'
+        return source_caption(self.url, SERVICES[self.service][0])
 
 
 def track_link(url: str) -> TrackLink | None:
@@ -86,11 +86,9 @@ def track_link(url: str) -> TrackLink | None:
     return None
 
 
-def bookmark_notice(url: str, title: str) -> str:
-    track = track_link(url)
-    if track:
+def bookmark_notice(url: str, title: str, *, library: bool = True) -> str:
+    if library and track_link(url):
         return (
-            f"Источник: {SERVICES[track.service][0]}\n"
             "В вашей медиатеке нет файла для этого трека. Пришлите аудиофайл "
             "в личный чат бота со ссылкой в подписи. В следующий раз по этой ссылке придёт аудио."
         )

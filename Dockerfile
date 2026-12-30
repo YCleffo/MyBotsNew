@@ -6,7 +6,7 @@ COPY frontend/ ./
 RUN npm run contract && npm run build
 
 FROM alpine:3.25.1@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e AS tls
-FROM public.ecr.aws/ubuntu/ubuntu:24.04@sha256:5ce7043d3beb84e91bfeecacb5fafc80602bf247a1dd6016bc0fe7d69d707eca
+FROM public.ecr.aws/ubuntu/ubuntu:24.04@sha256:5ce7043d3beb84e91bfeecacb5fafc80602bf247a1dd6016bc0fe7d69d707eca AS bot
 
 ARG NODE_VERSION=24.21.0
 ARG TARGETARCH
@@ -77,9 +77,10 @@ RUN useradd --create-home --uid 10001 mybots \
     && mkdir -p /data/media /data/tmp \
     && chown -R mybots:mybots /app /data
 
-COPY --from=ui /ui/dist /app/web
-
 USER mybots
 
 ENTRYPOINT ["/usr/bin/tini", "--"]
 CMD ["python", "-m", "mybots"]
+
+FROM bot AS full
+COPY --from=ui /ui/dist /app/web
