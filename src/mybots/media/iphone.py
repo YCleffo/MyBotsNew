@@ -7,7 +7,7 @@ from pathlib import Path
 
 from mybots.core.errors import PermanentJobError
 from mybots.media.ffmpeg import FfmpegError, FfmpegRunner
-from mybots.media.probe import MediaInspectionResult
+from mybots.media.probe import LOCAL_FORMATS, MediaInspectionResult
 from mybots.media.video import VideoEngine, VideoTask
 from mybots.storage.service import StorageService
 
@@ -16,12 +16,12 @@ _COMPATIBLE_AUDIO_CODECS = {"aac"}
 _COMPATIBLE_CONTAINERS = {"mp4", "mov"}
 
 
-def _is_apple_video_ready(inspection: MediaInspectionResult) -> bool:
-    return (
-        inspection.video_codec in _COMPATIBLE_VIDEO_CODECS
-        and inspection.pixel_format in {None, "yuv420p"}
-        and inspection.audio_codec in _COMPATIBLE_AUDIO_CODECS | {None}
-        and inspection.container in _COMPATIBLE_CONTAINERS
+def _copy_audio(inspection: MediaInspectionResult) -> bool:
+    # We map all audio tracks. An AAC first track can hide a second incompatible codec.
+    return inspection.audio_codec in _COMPATIBLE_AUDIO_CODECS | {None} and all(
+        track.get("codec_name") in _COMPATIBLE_AUDIO_CODECS
+        for track in (inspection.raw_probe or {}).get("streams", [])
+        if track.get("codec_type") == "audio"
     )
 
 
@@ -48,8 +48,15 @@ async def prepare_apple_media(
     if kind == "video":
         if inspection.video_codec is None:
             return None
-        if _is_apple_video_ready(inspection):
-            return await _remux_faststart(source, ffmpeg, storage, max_bytes)
+        if inspection.video_codec in _COMPATIBLE_VIDEO_CODECS and inspection.pixel_format in {
+            None,
+            "yuv420p",
+        }:
+            copy_audio = _copy_audio(inspection)
+            result = await _remux_faststart(source, ffmpeg, storage, max_bytes, copy_audio)
+            # If only faststart failed, the original MOV/MP4 is still playable.
+            if result or (copy_audio and inspection.container in _COMPATIBLE_CONTAINERS):
+                return result
         return await _transcode_video(
             source, ffmpeg, storage, max_bytes, video or VideoEngine(nvenc=True)
         )
@@ -67,20 +74,29 @@ async def _remux_faststart(
     ffmpeg: FfmpegRunner,
     storage: StorageService,
     max_bytes: int | None,
+    copy_audio: bool,
 ) -> Path | None:
     output = storage.temporary_path(".mp4")
+    codecs = (
+        ["-c", "copy"]
+        if copy_audio
+        else ["-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2"]
+    )
     try:
         await ffmpeg.run(
             [
                 "-y",
+                "-protocol_whitelist",
+                "file",
+                "-format_whitelist",
+                LOCAL_FORMATS,
                 "-i",
                 str(source),
                 "-map",
-                "0:v:0",
+                "0:V:0",
                 "-map",
                 "0:a?",
-                "-c",
-                "copy",
+                *codecs,
                 "-movflags",
                 "+faststart",
                 str(output),

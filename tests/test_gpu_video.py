@@ -22,9 +22,11 @@ from mybots.media import helper
 from mybots.media.ffmpeg import FfmpegError, FfmpegRunner, ProcessResult
 from mybots.media.gpu_worker import endpoint, idle_sample, serve
 from mybots.media.helper import MAX_TRANSFER, ROUTE, PcCoordinator, receive_file
+from mybots.media.iphone import prepare_apple_media
 from mybots.media.probe import MediaInspectionResult, normalize_ffprobe
 from mybots.media.video import VideoEngine, VideoTask, cuda_input
 from mybots.media.video_note import VideoNoteEncoder
+from mybots.storage.service import StorageService
 from mybots.telegram.commands import ParsedCommand
 from mybots.telegram.workspace_commands import handle_admin
 from mybots.workspace.access import Actor
@@ -67,6 +69,49 @@ async def sample(root: Path) -> Path:
         ["-f", "lavfi", "-i", "color=c=green:s=480x320:d=1:r=30", "-c:v", "libx264", str(source)]
     )
     return source
+
+
+@pytest.mark.parametrize("sound", ["aac", "pcm_s16le"])
+async def test_compatible_video_is_copied_from_mkv_without_a_gpu(
+    tmp_path: Path, sound: str
+) -> None:
+    source = tmp_path / "source.mkv"
+    runner = FfmpegRunner()
+    await runner.run(
+        [
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=320x240:d=1",
+            "-f",
+            "lavfi",
+            "-i",
+            "anullsrc=d=1",
+            "-c:v",
+            "libx264",
+            "-c:a",
+            sound,
+            str(source),
+        ]
+    )
+    # A disabled encoder with strict GPU requirements makes any video transcode fail.
+    engine = VideoEngine(required=True)
+    inspection = normalize_ffprobe(await engine.probe.probe(source))
+    out = await prepare_apple_media(
+        source,
+        "video",
+        inspection,
+        ffmpeg=runner,
+        storage=StorageService(tmp_path),
+        max_bytes=1024 * 1024,
+        video=engine,
+    )
+    assert out
+    info = normalize_ffprobe(await engine.probe.probe(out))
+    assert info.video_codec == "h264" and info.audio_codec == "aac"
+    assert info.container in {"mov", "mp4"} and info.width == 320 and info.height == 240
+    content = await asyncio.to_thread(out.read_bytes)
+    assert content.index(b"moov") < content.index(b"mdat")
 
 
 async def test_decode_retry_and_encoder_fallback(
@@ -212,7 +257,7 @@ async def test_worker_returns_valid_note_without_local_encoder(tmp_path: Path) -
         finally:
             client.cancel()
             await asyncio.gather(client, return_exceptions=True)
-    assert not await asyncio.to_thread(lambda: list(tmp_path.glob(".pc-*")))
+    assert not await asyncio.to_thread(lambda: list(tmp_path.glob("mybots-pc-*")))
 
 
 @pytest.mark.parametrize("failure", ["disconnect", "disable", "invalid", "oversize"])
@@ -242,4 +287,4 @@ async def test_interruption_falls_back_once(tmp_path: Path, failure: str) -> Non
         await job
         info = normalize_ffprobe(await engine.probe.probe(out))
         assert info.duration_ms == 500 and info.width == info.height == 640
-    assert not await asyncio.to_thread(lambda: list(tmp_path.glob(".pc-*")))
+    assert not await asyncio.to_thread(lambda: list(tmp_path.glob("mybots-pc-*")))

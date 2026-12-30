@@ -137,7 +137,8 @@ class PcCoordinator:
 
     async def _exchange(self, ws: web.WebSocketResponse, job: _Request) -> None:
         task = job.task
-        temp = job.output.with_name(f".pc-{secrets.token_hex(16)}.mp4")
+        # Use the storage sweep prefix so an abrupt shutdown cannot orphan the upload.
+        temp = job.output.with_name(f"mybots-pc-{secrets.token_hex(16)}.mp4")
         try:
             async with asyncio.timeout(min(120, self._until - monotonic())):
                 await ws.send_str(task.model_dump_json())
