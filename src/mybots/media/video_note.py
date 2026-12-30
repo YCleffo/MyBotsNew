@@ -13,6 +13,7 @@ from mybots.media.probe import (
     MediaProbeError,
     normalize_ffprobe,
 )
+from mybots.media.video import Mode, VideoEngine, VideoTask, h264
 
 MAX_DURATION_SECONDS = 60
 MAX_BYTES = 12 * 1024 * 1024
@@ -35,7 +36,14 @@ class VideoNoteError(ValueError):
 
 
 class VideoNoteEncoder:
-    def __init__(self, ffmpeg_bin: str = "ffmpeg", ffprobe_bin: str = "ffprobe") -> None:
+    def __init__(
+        self,
+        ffmpeg_bin: str = "ffmpeg",
+        ffprobe_bin: str = "ffprobe",
+        *,
+        video: VideoEngine | None = None,
+    ) -> None:
+        self._video = video or VideoEngine()
         self._runner = FfmpegRunner(ffmpeg_bin, timeout_seconds=300)
         self._probe = MediaProbe(ffprobe_bin, timeout_seconds=30)
 
@@ -48,8 +56,8 @@ class VideoNoteEncoder:
         duration_seconds: float = MAX_DURATION_SECONDS,
     ) -> MediaInspectionResult:
         """Write an MP4 to a fresh path or an empty StorageService staging file."""
-        if not math.isfinite(start_seconds) or start_seconds < 0:
-            raise VideoNoteError("Укажите неотрицательное время начала кружочка.")
+        if not math.isfinite(start_seconds) or not 0 <= start_seconds <= 86400:
+            raise VideoNoteError("Укажите время начала кружочка в пределах первых 24 часов.")
         if not 1 / _FPS <= duration_seconds <= MAX_DURATION_SECONDS:
             raise VideoNoteError("Длительность кружочка должна быть от одного кадра до 60 секунд.")
         source, output = await asyncio.to_thread(self._prepare_paths, source, output)
@@ -61,8 +69,14 @@ class VideoNoteEncoder:
                 int((MAX_BYTES - 128 * 1024) * 8 / (duration_seconds + 2) / 1000) - _AUDIO_KBPS,
             )
             for rate in (kbps, kbps * 3 // 4):
-                args = self._arguments(source, output, start_seconds, duration_seconds, rate)
-                await self._runner.run(args, output=output)
+                task = VideoTask(
+                    kind="note",
+                    start=start_seconds,
+                    duration=duration_seconds,
+                    rate=rate,
+                    limit=MAX_BYTES,
+                )
+                await self._video.run(self._runner, source, output, task)
                 if (await asyncio.to_thread(output.stat)).st_size > MAX_BYTES:
                     continue
                 return await self._inspect(output, duration_seconds)
@@ -88,62 +102,6 @@ class VideoNoteEncoder:
         output.parent.mkdir(parents=True, exist_ok=True)
         return source.absolute(), output.absolute()
 
-    @staticmethod
-    def _arguments(
-        source: Path, output: Path, start: float, duration: float, rate: int
-    ) -> list[str]:
-        return [
-            "-loglevel",
-            "error",
-            "-nostats",
-            "-y",
-            "-protocol_whitelist",
-            "file",
-            "-format_whitelist",
-            _INPUT_FORMATS,
-            "-ss",
-            f"{start:.6f}",
-            "-i",
-            str(source),
-            "-map",
-            "0:V:0",
-            "-map",
-            "0:a:0?",
-            "-map_metadata",
-            "-1",
-            "-map_chapters",
-            "-1",
-            "-t",
-            f"{duration:.6f}",
-            "-vf",
-            _FILTER,
-            "-c:v",
-            "libx264",
-            "-threads:v",
-            "2",
-            "-preset",
-            "veryfast",
-            "-crf",
-            "21",
-            "-maxrate",
-            f"{rate}k",
-            "-bufsize",
-            f"{2 * rate}k",
-            "-c:a",
-            "aac",
-            "-b:a",
-            f"{_AUDIO_KBPS}k",
-            "-ac",
-            "2",
-            "-ar",
-            "48000",
-            "-movflags",
-            "+faststart",
-            "-f",
-            "mp4",
-            str(output),
-        ]
-
     async def _inspect(self, output: Path, duration: float) -> MediaInspectionResult:
         raw = await self._probe.probe(output)
         inspection = normalize_ffprobe(raw, "video/mp4")
@@ -163,3 +121,52 @@ class VideoNoteEncoder:
         ):
             raise VideoNoteError("Готовый кружочек не прошёл проверку формата или длительности.")
         return inspection
+
+
+def note_arguments(
+    source: Path, output: Path, start: float, duration: float, rate: int, mode: Mode
+) -> list[str]:
+    return [
+        "-loglevel",
+        "error",
+        "-nostats",
+        "-y",
+        "-protocol_whitelist",
+        "file",
+        "-format_whitelist",
+        _INPUT_FORMATS,
+        "-ss",
+        f"{start:.6f}",
+        "-i",
+        str(source),
+        "-map",
+        "0:V:0",
+        "-map",
+        "0:a:0?",
+        "-map_metadata",
+        "-1",
+        "-map_chapters",
+        "-1",
+        "-t",
+        f"{duration:.6f}",
+        "-vf",
+        f"fps={_FPS},setsar=1" if mode == "cuda" else _FILTER,
+        *h264(mode),
+        "-maxrate",
+        f"{rate}k",
+        "-bufsize",
+        f"{2 * rate}k",
+        "-c:a",
+        "aac",
+        "-b:a",
+        f"{_AUDIO_KBPS}k",
+        "-ac",
+        "2",
+        "-ar",
+        "48000",
+        "-movflags",
+        "+faststart",
+        "-f",
+        "mp4",
+        str(output),
+    ]

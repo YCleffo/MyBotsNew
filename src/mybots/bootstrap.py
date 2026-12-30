@@ -39,9 +39,11 @@ from mybots.logging import configure_logging, set_event_level
 from mybots.media.audio_delivery import AudioDeliveryJobHandler
 from mybots.media.derivation import AudioDerivationJobHandler
 from mybots.media.ffmpeg import FfmpegRunner
+from mybots.media.helper import PcCoordinator
 from mybots.media.probe import MediaProbe
 from mybots.media.repository import MediaRepository
 from mybots.media.service import MediaService
+from mybots.media.video import VideoEngine
 from mybots.media.video_note import VideoNoteEncoder
 from mybots.sources.access.material import CookieMaterialProvider
 from mybots.sources.access.planner import AuthAttemptPlanner
@@ -219,6 +221,18 @@ class Runtime:
                 settings.media.root, settings.media.temp_root, telegram_only=telegram_only
             )
             ffmpeg = FfmpegRunner(settings.media.ffmpeg_bin)
+            pc: PcCoordinator | None = None
+            if settings.media.helper_token:
+                if not settings.telegram.owner_id or not settings.telegram.bot_token:
+                    raise ValueError("PC helper requires a configured Telegram owner and bot")
+                if settings.media.helper_token == settings.telegram.bot_token:
+                    raise ValueError("PC helper requires a dedicated token")
+                if settings.media.preferred_video_backend == "cpu":
+                    raise ValueError("Use MEDIA_PREFERRED_VIDEO_BACKEND=auto with the PC helper")
+                pc = PcCoordinator(settings.media.helper_token, settings.media.ffprobe_bin)
+                listener = await pc.start()
+                stack.push_async_callback(listener.cleanup)
+            video = await VideoEngine.create(settings.media, settings.jobs.gpu_concurrency, pc)
             fetch_backend_registry = FetchBackendRegistry()
             fetch_backend_registry.register(
                 OpenAudioBackend(
@@ -263,7 +277,10 @@ class Runtime:
                 max_raw_input_length=settings.downloads.max_raw_input_length,
                 max_url_length=settings.downloads.max_url_length,
             )
-            delivery_service = DeliveryService(delivery_repo)
+            delivery_service = DeliveryService(
+                delivery_repo,
+                video_resource=JobResourceClass.GPU if video.nvenc else JobResourceClass.CPU,
+            )
             terminal_reconciler = JobTerminalReconciler(download_service, delivery_repo)
 
             job_handler_registry = JobHandlerRegistry()
@@ -283,6 +300,7 @@ class Runtime:
                     "youtube": settings.source_auth.youtube_allowed_user_ids,
                 },
                 ffmpeg=ffmpeg,
+                video=video,
             )
             job_handler_registry.register(download_handler)
             job_handler_registry.register(AssetAcquisitionJobHandler(download_handler))
@@ -310,6 +328,8 @@ class Runtime:
                     safe_http_client,
                     storage_service,
                     cookie_profile_registry,
+                    video=video,
+                    pc=pc,
                 )
                 if not telegram_only:
                     job_handler_registry.register(MediaWorker(workspace, "media_edit"))
@@ -346,12 +366,15 @@ class Runtime:
                         ),
                         job_service,
                         encoder=VideoNoteEncoder(
-                            settings.media.ffmpeg_bin, settings.media.ffprobe_bin
+                            settings.media.ffmpeg_bin, settings.media.ffprobe_bin, video=video
                         ),
                     )
                 )
                 delivery_reconciler = DeliveryReconciler(
-                    delivery_repo, job_service, telegram_only=telegram_only
+                    delivery_repo,
+                    job_service,
+                    telegram_only=telegram_only,
+                    deliveries=delivery_service,
                 )
                 download_service.set_delivery_reconciler(delivery_reconciler)
             if not telegram_only:

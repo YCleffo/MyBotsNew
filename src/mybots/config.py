@@ -85,6 +85,7 @@ class MediaSettings(_Settings):
     ffprobe_bin: str = "ffprobe"
     require_gpu: bool = False
     preferred_video_backend: Literal["auto", "nvenc", "cpu"] = "auto"
+    helper_token: SecretStr | None = Field(default=None, min_length=32)
 
 
 class JobsSettings(_Settings):

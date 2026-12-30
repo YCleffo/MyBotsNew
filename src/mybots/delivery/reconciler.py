@@ -26,10 +26,16 @@ from mybots.workspace.library import linked_recording
 
 class DeliveryReconciler:
     def __init__(
-        self, repository: DeliveryRepositoryImpl, jobs: JobService, *, telegram_only: bool = False
+        self,
+        repository: DeliveryRepositoryImpl,
+        jobs: JobService,
+        *,
+        telegram_only: bool = False,
+        deliveries: DeliveryService | None = None,
     ) -> None:
         self.repository, self.jobs = repository, jobs
         self.telegram_only = telegram_only
+        self.deliveries = deliveries or DeliveryService(repository)
 
     async def reconcile(self, session: AsyncSession, request_id: UUID | None = None) -> int:
         query = (
@@ -155,7 +161,7 @@ class DeliveryReconciler:
                     # A personal attachment never becomes an asset of a shared source item.
                     linked = await linked_recording(session, delivery.user_id, track.key)
                     if linked:
-                        await DeliveryService(self.repository).enqueue_assets(
+                        await self.deliveries.enqueue_assets(
                             session,
                             self.jobs,
                             delivery_id=delivery.id,
@@ -189,7 +195,7 @@ class DeliveryReconciler:
                         # Avoid quoting the same URL and its preview back to the sender.
                         delivery.reply_to_message_id = None
                     for offset, message in enumerate(messages):
-                        await DeliveryService(self.repository).enqueue_telegram_text(
+                        await self.deliveries.enqueue_telegram_text(
                             session,
                             self.jobs,
                             key=delivery.idempotency_key
@@ -246,7 +252,7 @@ class DeliveryReconciler:
                 await self.repository.populate_items(
                     session, delivery.id, [(asset.id, 1, link.caption)]
                 )
-                await DeliveryService(self.repository).enqueue_note(
+                await self.deliveries.enqueue_note(
                     session,
                     self.jobs,
                     key=f"delivery:{delivery.id}",
@@ -359,7 +365,7 @@ class DeliveryReconciler:
                 )
                 actions_payload.append({"kind": kind, "token": token, "text": label})
 
-            await DeliveryService(self.repository).enqueue_assets(
+            await self.deliveries.enqueue_assets(
                 session,
                 self.jobs,
                 delivery_id=delivery.id,

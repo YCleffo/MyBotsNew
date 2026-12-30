@@ -30,6 +30,7 @@ from mybots.media.probe import (
     normalize_ffprobe,
 )
 from mybots.media.service import MediaService
+from mybots.media.video import VideoEngine
 from mybots.sources.access.models import AuthProfileRef, SourceAccessFailure
 from mybots.sources.bookmarks import BookmarkAdapter
 from mybots.sources.fetch import FetchBackendRegistry, FetchSpec
@@ -133,6 +134,7 @@ class DownloadJobHandler:
         job_service: JobService | None = None,
         allowed_users_by_source: Mapping[str, frozenset[UUID]] | None = None,
         ffmpeg: FfmpegRunner | None = None,
+        video: VideoEngine | None = None,
     ) -> None:
         self.sessions = session_factory
         self.download_service = download_service
@@ -143,6 +145,7 @@ class DownloadJobHandler:
         self.fetch_backends = fetch_backends
         self.media_probe = media_probe or MediaProbe()
         self.image_probe = image_probe or ImageProbe()
+        self.video = video
         self.ffmpeg = ffmpeg
         self.max_total_bytes_per_item = max_total_bytes_per_item
         self.max_acquisition_concurrency = max_acquisition_concurrency
@@ -242,6 +245,7 @@ class DownloadJobHandler:
                         kind,
                         inspection,
                         ffmpeg=self.ffmpeg,
+                        video=self.video,
                         storage=self.storage,
                         max_bytes=spec.max_bytes,
                     )
@@ -285,6 +289,7 @@ class DownloadJobHandler:
                         kind,
                         inspection,
                         ffmpeg=self.ffmpeg,
+                        video=self.video,
                         storage=self.storage,
                         max_bytes=spec.max_bytes,
                     )

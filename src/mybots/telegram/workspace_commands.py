@@ -13,7 +13,9 @@ from mybots.workspace.access import Actor
 from mybots.workspace.contracts import AccessChange, ChangePolicy, Problem
 from mybots.workspace.runtime import Workspace
 
+PC_COMMANDS = {"/pc_on", "/pc_off", "/pc_auto", "/pc_status", "/pc_60"}
 ADMIN_COMMANDS = {
+    *PC_COMMANDS,
     "/users",
     "/user",
     "/user_on",
@@ -87,6 +89,11 @@ async def handle_admin(
     actor.manage()
     name, arg = cmd.name, cmd.argument.strip()
     owner = ws.ops.settings.telegram.owner_id
+    if name in PC_COMMANDS:
+        actor.manage(owner=True)
+        local = "NVENC" if ws.video.nvenc else "CPU"
+        status = ws.pc.command(name) if ws.pc else "Помощь ПК не настроена."
+        return f"Локальное кодирование — {local}.\n{status}"
     if name == "/approve" and not arg:
         if not ws.bot:
             ws.bot = (await ws.gateway.get_me()).username or ""
@@ -147,9 +154,12 @@ async def handle_admin(
             + "\nПроверка локальных файлов, без запросов к сайтам."
         )
     if name == "/admin":
+        help_text = ADMIN_HELP
+        if actor.owner:
+            help_text += "\n/pc_status · /pc_60 · /pc_auto · /pc_on · /pc_off — помощь домашнего ПК"
         if ws.ops.settings.runtime.telegram_only:
-            return ADMIN_HELP.replace(_ARCHIVE_HELP, "")
-        return ADMIN_HELP
+            return help_text.replace(_ARCHIVE_HELP, "")
+        return help_text
     if name == "/log" and arg not in ("0", "1", "2", "3"):
         return f"Уровень — {actor.policy.log_level}. Используйте /log 0, 1, 2 или 3."
     change = (

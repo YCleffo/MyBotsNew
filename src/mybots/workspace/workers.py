@@ -39,7 +39,9 @@ async def enqueue_edit(
     job, _ = await ws.ops.jobs.enqueue(
         db,
         "media_edit",
-        JobResourceClass.CPU,
+        ws.ops.delivery.video_resource
+        if edit.kind in ("video", "video_note")
+        else JobResourceClass.CPU,
         f"edit:{actor.id}:{edit.key}",
         {"asset_id": str(aid), "edit": edit.model_dump(mode="json"), "send": send},
         owner_user_id=actor.id,
@@ -167,6 +169,7 @@ class MediaWorker:
                     settings.webapp.upload_max_bytes,
                     settings.media.ffmpeg_bin,
                     settings.media.ffprobe_bin,
+                    video=ws.video,
                 )
             elif attachment:
                 await receive_attachment(

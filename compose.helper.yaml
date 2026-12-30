@@ -1,0 +1,7 @@
+# Optional VPS overlay. Terminate WSS on a private reverse proxy on this host.
+services:
+  mybots-app:
+    environment:
+      MEDIA_HELPER_TOKEN: ${PC_TOKEN:?Set a dedicated shared PC_TOKEN}
+    ports:
+      - "127.0.0.1:18091:8091"

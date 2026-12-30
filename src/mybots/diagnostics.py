@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 from mybots.config import TelegramSettings, load_settings
 from mybots.db.engine import create_engine
 from mybots.db.health import EXPECTED_ALEMBIC_REVISION, get_alembic_revision
+from mybots.media.video import nvenc_available
 from mybots.telegram.client import TelegramBotApiClient
 from mybots.telegram.gateway import TelegramGateway
 from mybots.telegram.polling import POLL_HEARTBEAT
@@ -187,6 +188,10 @@ async def diagnose() -> dict[str, object]:
                 await _run_version(settings.media.ffprobe_bin, "-hide_banner", "-version")
             ),
             "h264_nvenc_compiled": await _has_encoder(settings.media.ffmpeg_bin, "h264_nvenc"),
+            "preferred_video_backend": settings.media.preferred_video_backend,
+            "nvenc_ready": await nvenc_available(settings.media.ffmpeg_bin)
+            if settings.media.preferred_video_backend != "cpu"
+            else False,
             "nvidia_smi": asdict(await _run_version("nvidia-smi")),
             "telegram_api": telegram,
             "media_free_bytes": _free_space(settings.media.root),

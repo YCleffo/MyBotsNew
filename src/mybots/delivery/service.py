@@ -13,8 +13,14 @@ from mybots.jobs.service import JobService
 
 
 class DeliveryService:
-    def __init__(self, repository: DeliveryRepositoryImpl) -> None:
+    def __init__(
+        self,
+        repository: DeliveryRepositoryImpl,
+        *,
+        video_resource: JobResourceClass = JobResourceClass.CPU,
+    ) -> None:
         self.repository = repository
+        self.video_resource = video_resource
 
     async def enqueue_assets(
         self,
@@ -91,7 +97,7 @@ class DeliveryService:
         job, _ = await jobs.enqueue(
             session,
             "delivery",
-            JobResourceClass.CPU,
+            self.video_resource,
             key,
             {**source, "delivery_id": str(delivery_id), "video_note": True},
             owner_user_id=user_id,

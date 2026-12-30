@@ -7,6 +7,7 @@ from pathlib import Path
 
 from mybots.media.ffmpeg import FfmpegRunner
 from mybots.media.probe import LOCAL_FORMATS
+from mybots.media.video import Mode, VideoEngine, h264
 from mybots.media.video_note import VideoNoteEncoder
 from mybots.workspace.contracts import FileKind, Problem, Render
 
@@ -88,7 +89,9 @@ def _audio(edit: Render) -> list[str]:
     return filters or ["anull"]
 
 
-def arguments(source: Path, output: Path, edit: Render, has_audio: bool, limit: int) -> list[str]:
+def arguments(
+    source: Path, output: Path, edit: Render, has_audio: bool, limit: int, mode: Mode = "cpu"
+) -> list[str]:
     args = [
         "-loglevel",
         "error",
@@ -148,20 +151,7 @@ def arguments(source: Path, output: Path, edit: Render, has_audio: bool, limit: 
             graph.append(f"[{ain}]" + ",".join(_audio(edit)) + "[aout]")
         args += ["-filter_complex", ";".join(graph)]
         if video:
-            args += [
-                "-map",
-                "[vout]",
-                "-c:v",
-                "libx264",
-                "-threads",
-                "3",
-                "-preset",
-                "veryfast",
-                "-crf",
-                "21",
-                "-pix_fmt",
-                "yuv420p",
-            ]
+            args += ["-map", "[vout]", *h264("nvenc" if mode == "cuda" else mode)]
         if audio:
             args += ["-map", "[aout]", "-c:a", "aac", "-b:a", "192k"]
     if edit.kind != "image":
@@ -177,19 +167,27 @@ async def render(
     limit: int,
     ffmpeg_bin: str,
     ffprobe_bin: str,
+    video: VideoEngine | None = None,
 ) -> None:
     if edit.kind == "video_note":
         part = edit.segments[0] if edit.segments else None
-        await VideoNoteEncoder(ffmpeg_bin, ffprobe_bin).encode(
+        await VideoNoteEncoder(ffmpeg_bin, ffprobe_bin, video=video).encode(
             source,
             output,
             start_seconds=part.start if part else 0,
             duration_seconds=min(60, part.end - part.start) if part else 60,
         )
         return
-    await FfmpegRunner(ffmpeg_bin, timeout_seconds=1800).run(
-        arguments(source, output, edit, has_audio, limit), output=output
-    )
+    runner = FfmpegRunner(ffmpeg_bin, timeout_seconds=1800)
+    if edit.kind == "video" and video:
+        await video.edit(
+            runner,
+            source,
+            output,
+            lambda mode: arguments(source, output, edit, has_audio, limit, mode),
+        )
+    else:
+        await runner.run(arguments(source, output, edit, has_audio, limit), output=output)
     if (
         not await asyncio.to_thread(output.is_file)
         or not 0 < (await asyncio.to_thread(output.stat)).st_size <= limit

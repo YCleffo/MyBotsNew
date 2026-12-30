@@ -11,6 +11,8 @@ from mybots.access.service import AccessService
 from mybots.auth.sessions import TelegramWebAppAuthService
 from mybots.db.repositories.access import AccessRepositoryImpl
 from mybots.db.repositories.auth import AuthRepositoryImpl
+from mybots.media.helper import PcCoordinator
+from mybots.media.video import VideoEngine
 from mybots.sources.access.pool import CookieProfileRegistry
 from mybots.storage.http import SafeHttpClient
 from mybots.storage.service import StorageService
@@ -29,6 +31,8 @@ class Workspace:
     profiles: CookieProfileRegistry
     bot: str = ""
     base: str = ""
+    video: VideoEngine = field(default_factory=VideoEngine)
+    pc: PcCoordinator | None = None
     auth: TelegramWebAppAuthService = field(init=False, repr=False)
     sharing: Shares = field(init=False, repr=False)
     secret: str = field(init=False, repr=False)

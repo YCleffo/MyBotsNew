@@ -103,6 +103,9 @@ Use `:` as the file separator on Linux and macOS. Configure `TELEGRAM_API_ID` an
 
 On Windows hosts with NVIDIA support in Docker, append `;compose.gpu.yaml` to `COMPOSE_FILE` to expose the GPU to the application. Keep `MEDIA_PREFERRED_VIDEO_BACKEND=auto` for CPU fallback. Remove the GPU override if Docker cannot allocate a GPU at startup.
 
+See [GPU encoding and the optional home PC](GPU.md) for the single-host setup,
+the VPS connection, owner controls and rollback.
+
 Use `docker compose config --services` to confirm which services are selected. The unfiltered configuration contains secrets. Inspect health with `docker compose ps` and run diagnostics inside the running application so it can read the polling heartbeat. Allow at least one long poll for readiness. An API health check alone only confirms a local listener.
 
 The poller syncs the private command menu on startup and retains extra operator commands. The default and language-specific scopes remain unchanged. Check the bot identity and menu with `.\scripts\sync-telegram-menu.ps1`. If the startup sync failed, run the script with `-Apply` to retry and verify the result.

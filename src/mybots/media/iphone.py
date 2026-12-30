@@ -8,6 +8,7 @@ from pathlib import Path
 from mybots.core.errors import PermanentJobError
 from mybots.media.ffmpeg import FfmpegError, FfmpegRunner
 from mybots.media.probe import MediaInspectionResult
+from mybots.media.video import VideoEngine, VideoTask
 from mybots.storage.service import StorageService
 
 _COMPATIBLE_VIDEO_CODECS = {"h264"}
@@ -41,6 +42,7 @@ async def prepare_apple_media(
     ffmpeg: FfmpegRunner,
     storage: StorageService,
     max_bytes: int | None,
+    video: VideoEngine | None = None,
 ) -> Path | None:
     """Return a converted temp path when the source is not iPhone-friendly."""
     if kind == "video":
@@ -48,7 +50,9 @@ async def prepare_apple_media(
             return None
         if _is_apple_video_ready(inspection):
             return await _remux_faststart(source, ffmpeg, storage, max_bytes)
-        return await _transcode_video(source, ffmpeg, storage, max_bytes)
+        return await _transcode_video(
+            source, ffmpeg, storage, max_bytes, video or VideoEngine(nvenc=True)
+        )
     if kind == "audio":
         if inspection.audio_codec is None:
             return None
@@ -95,67 +99,16 @@ async def _transcode_video(
     ffmpeg: FfmpegRunner,
     storage: StorageService,
     max_bytes: int | None,
+    video: VideoEngine,
 ) -> Path:
     output = storage.temporary_path(".mp4")
-    audio_args = ["-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2"]
-    nvenc_args = [
-        "-c:v",
-        "h264_nvenc",
-        "-preset",
-        "p5",
-        "-cq",
-        "19",
-        "-pix_fmt",
-        "yuv420p",
-    ]
-    libx264_args = [
-        "-c:v",
-        "libx264",
-        "-preset",
-        "medium",
-        "-crf",
-        "18",
-        "-pix_fmt",
-        "yuv420p",
-    ]
     try:
-        try:
-            await ffmpeg.run(
-                [
-                    "-y",
-                    "-i",
-                    str(source),
-                    "-map",
-                    "0:v:0",
-                    "-map",
-                    "0:a?",
-                    *nvenc_args,
-                    *audio_args,
-                    "-movflags",
-                    "+faststart",
-                    str(output),
-                ],
-                output=output,
-            )
-        except FfmpegError:
-            await _unlink(output)
-            await ffmpeg.run(
-                [
-                    "-y",
-                    "-i",
-                    str(source),
-                    "-map",
-                    "0:v:0",
-                    "-map",
-                    "0:a?",
-                    *libx264_args,
-                    *audio_args,
-                    "-movflags",
-                    "+faststart",
-                    str(output),
-                ],
-                output=output,
-            )
+        await video.run(
+            ffmpeg,
+            source,
+            output,
+            VideoTask(kind="convert", limit=min(max_bytes or 2_000_000_000, 2_000_000_000)),
+        )
     except FfmpegError as exc:
         await _unlink(output)
         raise PermanentJobError(
