@@ -116,6 +116,10 @@ class DownloadRequestAggregate:
     items: list[DownloadRequestItem] = field(default_factory=_empty_items)
 
 
+def _empty_options() -> JSONObject:
+    return {}
+
+
 @dataclass(frozen=True, slots=True)
 class DownloadRequestCreateInput:
     user_id: UUID
@@ -127,3 +131,4 @@ class DownloadRequestCreateInput:
     correlation_id: str | None = None
     raw_input: str = ""
     requested_action: DownloadAction = DownloadAction.AUTO
+    options: JSONObject = field(default_factory=_empty_options)

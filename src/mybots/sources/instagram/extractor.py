@@ -1,11 +1,15 @@
 """Translate the pinned yt-dlp Instagram extractors into bounded media choices."""
 
-from collections.abc import Mapping
+import re
+from asyncio import Lock, sleep
+from collections.abc import AsyncGenerator, Mapping
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from time import monotonic
 from typing import cast
 
-from mybots.core.errors import PermanentJobError
+from mybots.core.errors import PermanentJobError, RetryableJobError
 from mybots.sources.access.models import (
     AuthProfileRef,
     FailureScope,
@@ -21,13 +25,15 @@ from mybots.sources.backends.yt_dlp import (
     YtDlpTimeoutError,
 )
 from mybots.sources.instagram.urls import InstagramUrl, validate_media_destination
-from mybots.storage.http import SafeHttpError
+from mybots.storage.http import RemoteHttpStatusError, SafeHttpError, parse_retry_after
 
 SOURCE_KEY = "instagram"
 MAX_ITEMS = 20
 MAX_ASSET_BYTES = 1_900_000_000
 MAX_TOTAL_BYTES = 2_000_000_000
 _IMAGE_EXTENSIONS = {"jpg", "jpeg", "png", "webp", "avif"}
+_RETRY_AFTER = re.compile(r"\bretry-after:[ \t]*([^\r\n]+)", re.IGNORECASE)
+_RATE_LIMIT_FALLBACK = 60.0
 
 
 def classify_error(error: Exception, *, authenticated: bool = False) -> Exception:
@@ -54,14 +60,21 @@ def classify_error(error: Exception, *, authenticated: bool = False) -> Exceptio
         )
     if any(
         value in message
-        for value in ("http error 429", "too many requests", "please wait a few minutes")
+        for value in (
+            "http error 429",
+            "too many requests",
+            "please wait a few minutes",
+            "exceeded the rate-limit",
+            "exceeded the rate limit",
+        )
     ):
+        hint = _RETRY_AFTER.search(error.stderr)
         return SourceAccessFailure(
             kind.RATE_LIMITED,
             "Instagram rate limit",
             scope=FailureScope.SOURCE,
             retryable=True,
-            cooldown_seconds=60,
+            cooldown_seconds=parse_retry_after(hint[1] if hint else None) or _RATE_LIMIT_FALLBACK,
         )
     if any(
         value in message
@@ -92,7 +105,6 @@ def classify_error(error: Exception, *, authenticated: bool = False) -> Exceptio
             "Instagram content is restricted",
             scope=FailureScope.CONTENT,
         )
-    # The pinned extractor also mentions the anonymous rate limit on a login redirect.
     if any(
         value in message
         for value in (
@@ -230,9 +242,45 @@ def choose_media(info: Mapping[str, object], kind: str, action: str) -> MediaCho
 
 
 class InstagramExtractor:
-    def __init__(self, runner: YtDlpRunner, access: SourceAccessService | None = None) -> None:
+    def __init__(
+        self,
+        runner: YtDlpRunner,
+        access: SourceAccessService | None = None,
+        *,
+        min_interval_seconds: float = 0.0,
+    ) -> None:
         self.runner = runner
         self.access = access
+        self._interval = min_interval_seconds
+        self._next_start = 0.0
+        self._start_lock = Lock()
+
+    async def _before_request(self, *, cooldown_checked: bool = False) -> None:
+        """Space starts across refreshes, extraction attempts and direct HTTP calls."""
+        async with self._start_lock:
+            while (delay := self._next_start - monotonic()) > 0:
+                await sleep(delay)
+                # Another request may have been limited while this one waited.
+                cooldown_checked = False
+            if self.access is not None and not cooldown_checked:
+                await self.access.check_source_cooldown(SOURCE_KEY)
+            self._next_start = monotonic() + self._interval
+
+    @asynccontextmanager
+    async def http_request(self) -> AsyncGenerator[None]:
+        """Apply the same durable cooldown to share redirects and media requests."""
+        await self._before_request()
+        try:
+            yield
+        except RemoteHttpStatusError as exc:
+            if exc.status_code != 429:
+                raise
+            delay = exc.retry_after_seconds or _RATE_LIMIT_FALLBACK
+            if self.access is not None:
+                delay = await self.access.record_source_rate_limit(SOURCE_KEY, delay)
+            raise RetryableJobError(
+                "Instagram rate limit", "source_access_rate_limited", retry_after_seconds=delay
+            ) from None
 
     async def extract(
         self,
@@ -243,6 +291,7 @@ class InstagramExtractor:
         allow_cookies: bool = False,
     ) -> tuple[Mapping[str, object], AuthProfileRef | None]:
         async def attempt(cookies: Path | None) -> Mapping[str, object]:
+            await self._before_request(cooldown_checked=True)
             try:
                 return await self.runner.extract(
                     target.url,

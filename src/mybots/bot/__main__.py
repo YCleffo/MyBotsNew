@@ -8,6 +8,7 @@ from hashlib import sha256
 from sqlalchemy import text
 
 from mybots.bootstrap import Runtime
+from mybots.modules.api.server import serve
 from mybots.telegram.client import TelegramBotApiClient
 from mybots.telegram.gateway import TelegramGateway
 from mybots.telegram.ingress import TelegramIngress
@@ -69,13 +70,24 @@ async def run() -> None:
                         pass
                 task = asyncio.create_task(poller.run())
                 stop_task = asyncio.create_task(stop.wait())
+                watched = {task, stop_task}
+                web = None
+                if runtime.workspace and runtime.settings.webapp.enabled:
+                    web = asyncio.create_task(serve(runtime.workspace), name="miniapp")
+                    watched.add(web)
                 try:
                     done, _pending = await asyncio.wait(
-                        {task, stop_task}, return_when=asyncio.FIRST_COMPLETED
+                        watched, return_when=asyncio.FIRST_COMPLETED
                     )
+                    if web and web in done:
+                        await web
+                        raise RuntimeError("Mini App server stopped")
                     if task in done:
                         await task
                 finally:
+                    if web:
+                        web.cancel()
+                        await asyncio.gather(web, return_exceptions=True)
                     stop_task.cancel()
                     poller.stop()
                     task.cancel()

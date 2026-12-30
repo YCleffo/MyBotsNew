@@ -86,4 +86,4 @@ class TelegramBotApiClient:
                 async for chunk in response.aiter_bytes():
                     yield chunk
         except httpx.HTTPError as exc:
-            raise TelegramTransportError(type(exc).__name__) from exc
+            raise TelegramTransportError(type(exc).__name__) from None

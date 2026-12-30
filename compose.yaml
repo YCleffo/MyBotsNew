@@ -22,12 +22,16 @@ x-app-environment: &app-environment
   JOBS_MAX_CONCURRENCY: ${JOBS_MAX_CONCURRENCY:-4}
   JOBS_PER_USER_CONCURRENCY: ${JOBS_PER_USER_CONCURRENCY:-2}
   TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+  TELEGRAM_OWNER_ID: ${TELEGRAM_OWNER_ID:-}
+  DOWNLOADS_MAX_ITEMS_PER_REQUEST: ${DOWNLOADS_MAX_ITEMS_PER_REQUEST:-40}
   TELEGRAM_BOT_API_BASE_URL: ${TELEGRAM_BOT_API_BASE_URL:-http://host.docker.internal:8081}
   TELEGRAM_BOT_API_LOCAL_MODE: ${TELEGRAM_BOT_API_LOCAL_MODE:-true}
   TELEGRAM_POLL_TIMEOUT_SECONDS: ${TELEGRAM_POLL_TIMEOUT_SECONDS:-50}
   TELEGRAM_REQUEST_TIMEOUT_SECONDS: ${TELEGRAM_REQUEST_TIMEOUT_SECONDS:-120}
-  SOURCE_AUTH_COOKIE_ROOT: ${SOURCE_AUTH_COOKIE_ROOT:-/run/mybots/cookies}
+  SOURCE_AUTH_COOKIE_ROOT: /run/mybots/cookies
   SOURCE_AUTH_INSTAGRAM_ALLOWED_USER_IDS: ${SOURCE_AUTH_INSTAGRAM_ALLOWED_USER_IDS:-[]}
+  SOURCE_AUTH_YOUTUBE_ALLOWED_USER_IDS: ${SOURCE_AUTH_YOUTUBE_ALLOWED_USER_IDS:-[]}
+  SOURCE_AUTH_RESCAN_SECONDS: ${SOURCE_AUTH_RESCAN_SECONDS:-30}
 
 services:
   postgres:
@@ -50,10 +54,11 @@ services:
 
   migrate:
     profiles: ["maintenance"]
-    build:
-      context: .
-      dockerfile: Dockerfile
-    environment: *app-environment
+    image: &app-image ${MYBOTS_IMAGE:-mybots-mybots-app:latest}
+    pull_policy: never
+    environment:
+      <<: *app-environment
+      TELEGRAM_BOT_TOKEN: ""
     command: ["alembic", "upgrade", "head"]
     depends_on:
       postgres:
@@ -61,6 +66,8 @@ services:
     restart: "no"
 
   mybots-app:
+    image: *app-image
+    pull_policy: never
     build:
       context: .
       dockerfile: Dockerfile

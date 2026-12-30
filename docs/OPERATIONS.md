@@ -17,9 +17,7 @@ This guide covers setup, Docker containerization, database migrations, cookie mo
 # Run setup script
 .\scripts\init.ps1
 
-# Configure environment variables
-Copy-Item .env.example .env
-# Edit .env with your credentials (POSTGRES_PASSWORD, TELEGRAM_BOT_TOKEN)
+# Edit the .env created by init.ps1 (POSTGRES_PASSWORD, TELEGRAM_BOT_TOKEN).
 
 # Run database migrations
 .\.venv\Scripts\alembic.exe upgrade head
@@ -32,16 +30,34 @@ python -m mybots.bot
 
 ## 2. Docker & Compose Deployment
 
-Production deployment utilizes `compose.yaml`:
+Use `compose.yaml` with an existing database at the matching revision. For a new volume, follow the [first startup sequence](../README.md#quick-start). Use a unique database password and set `APP_ENV=production`. Build the application once with `docker compose build mybots-app`. Both the migration service and the bot use `MYBOTS_IMAGE`. Only the bot receives the bot token.
 
 ```powershell
 # Start PostgreSQL and an application matched to its schema
 docker compose up -d --wait postgres
-docker compose up -d mybots-app
+docker compose up -d --no-build --wait mybots-app
+docker compose exec -T mybots-app python -m mybots.diagnostics
 
 # View real-time logs
 docker compose logs -f mybots-app
 ```
+
+### Local Bot API in Docker
+
+The base file supports a host-native Bot API. To run all three services together on Windows, set these values in the local `.env` before starting Compose.
+
+```dotenv
+COMPOSE_FILE=compose.yaml;compose.telegram.yaml
+TELEGRAM_BOT_API_AUTOSTART=false
+```
+
+Use `:` as the file separator on Linux and macOS. Configure `TELEGRAM_API_ID` and `TELEGRAM_API_HASH` for the API service and `TELEGRAM_BOT_TOKEN` for the application. The override routes the application to `http://telegram-bot-api:8081` inside the Compose network. The API port is unpublished. Its state lives on `telegram_bot_api_data`. Protect that volume as sensitive data. Keep the host executable stopped when using this configuration.
+
+On Windows hosts with NVIDIA support in Docker, append `;compose.gpu.yaml` to `COMPOSE_FILE` to expose the GPU to the application. Keep `MEDIA_PREFERRED_VIDEO_BACKEND=auto` for CPU fallback. Remove the GPU override if Docker cannot allocate a GPU at startup.
+
+Use `docker compose config --services` to confirm which services are selected. The unfiltered configuration contains secrets. Inspect health with `docker compose ps` and run diagnostics inside the running application so it can read the polling heartbeat. Allow at least one long poll for readiness. An API health check alone only confirms a local listener.
+
+Check the bot identity and private chat commands with `.\scripts\sync-telegram-menu.ps1`. Run it with `-Apply` after a release that changes commands. It reads the running application's command list, retains extra operator commands, updates the private menu and verifies the result. The default and language-specific scopes remain unchanged.
 
 ### Cookie Directory Mount
 Operator cookie files are mounted read-only into the application container:
@@ -59,8 +75,8 @@ Add or atomically replace Netscape cookie files under a source-key subdirectory,
 MyBots separates application code from schema modifications. The application **never executes DDL at runtime**.
 
 ```powershell
-# Check current database migration status
-alembic current
+# Read only. The Alembic environment initializes the version table even for "current".
+'SELECT version_num FROM public.alembic_version;' | docker compose exec -T postgres sh -c 'psql -XAt -v ON_ERROR_STOP=1 -U $POSTGRES_USER -d $POSTGRES_DB'
 
 # Apply pending migrations in the explicitly enabled maintenance service
 docker compose --profile maintenance run --rm --no-deps migrate
@@ -68,12 +84,16 @@ docker compose --profile maintenance run --rm --no-deps migrate
 
 The Compose maintenance profile requires explicit activation. The runtime exits when the schema revision differs from its expected revision. SIGTERM stops polling and lets the worker drain within the 180-second Compose grace period. Jobs running past the worker grace period are recovered through leases.
 
-### Controlled 0019 release
+### Controlled 0020 release
+
+The current schema is `0020_public_sources`. It registers 14 public sources and enforces one Telegram channel per owner and source. It leaves existing source settings in place. This migration is forward-only. Keep the 0019 database backup together with its application image.
+
+For local video notes the application reads the Bot API data volume through a read-only mount at the same absolute path. Group 101 is specific to the pinned image. Check the group and directory access again after changing the Bot API image. File paths returned by getFile can contain credentials and must stay out of logs.
 
 1. Record the running image ID, revision and worker status. Build a candidate image and record its immutable ID or registry digest. Rehearse migration and runtime startup on a disposable restore using that image.
 2. In the approved window, stop `mybots-app` and wait for job drain. Capture a PostgreSQL custom-format backup and matching media snapshot. Verify the backup with `pg_restore --list` and an isolated restore. Record the original application image and backup together.
-3. Use a Compose override that sets both `migrate.image` and `mybots-app.image` to the verified candidate. Run the one-shot maintenance service with `--no-deps`. Read `alembic current` before starting the candidate with `up -d --no-build mybots-app`.
-4. Check `docker compose ps`, diagnostic output, polling, queue depth, old leases and ambiguous sends. Test a controlled public download only with an approved Telegram test account. Monitor for 30 minutes after rollout.
+3. Set `MYBOTS_IMAGE` to the verified local image. Run the one-shot maintenance service with `--no-deps`. Check the revision using the read-only query above before starting the application with `up -d --no-build mybots-app`.
+4. Check `docker compose ps`, diagnostic output, polling, queue depth, old leases and ambiguous sends. Confirm live delivery only with an authorized chat and content. Monitor after rollout.
 5. For a schema-incompatible rollback, stop the candidate. Restore the matched backup to a separate database and launch the old image against that revision after verification. Preserve the failed rollout database for review and account for writes made after the backup. Migration 0019 is forward-only because new deliveries and user records may already depend on its schema and Instagram row.
 
 Telegram album acknowledgements are committed for the entire batch. When the remote result is unknown after an attempted send, delivery records `telegram_send_ambiguous` for operator reconciliation. Check the destination before any manual resend. The database enforces one poller per bot token for instances sharing that PostgreSQL database.

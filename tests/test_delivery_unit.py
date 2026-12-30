@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import traceback
+
 import httpx
 import pytest
 from pydantic import SecretStr
@@ -8,7 +10,7 @@ from mybots.db.models.delivery import DeliveryItemRow, DeliveryRow
 from mybots.telegram.client import TelegramBotApiClient
 from mybots.telegram.commands import parse_command
 from mybots.telegram.delivery import TelegramDeliveryAsset, TelegramDeliveryPlanner
-from mybots.telegram.errors import TelegramApiError
+from mybots.telegram.errors import TelegramApiError, TelegramTransportError
 from mybots.telegram.gateway import TelegramGateway
 from mybots.telegram.models import parse_update
 
@@ -93,3 +95,18 @@ async def test_gateway_constructs_configurable_request_and_maps_429() -> None:
     assert seen[0].url.host == "telegram.local"
     assert "secret-token" not in str(caught.value)
     await http.aclose()
+
+
+@pytest.mark.asyncio
+async def test_download_transport_traceback_omits_request_url() -> None:
+    def fail(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError(str(request.url), request=request)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(fail)) as http:
+        client = TelegramBotApiClient(
+            base_url="http://telegram.local", token=SecretStr("synthetic-marker"), client=http
+        )
+        with pytest.raises(TelegramTransportError, match="ConnectError") as caught:
+            await anext(client.download_file("photos/p.jpg"))
+        assert not caught.value.outcome_unknown
+        assert "synthetic-marker" not in "".join(traceback.format_exception(caught.value))

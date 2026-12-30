@@ -1,0 +1,34 @@
+services:
+  telegram-bot-api:
+    image: aiogram/telegram-bot-api:10.4@sha256:67fc1c033fab0ed8266cb76bbeadbafe1924c25b6515f7ca4e6d398ece8e9372
+    restart: unless-stopped
+    stop_grace_period: 60s
+    environment:
+      TELEGRAM_API_ID: ${TELEGRAM_API_ID:?Set TELEGRAM_API_ID in .env}
+      TELEGRAM_API_HASH: ${TELEGRAM_API_HASH:?Set TELEGRAM_API_HASH in .env}
+      TELEGRAM_LOCAL: "1"
+      TELEGRAM_VERBOSITY: "0"
+    volumes:
+      - telegram_bot_api_data:/var/lib/telegram-bot-api
+    healthcheck:
+      test: ["CMD", "nc", "-z", "-w", "3", "127.0.0.1", "8081"]
+      interval: 15s
+      timeout: 5s
+      retries: 4
+      start_period: 10s
+
+  mybots-app:
+    # getFile in local mode returns an absolute path. Allow read-only access
+    # to files created by the pinned Bot API image's group.
+    group_add: ["101"]
+    volumes:
+      - telegram_bot_api_data:/var/lib/telegram-bot-api:ro
+    environment:
+      TELEGRAM_BOT_API_BASE_URL: http://telegram-bot-api:8081
+      TELEGRAM_BOT_API_LOCAL_MODE: "true"
+    depends_on:
+      telegram-bot-api:
+        condition: service_healthy
+
+volumes:
+  telegram_bot_api_data:

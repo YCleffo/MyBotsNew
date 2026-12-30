@@ -58,7 +58,11 @@ def validate_telegram_webapp_init_data(
     # 1. Parse query string preserving raw parameters
     try:
         parsed_pairs = urllib.parse.parse_qsl(
-            raw_init_data, keep_blank_values=True, strict_parsing=True
+            raw_init_data,
+            keep_blank_values=True,
+            strict_parsing=True,
+            max_num_fields=32,
+            errors="strict",
         )
     except Exception as exc:
         raise InvalidInitDataError(f"Malformed query string: {exc}") from exc
@@ -68,9 +72,14 @@ def validate_telegram_webapp_init_data(
 
     param_dict: dict[str, str] = dict(parsed_pairs)
 
+    if len(param_dict) != len(parsed_pairs) or any(
+        not k.isidentifier() or not k.isascii() or "\n" in v or "\r" in v for k, v in parsed_pairs
+    ):
+        raise InvalidInitDataError("Malformed or duplicated initData fields.")
+
     # 2. Extract and remove hash
     received_hash = param_dict.get("hash")
-    if not received_hash:
+    if not received_hash or not received_hash.isascii() or len(received_hash) != 64:
         raise InvalidInitDataError("Missing 'hash' parameter in initData.")
 
     # 3. Build data_check_string from sorted pairs (excluding 'hash')
@@ -108,6 +117,8 @@ def validate_telegram_webapp_init_data(
     except ValueError as exc:
         raise InvalidInitDataError(f"Invalid integer auth_date: {auth_date_raw!r}") from exc
 
+    if not 0 < auth_timestamp < 253402300800:
+        raise InvalidInitDataError("Invalid Telegram timestamp.")
     auth_dt = datetime.fromtimestamp(auth_timestamp, tz=UTC)
     now = datetime.now(tz=UTC)
     age_seconds = (now - auth_dt).total_seconds()
@@ -144,6 +155,8 @@ def validate_telegram_webapp_init_data(
     except (ValueError, TypeError) as exc:
         raise InvalidInitDataError(f"Invalid user ID in initData: {raw_id!r}") from exc
 
+    if not 0 < telegram_user_id < 2**52:
+        raise InvalidInitDataError("Invalid Telegram user ID.")
     webapp_user = TelegramWebAppUser(
         id=telegram_user_id,
         first_name=str(raw_dict["first_name"]),
@@ -159,8 +172,8 @@ def validate_telegram_webapp_init_data(
         photo_url=str(raw_dict["photo_url"]) if raw_dict.get("photo_url") is not None else None,
     )
 
-    # 9. Compute stable SHA-256 hash of raw initData for replay detection
-    init_data_hash = hashlib.sha256(raw_init_data.encode("utf-8")).hexdigest()
+    # 9. Compute stable SHA-256 hash of the signed fields for replay detection
+    init_data_hash = hashlib.sha256(data_check_string.encode("utf-8")).hexdigest()
 
     # Optional fields
     can_send_after_val: int | None = None

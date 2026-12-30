@@ -55,26 +55,25 @@ async def test_instagram_cooldown_and_challenge_survive_new_service(tmp_path: Pa
 
     async def private_then_challenge(cookies: Path | None) -> str:
         calls.append(cookies is not None)
-        if len(calls) < 3:
-            message = "This is a private post" if cookies is None else "challenge_required"
-            raise classify_error(
-                YtDlpExecutionError("failed", 1, message), authenticated=cookies is not None
-            )
-        assert cookies is not None
-        return "permitted"
+        message = "This is a private post" if cookies is None else "challenge_required"
+        raise classify_error(
+            YtDlpExecutionError("failed", 1, message), authenticated=cookies is not None
+        )
 
     policy = SourceAuthPolicy.ANONYMOUS_THEN_COOKIE_POOL
     service = new_service()
     try:
-        result, profile = await service.execute_access(
-            source, policy, private_then_challenge, persist_source_cooldown=True
-        )
-        assert result == "permitted" and profile is not None and calls == [False, True, True]
+        with pytest.raises(SourceAccessFailure) as challenge:
+            await service.execute_access(
+                source, policy, private_then_challenge, persist_source_cooldown=True
+            )
+        assert challenge.value.kind == SourceAccessFailureKind.CHALLENGE_REQUIRED
+        assert calls == [False, True]
         async with sessions() as session:
             states = await repository.get_health_map(session, source)
-        assert states[profile.profile_id].state == ProfileHealthState.HEALTHY
+            assert await repository.source_cooldown_remaining(session, source) > 0
         assert {state.state for state in states.values()} == {
-            ProfileHealthState.HEALTHY,
+            ProfileHealthState.UNKNOWN,
             ProfileHealthState.QUARANTINED,
         }
 
@@ -82,15 +81,19 @@ async def test_instagram_cooldown_and_challenge_survive_new_service(tmp_path: Pa
             assert cookies is None
             raise classify_error(YtDlpExecutionError("failed", 1, "HTTP Error 429"))
 
+        limited_source = source + "_rate"
         with pytest.raises(SourceAccessFailure) as first:
-            await service.execute_access(source, policy, rate_limited, persist_source_cooldown=True)
+            await service.execute_access(
+                limited_source, policy, rate_limited, persist_source_cooldown=True
+            )
         assert first.value.scope == FailureScope.SOURCE
+        assert first.value.kind == SourceAccessFailureKind.RATE_LIMITED
         with pytest.raises(SourceAccessFailure) as after_restart:
             await new_service().execute_access(
-                source, policy, private_then_challenge, persist_source_cooldown=True
+                limited_source, policy, private_then_challenge, persist_source_cooldown=True
             )
         assert 0 < (after_restart.value.cooldown_seconds or 0) <= 60
-        assert calls == [False, True, True]
+        assert calls == [False, True]
     finally:
         await engine.dispose()
 

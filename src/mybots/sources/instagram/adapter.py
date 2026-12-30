@@ -54,6 +54,7 @@ def entries(
 
 class InstagramAdapter:
     key = SOURCE_KEY
+    concurrency_key = "source:instagram"
 
     def __init__(self, extractor: InstagramExtractor, http: SafeHttpClient) -> None:
         self.extractor = extractor
@@ -77,9 +78,12 @@ class InstagramAdapter:
 
     async def _resolve_share(self, target: InstagramUrl) -> InstagramUrl:
         try:
-            async with self.http.fetch_stream(
-                target.url, validate_destination=validate_share_destination
-            ) as response:
+            async with (
+                self.extractor.http_request(),
+                self.http.fetch_stream(
+                    target.url, validate_destination=validate_share_destination
+                ) as response,
+            ):
                 if urlsplit(response.url).path.startswith("/accounts/login"):
                     raise PermanentJobError(
                         "Instagram share requires sign-in", "source_access_auth_required"
@@ -114,7 +118,7 @@ class InstagramAdapter:
         info, profile = await self.extractor.extract(
             target,
             preferred_profile_id=context.preferred_auth_profile_id,
-            allow_cookies=context.allow_instagram_auth,
+            allow_cookies=context.allow_operator_auth,
         )
         is_collection = isinstance(info.get("entries"), list) or info.get("_type") == "playlist"
         if is_collection and target.kind != "p":

@@ -9,14 +9,14 @@ from __future__ import annotations
 import re
 
 # Match potential URLs starting with http:// or https://
-_URL_PATTERN = re.compile(r"https?://[^\s<>\"'{}|\\^`]+", re.IGNORECASE)
+_URL_PATTERN = re.compile(r"https?://(?:(?![,;]https?://)[^\s<>\"'{}|\\^`])+", re.IGNORECASE)
 
 # Trailing punctuation to strip from extracted URLs
 _TRAILING_PUNCTUATION = ".,;:!?)>]}\"'`"
 _LEADING_PUNCTUATION = "(<[\"'`"
 
 
-def extract_urls(text: str, max_items: int = 10) -> list[str]:
+def extract_urls(text: str, max_items: int = 40) -> list[str]:
     """Extract ordered, deduplicated, clean HTTP/HTTPS URLs from raw text.
 
     Args:

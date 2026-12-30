@@ -49,4 +49,4 @@ When downloading remote content from external URLs:
 
 The structlog processor `redact_sensitive_data` automatically scans all log events:
 - Keys matching sensitive patterns (`bot_token`, `cookie`, `sessionid`, `csrftoken`, `auth_token`, `password`, `secret`) are masked as `[REDACTED]`.
-- All URLs are stripped of query parameters and authentication credentials (`sanitize_url`).
+- The application strips credentials, queries and fragments from HTTP URLs. It masks Telegram tokens in API paths, including file downloads, after rendering exception messages. The standard logging handlers also filter interpolated HTTP warnings and tracebacks.

@@ -6,6 +6,10 @@ The Source Access Foundation provides a resilient, secure authentication and cre
 
 ## 1. Filesystem Directory Layout
 
+In Docker, the host directory `runtime/cookies` is mounted read-only at `/run/mybots/cookies`. Instagram and YouTube have independent allowlists, `SOURCE_AUTH_INSTAGRAM_ALLOWED_USER_IDS` and `SOURCE_AUTH_YOUTUBE_ALLOWED_USER_IDS`. Each is a JSON array of internal MyBots user UUIDs. Both default to an empty list. Set an entry only for a person authorized to view the configured accounts' content. The worker checks the owning user and private chat before resolution and again before authenticated acquisition. Requests resolved anonymously never acquire a login during the download. Public search, Community posts and the public video catalog operate anonymously.
+
+Instagram uses a shared queue key and a two-second gap between starts of application-level operations, including metadata refresh and CDN transfers. Redirects and individual extractor requests inside a single operation are outside this timer. Unsupported Instagram paths cannot fall through to generic page scanning.
+
 Credentials are organized by source machine key under a generic root directory:
 
 ```text
@@ -49,7 +53,7 @@ Before a profile is registered as eligible:
 - Netscape syntax parses successfully (including `#HttpOnly_` entries).
 - Contains at least one valid, unexpired cookie entry.
 
-Corrupted or invalid files are marked invalid and skipped without degrading the remaining pool.
+The registry excludes invalid or fully expired files. Cached profiles age out when their last cookie expires, even between scans. A worker checks its isolated copy before passing it to the extractor. An unexpired cookie alone does not prove the session still works.
 
 ---
 
@@ -68,6 +72,7 @@ Attempt anonymous resolution
 Typed Access Failure
        ├───► NOT_FOUND / REMOVED ──────► Terminal error (No cookie rotation)
        ├───► NETWORK failure ──────────► Durable retry (No pool exhaustion)
+       ├───► RATE_LIMITED / CHALLENGE ─► Stop before using any account
        │
        ▼
 AUTH_REQUIRED / PRIVATE_OR_RESTRICTED
@@ -79,15 +84,15 @@ Select eligible cookie profile
        ▼
 Profile Failure
        ├───► AUTH_EXPIRED ─────────────► Mark INVALID ──► Next profile
-       ├───► RATE_LIMITED ─────────────► Set COOLDOWN ──► Next profile
-       └───► CHALLENGE_REQUIRED ───────► QUARANTINE ────► Next profile
+       ├───► RATE_LIMITED ─────────────► Cool down and stop
+       └───► CHALLENGE_REQUIRED ───────► Quarantine this profile and stop
 ```
 
 Public videos and posts will **never touch or consume cookie accounts** even if multiple valid profiles are present.
 
 Instagram uses the same cookie pool under `runtime/cookies/instagram/`. Public posts and reels start anonymously. A sign-in requirement can use an operator-configured Netscape session that is authorized to view the content. Links to individual video Stories require such a session from the start. Private-content denials and account challenges stop the request. Instagram's yt-dlp Story extractor currently returns video entries.
 
-The media jobs store the canonical Instagram link and carousel member ID. A worker refreshes the ephemeral media URLs through yt-dlp before downloading. Credentials stay with the metadata extractor and are never sent with media CDN downloads.
+The media jobs store the canonical Instagram link and carousel member ID. A worker refreshes ephemeral media URLs through yt-dlp. Sibling jobs can reuse a fresh public carousel lookup for 15 seconds in the same process. The cache holds up to eight public carousels and discards the entry on HTTP errors. Authenticated lookups stay outside this cache. The media CDN receives no operator credentials.
 
 ---
 
@@ -111,12 +116,13 @@ Operational profile health is persisted in PostgreSQL table `sources.auth_profil
 | `HEALTHY` | Successfully authenticated an operation | Top priority for selection |
 | `COOLDOWN` | Temporarily rate-limited; backoff active | Skipped until `cooldown_until` expires |
 | `QUARANTINED`| Challenge / captcha required | Long cooldown applied; skipped |
-| `INVALID` | Expired credentials or corrupt format | Excluded from selection permanently |
+| `INVALID` | Rejected credentials | Excluded until the operator replaces the file |
 
 Because health state is durable in PostgreSQL:
 - Container or process restarts will **not** reset cooldowns and will not cause immediate retry stampedes against rate-limited accounts.
 - When all profiles are in active cooldown and retry budget permits, jobs schedule a durable retry at the earliest eligible cooldown time.
-- Instagram treats an unqualified HTTP 429 as source-wide. Resolution and CDN acquisition share a bounded PostgreSQL cooldown. An account challenge during an authenticated attempt quarantines that profile. An anonymous challenge stops the request before cookie access.
+- Instagram shares a PostgreSQL cooldown across metadata, share links and media CDN requests. A 429 stops the request. The worker honors `Retry-After` in seconds or HTTP-date form up to seven days, including delays longer than the local backoff. A missing or unusable delay defaults to 60 seconds. For yt-dlp the header is available only when the extractor includes it in its error output.
+- An explicit anonymous rate limit stops the request before cookie access. A challenge ends the current attempt, quarantines the affected account if any, and pauses Instagram for `SOURCE_AUTH_MAX_COOLDOWN_SECONDS` by default. Check the account directly on the platform. The worker never switches accounts in response to a challenge or rate limit.
 - Instagram uses the cookie pool only for request owners listed in `SOURCE_AUTH_INSTAGRAM_ALLOWED_USER_IDS`. Set this to a JSON array of MyBots user UUIDs. The default empty list gives all users anonymous Instagram access. Add only users who are authorized to receive content visible to the configured accounts.
 
 ---
@@ -135,10 +141,10 @@ When selecting an eligible profile:
 
 ### Adding or Updating Cookies
 Operators can update cookie files without restarting the application:
-1. Place the new Netscape file into `runtime/cookies/{source_key}/{filename}`.
-2. Within `SOURCE_AUTH_RESCAN_SECONDS` (default 30 seconds), the engine discovers the new file.
-3. If replacing an existing file, changing its material revision triggers re-validation and resets failure counters, including after a process restart. Replace the file atomically and keep the source directory private to the operator.
+1. Renew the session through the platform and prepare a fresh Netscape export in a private staging directory on the same filesystem. Keep staging files and backups outside the watched source directory.
+2. Atomically replace `runtime/cookies/{source_key}/{filename}` using the existing filename and a fresh modification timestamp. The revision uses file size and modification time. The worker never writes to the operator's file.
+3. The next access after `SOURCE_AUTH_RESCAN_SECONDS` (default 30 seconds) discovers the new revision. Replacement clears an invalid state, including after a restart. Active cooldowns and quarantine remain in effect. Results from the previous revision cannot overwrite the replacement's health once the new revision is recorded.
 
 ### Troubleshooting
 - **All profiles cooling down**: The system raises a retryable failure with backoff until the earliest expiration.
-- **Corrupt file warnings**: Check logs for `cookie_file_invalid`. Verify that the file begins with the Netscape header and contains tab-delimited records.
+- **File ignored**: Verify the Netscape header, tab-delimited records and cookie expiration locally. Keep cookie data out of tickets and logs.

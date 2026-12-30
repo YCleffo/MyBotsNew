@@ -8,11 +8,13 @@ from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
+from unittest.mock import AsyncMock
 
 import pytest
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from mybots.config import SourceAuthSettings
+from mybots.db.models.sources import SourceAuthProfileRow
 from mybots.sources.access.material import CookieMaterialProvider, compute_profile_id
 from mybots.sources.access.models import (
     AuthProfileHealth,
@@ -42,6 +44,47 @@ HTTPONLY_NETSCAPE = (
 )
 
 
+@pytest.mark.parametrize(
+    "reason",
+    [
+        "Sign in to confirm you’re not a bot. Use cookies.",
+        "Sign in to confirm you are not a bot",
+        "Sign in to confirm you're not a bot (socket timeout)",
+        "Подтвердите, что вы не робот",
+    ],
+)
+@pytest.mark.parametrize("authenticated", [False, True])
+def test_youtube_human_check_precedes_login_hints(reason: str, authenticated: bool) -> None:
+    failure = classify_youtube_error(
+        YtDlpExecutionError("denied", 1, reason), authenticated=authenticated
+    )
+    assert isinstance(failure, SourceAccessFailure)
+    assert failure.kind == SourceAccessFailureKind.CHALLENGE_REQUIRED
+    assert not failure.retryable
+    rotate, quarantine, _ = AuthAttemptPlanner.classify_rotation_action(failure.kind, failure.scope)
+    assert not rotate and quarantine == authenticated
+
+
+def test_youtube_hour_limit_and_membership_do_not_rotate_profiles() -> None:
+    failure = classify_youtube_error(
+        YtDlpExecutionError(
+            "denied",
+            1,
+            "Your account has been rate-limited by YouTube for up to an hour. Check cookies.",
+        ),
+        authenticated=True,
+    )
+    assert isinstance(failure, SourceAccessFailure)
+    assert failure.kind == SourceAccessFailureKind.RATE_LIMITED
+    assert failure.cooldown_seconds == 3600
+    private = classify_youtube_error(
+        YtDlpExecutionError("denied", 1, "Private video. Sign in."), authenticated=True
+    )
+    assert isinstance(private, SourceAccessFailure)
+    assert private.scope == FailureScope.CONTENT
+    assert not AuthAttemptPlanner.classify_rotation_action(private.kind, private.scope)[0]
+
+
 def test_youtube_auth_failure_uses_actual_cookie_context() -> None:
     canary = "MYBOTS_TEST_SECRET_COOKIE_92F7C1"
     stderr = YtDlpExecutionError(
@@ -66,6 +109,10 @@ class DummyAsyncSession:
 
 class DummySessionFactory:
     @asynccontextmanager
+    async def begin(self) -> AsyncGenerator[DummyAsyncSession]:
+        yield DummyAsyncSession()
+
+    @asynccontextmanager
     async def __call__(self) -> AsyncGenerator[DummyAsyncSession]:
         yield DummyAsyncSession()
 
@@ -75,13 +122,27 @@ class InMemoryAuthProfileRepository(AuthProfileRepository):
 
     def __init__(self) -> None:
         self.health_records: dict[tuple[str, str], AuthProfileHealth] = {}
+        self.delays: dict[str, float] = {}
+
+    async def source_cooldown_remaining(self, session: Any, source_key: str) -> float:
+        return self.delays.get(source_key, 0.0)
+
+    async def extend_source_cooldown(self, session: Any, source_key: str, seconds: float) -> None:
+        self.delays[source_key] = max(seconds, self.delays.get(source_key, 0.0))
 
     async def get_health_map(self, session: Any, source_key: str) -> dict[str, AuthProfileHealth]:
         return {
             pid: health for (sk, pid), health in self.health_records.items() if sk == source_key
         }
 
-    async def record_success(self, session: Any, source_key: str, profile_key: str) -> None:
+    async def record_success(
+        self,
+        session: Any,
+        source_key: str,
+        profile_key: str,
+        *,
+        expected_revision: str | None = None,
+    ) -> None:
         now = datetime.now(UTC)
         self.health_records[(source_key, profile_key)] = AuthProfileHealth(
             source_key=source_key,
@@ -103,6 +164,7 @@ class InMemoryAuthProfileRepository(AuthProfileRepository):
         *,
         quarantine: bool = False,
         invalid: bool = False,
+        expected_revision: str | None = None,
     ) -> None:
         now = datetime.now(UTC)
         curr = self.health_records.get((source_key, profile_key))
@@ -242,6 +304,115 @@ async def test_cookie_discovery_and_hot_reload(tmp_path: Path) -> None:
     discovered_after_remove = await registry.get_profiles_for_source("youtube")
     assert len(discovered_after_remove) == 2
     assert "acc1" not in {p.file_path.name for p in discovered_after_remove}
+
+
+async def test_expiry_during_rescan_interval_and_operator_replacement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "instagram"
+    root.mkdir()
+    path = root / "account.txt"
+    path.write_text(VALID_NETSCAPE, encoding="ascii")
+    registry = CookieProfileRegistry(tmp_path, rescan_seconds=3600)
+    [profile] = await registry.scan_source("instagram")
+    with monkeypatch.context() as clock:
+        clock.setattr("mybots.sources.access.pool.time.time", lambda: 2147483647.0)
+        assert await registry.scan_source("instagram") == []
+        assert await registry.scan_source("instagram", force=True) == []
+        replacement = tmp_path / "replacement"
+        replacement.write_text(
+            VALID_NETSCAPE.replace("2147483647", "2147483650") + "\n", encoding="ascii"
+        )
+        replacement.replace(path)
+        [updated] = await registry.scan_source("instagram", force=True)
+        assert updated.profile_id == profile.profile_id
+        assert updated.material_revision != profile.material_revision
+
+    # Before a rescan an invalid replacement must never be sent to the extractor.
+    path.write_text("invalid", encoding="ascii")
+    with pytest.raises(FileNotFoundError):
+        async with registry.lease_profile(AuthProfileRef("instagram", profile.profile_id)):
+            pytest.fail("The cached profile was replaced with invalid material")
+
+
+async def test_replacement_preserves_active_limits_and_ignores_old_results() -> None:
+    repo = AuthProfileRepository()
+    row = SourceAuthProfileRow(
+        source_key="instagram",
+        profile_key="fixture",
+        state="invalid",
+        material_revision="old",
+        consecutive_failures=1,
+    )
+    session = AsyncMock(spec=AsyncSession)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(repo, "get_or_create", AsyncMock(return_value=row))
+        await repo.reset_modified_profile(session, "instagram", "fixture", "new")
+        assert row.state == ProfileHealthState.UNKNOWN.value
+        await repo.record_failure(
+            session,
+            "instagram",
+            "fixture",
+            SourceAccessFailureKind.AUTH_EXPIRED,
+            0,
+            invalid=True,
+            expected_revision="old",
+        )
+        assert row.state == ProfileHealthState.UNKNOWN.value and row.consecutive_failures == 0
+        await repo.record_failure(
+            session,
+            "instagram",
+            "fixture",
+            SourceAccessFailureKind.CHALLENGE_REQUIRED,
+            600,
+            quarantine=True,
+            expected_revision="new",
+        )
+        await repo.reset_modified_profile(session, "instagram", "fixture", "later")
+        await repo.record_success(session, "instagram", "fixture", expected_revision="new")
+        assert row.state == ProfileHealthState.QUARANTINED.value
+        assert row.cooldown_until is not None and row.cooldown_until > datetime.now(UTC)
+        assert row.material_revision == "later"
+
+
+@pytest.mark.parametrize(
+    "kind", [SourceAccessFailureKind.RATE_LIMITED, SourceAccessFailureKind.CHALLENGE_REQUIRED]
+)
+async def test_instagram_source_limit_blocks_further_operations(
+    tmp_path: Path, kind: SourceAccessFailureKind
+) -> None:
+    root = tmp_path / "instagram"
+    root.mkdir()
+    for name in ("a", "b"):
+        (root / name).write_text(VALID_NETSCAPE, encoding="ascii")
+    registry = CookieProfileRegistry(tmp_path)
+    repo = InMemoryAuthProfileRepository()
+    sessions = cast(async_sessionmaker[AsyncSession], DummySessionFactory())
+    policy = SourceAuthPolicy.ANONYMOUS_THEN_COOKIE_POOL
+    calls: list[bool] = []
+
+    async def operation(path: Path | None) -> str:
+        calls.append(path is not None)
+        if path is None:
+            raise SourceAccessFailure(SourceAccessFailureKind.AUTH_REQUIRED, "login required")
+        raise SourceAccessFailure(
+            kind,
+            "stop",
+            cooldown_seconds=7200.0,
+            scope=FailureScope.PROFILE
+            if kind == SourceAccessFailureKind.CHALLENGE_REQUIRED
+            else FailureScope.SOURCE,
+        )
+
+    for expected in (kind, SourceAccessFailureKind.RATE_LIMITED):
+        service = SourceAccessService(registry, repo, AuthAttemptPlanner(), sessions)
+        with pytest.raises(SourceAccessFailure) as raised:
+            await service.execute_access(
+                "instagram", policy, operation, persist_source_cooldown=True
+            )
+        assert raised.value.kind == expected
+        assert raised.value.cooldown_seconds == 7200.0
+    assert calls == [False, True]
 
 
 # =====================================================================
@@ -457,7 +628,17 @@ async def test_profile_rotation_expired_then_succeeds(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_profile_rate_limit_and_challenge_quarantine(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("kind", "expected"),
+    [
+        (SourceAccessFailureKind.CHALLENGE_REQUIRED, ProfileHealthState.QUARANTINED),
+        (SourceAccessFailureKind.RATE_LIMITED, ProfileHealthState.COOLDOWN),
+        (SourceAccessFailureKind.TEMPORARY_BLOCK, ProfileHealthState.COOLDOWN),
+    ],
+)
+async def test_profile_limit_stops_before_another_account(
+    tmp_path: Path, kind: SourceAccessFailureKind, expected: ProfileHealthState
+) -> None:
     provider = CookieMaterialProvider(tmp_path)
     yt_dir = tmp_path / "youtube"
     yt_dir.mkdir()
@@ -482,24 +663,17 @@ async def test_profile_rate_limit_and_challenge_quarantine(tmp_path: Path) -> No
                 source_key="youtube",
             )
         cookie_call_count += 1
-        if cookie_call_count == 1:
-            # First profile gets a captcha/challenge
-            raise SourceAccessFailure(
-                kind=SourceAccessFailureKind.CHALLENGE_REQUIRED,
-                message="Solve captcha to continue",
-                source_key="youtube",
-            )
-        return "success"
+        raise SourceAccessFailure(kind=kind, message="Stop", source_key="youtube")
 
-    result, auth_ref = await service.execute_access(
-        source_key="youtube",
-        policy=SourceAuthPolicy.ANONYMOUS_THEN_COOKIE_POOL,
-        operation=mock_operation,
-    )
-
-    assert result == "success"
-    assert cookie_call_count == 2
-    assert auth_ref is not None
+    with pytest.raises(SourceAccessFailure) as caught:
+        await service.execute_access(
+            source_key="youtube",
+            policy=SourceAuthPolicy.ANONYMOUS_THEN_COOKIE_POOL,
+            operation=mock_operation,
+        )
+    assert caught.value.kind == kind
+    assert cookie_call_count == 1
+    assert [row.state for row in repo.health_records.values()] == [expected]
 
 
 @pytest.mark.asyncio

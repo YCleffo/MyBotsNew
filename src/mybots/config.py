@@ -45,9 +45,12 @@ class PostgresSettings(_Settings):
 
 
 class TelegramSettings(_Settings):
-    model_config = SettingsConfigDict(env_prefix="TELEGRAM_", env_file=".env", extra="ignore")
+    model_config = SettingsConfigDict(
+        env_prefix="TELEGRAM_", env_file=".env", env_ignore_empty=True, extra="ignore"
+    )
 
     bot_token: SecretStr | None = None
+    owner_id: int | None = Field(default=None, gt=0, lt=2**52)
     bot_api_base_url: str = "http://host.docker.internal:8081"
     bot_api_local_mode: bool = True
     poll_timeout_seconds: int = Field(default=50, ge=1, le=600)
@@ -114,7 +117,7 @@ class JobsSettings(_Settings):
 class DownloadsSettings(_Settings):
     model_config = SettingsConfigDict(env_prefix="DOWNLOADS_", env_file=".env", extra="ignore")
 
-    max_items_per_request: int = Field(default=10, ge=1, le=100)
+    max_items_per_request: int = Field(default=40, ge=1, le=100)
     max_raw_input_length: int = Field(default=4096, ge=1, le=65536)
     max_url_length: int = Field(default=2048, ge=1, le=8192)
     generic_web_max_resolved_items: int = Field(default=50, ge=1, le=1000)
@@ -142,9 +145,17 @@ class YoutubeSettings(_Settings):
 
 
 class WebAppSettings(_Settings):
-    model_config = SettingsConfigDict(env_prefix="WEBAPP_", env_file=".env", extra="ignore")
+    model_config = SettingsConfigDict(
+        env_prefix="WEBAPP_", env_file=".env", env_ignore_empty=True, extra="ignore"
+    )
 
     enabled: bool = False
+    quick_tunnel: bool = False
+    link_secret: SecretStr | None = None
+    port: int = Field(default=8088, ge=1024, le=65535)
+    upload_max_bytes: int = Field(default=1_900_000_000, ge=1_048_576, le=2_000_000_000)
+    user_quota_bytes: int = Field(default=20_000_000_000, ge=1_048_576)
+    max_open_requests: int = Field(default=10, ge=1, le=100)
     public_url: str | None = None
     public_origin: str | None = None
     init_data_max_age_seconds: int = Field(default=86400, gt=0)
@@ -157,6 +168,8 @@ class WebAppSettings(_Settings):
 
     @model_validator(mode="after")
     def validate_urls_and_origins(self) -> WebAppSettings:
+        if self.quick_tunnel and (self.public_origin or self.public_url):
+            raise ValueError("Choose a fixed HTTPS address or a managed tunnel")
         if self.public_url:
             parts = urlsplit(self.public_url)
             if parts.scheme not in ("http", "https"):
@@ -195,6 +208,7 @@ class SourceAuthSettings(_Settings):
 
     cookie_root: Path = Path("runtime/cookies")
     instagram_allowed_user_ids: frozenset[UUID] = frozenset()
+    youtube_allowed_user_ids: frozenset[UUID] = frozenset()
     rescan_seconds: int = Field(default=30, ge=1, le=3600)
     max_profiles_per_source: int = Field(default=50, ge=1, le=500)
     max_cookie_file_bytes: int = Field(default=256 * 1024, ge=128, le=10 * 1024 * 1024)
@@ -235,7 +249,7 @@ class AppSettings:
                 raise ValueError(
                     "Default development PostgreSQL password cannot be used in production."
                 )
-            if self.webapp.enabled:
+            if self.webapp.enabled and not self.webapp.quick_tunnel:
                 if not self.webapp.public_url or not self.webapp.public_url.startswith("https://"):
                     raise ValueError(
                         "WEBAPP_PUBLIC_URL must be an HTTPS URL in production when WebApp is enabled."

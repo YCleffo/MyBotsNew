@@ -1,0 +1,18 @@
+FAILURE_MESSAGES = {
+    "source_access_auth_required": "Для этой публикации нужен вход в аккаунт источника.",
+    "source_access_auth_expired": "Сессия источника истекла. Нужен повторный вход.",
+    "source_access_private_or_restricted": "Публикация закрыта или доступ к ней ограничен.",
+    "source_access_not_found": "Публикация удалена, устарела или недоступна.",
+    "source_access_rate_limited": "Источник ограничил число запросов. Попробуйте позже.",
+    "source_access_temporary_block": "Источник поставил загрузки на паузу. Время можно проверить в /sources.",
+    "asset_size_limit_exceeded": "Файл превышает лимит загрузки.",
+    "youtube_asset_too_large": "Эта запись YouTube превышает лимит загрузки.",
+    "youtube_playlist_limit": "В подборке слишком много файлов. Пришлите ссылку на отдельный ролик.",
+    "active_live_not_supported": "Пришлите ссылку после публикации записи эфира.",
+    "source_access_challenge_required": "Источник требует проверки аккаунта.",
+    "source_access_network": "Источник временно недоступен. Попробуйте позже.",
+    "source_audio_unavailable": "В публикации нет доступной аудиодорожки.",
+    "youtube_active_live_not_supported": "Эфир ещё идёт. Пришлите ссылку после публикации записи.",
+    "video_missing": "Не нашёл видео для кружочка. Попробуйте другую ссылку или пришлите файл.",
+    "no_matching_media": "В публикации нет медиа выбранного типа. Попробуйте /all.",
+}

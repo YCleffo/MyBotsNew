@@ -184,13 +184,9 @@ class AuthAttemptPlanner:
         if kind in (SourceAccessFailureKind.AUTH_EXPIRED, SourceAccessFailureKind.AUTH_INVALID):
             return True, False, True
 
-        # Bot check challenge
+        # Quarantine the affected account and stop the request.
         if kind == SourceAccessFailureKind.CHALLENGE_REQUIRED:
-            return True, True, False
-
-        # Profile-level rate limit or temporary block
-        if kind in (SourceAccessFailureKind.RATE_LIMITED, SourceAccessFailureKind.TEMPORARY_BLOCK):
-            return True, False, False
+            return False, True, False
 
         # Anonymous hit an auth barrier
         if kind in (

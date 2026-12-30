@@ -38,6 +38,8 @@ cookies*.txt
 Thumbs.db
 
 # Build
+node_modules/
+*.tsbuildinfo
 build/
 dist/
 

@@ -9,6 +9,7 @@ from typing import Protocol
 
 from mybots.core.types import JSONObject
 from mybots.sources.access.models import AuthProfileRef
+from mybots.sources.instagram.urls import validate_unscoped_destination
 from mybots.storage.http import SafeHttpClient, StreamResponse
 
 
@@ -69,4 +70,8 @@ class SafeHttpFetchBackend:
         self.client = client
 
     def stream(self, spec: FetchSpec) -> AbstractAsyncContextManager[StreamResponse]:
-        return self.client.fetch_stream(spec.locator, max_bytes=spec.max_bytes)
+        return self.client.fetch_stream(
+            spec.locator,
+            max_bytes=spec.max_bytes,
+            validate_destination=validate_unscoped_destination,
+        )

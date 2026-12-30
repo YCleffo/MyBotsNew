@@ -2,27 +2,35 @@
 
 from __future__ import annotations
 
+import html
+import re
 from datetime import UTC, datetime
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import structlog
 from sqlalchemy import String, cast, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from mybots.core.models import ChatType, TelegramIdentityInput
+from mybots.access.provisioning import UserProvisioningService
+from mybots.config import load_settings
+from mybots.core.errors import InputSizeLimitError, SourceNotSupportedError, UrlExtractionError
+from mybots.core.models import ChatType, TelegramIdentityInput, UserStatus
 from mybots.core.text import normalize_text
 from mybots.db.models.downloads import DownloadRequestItemRow, DownloadRequestRow
 from mybots.db.models.media import MediaAssetRow, MediaCollectionRow, MediaItemRow, MediaOriginRow
 from mybots.db.models.telegram import TelegramActionTokenRow, TelegramUpdateRow
+from mybots.db.repositories.access import AccessRepositoryImpl
 from mybots.db.repositories.delivery import DeliveryRepositoryImpl
 from mybots.db.repositories.users import UserRepository
 from mybots.delivery.service import DeliveryService
-from mybots.downloads.models import DownloadAction, DownloadRequestCreateInput
+from mybots.downloads.models import DownloadAction
 from mybots.downloads.service import DownloadRequestService
 from mybots.downloads.url_extractor import extract_urls
-from mybots.jobs.models import JobResourceClass
 from mybots.jobs.service import JobService
-from mybots.telegram.commands import parse_command
+from mybots.media.video_note import VideoNoteError
+from mybots.telegram.channels import CHANNEL_COMMANDS, channel_command
+from mybots.telegram.commands import HELP, parse_command, tagged_action
+from mybots.telegram.gallery import gallery_command
 from mybots.telegram.gateway import TelegramGateway
 from mybots.telegram.models import (
     TelegramCallbackQuery,
@@ -30,7 +38,21 @@ from mybots.telegram.models import (
     TelegramUpdate,
     parse_update,
 )
+from mybots.telegram.notes import attached_video, clip_options
 from mybots.telegram.repository import TelegramUpdateRepository
+from mybots.telegram.workspace_commands import (
+    ADMIN_COMMANDS,
+    PAGES,
+    handle_admin,
+    markup,
+    private_only,
+)
+from mybots.workspace import identity
+from mybots.workspace.access import Actor, actor_for, preferences
+from mybots.workspace.contracts import Problem, Submit
+from mybots.workspace.imports import queue_import
+from mybots.workspace.requests import Operations, Target, history, search_url, send_audio
+from mybots.workspace.runtime import Workspace
 
 log = structlog.get_logger(__name__)
 
@@ -44,6 +66,7 @@ class TelegramUpdateRouter:
         download_service: DownloadRequestService,
         job_service: JobService,
         bot_key: str = "default",
+        workspace: Workspace | None = None,
         updates: TelegramUpdateRepository | None = None,
         users: UserRepository | None = None,
         delivery_service: DeliveryService | None = None,
@@ -54,8 +77,19 @@ class TelegramUpdateRouter:
         self._jobs = job_service
         self._bot_key = bot_key
         self._updates = updates or TelegramUpdateRepository()
-        self._users = users or UserRepository()
+        self._users = users or (workspace.ops.users if workspace else UserRepository())
+        self._provision = UserProvisioningService(self._users, AccessRepositoryImpl())
+        self._ws = workspace
         self._delivery = delivery_service or DeliveryService(DeliveryRepositoryImpl())
+
+        self._ops = (
+            workspace.ops
+            if workspace
+            else Operations(
+                load_settings(), self._downloads, self._jobs, self._delivery, self._users
+            )
+        )
+        self._owner = self._ops.settings.telegram.owner_id
 
     async def initial_offset(self) -> int | None:
         async with self._session_factory() as session:
@@ -88,7 +122,19 @@ class TelegramUpdateRouter:
                         await self._updates.mark_processed(session, update.update_id)
                         return
                     user, chat = await self._resolve_identity(session, message)
-                    response = await self._dispatch(session, update, message, user.id, chat.id)
+                    if user.status != UserStatus.ACTIVE:
+                        await self._updates.mark_processed(session, update.update_id)
+                        return
+                    try:
+                        response = await self._dispatch(session, update, message, user.id, chat.id)
+                    except (VideoNoteError, Problem) as exc:
+                        response = html.escape(str(exc))
+                    except (
+                        SourceNotSupportedError,
+                        UrlExtractionError,
+                        InputSizeLimitError,
+                    ):
+                        response = "Не удалось разобрать ссылку. Отправьте один полный адрес http или https. Список сайтов — /sources."
                     if response is not None:
                         await self._delivery.enqueue_telegram_text(
                             session,
@@ -100,6 +146,7 @@ class TelegramUpdateRouter:
                             reply_to_message_id=message.message_id,
                             message_thread_id=message.message_thread_id,
                             text=response,
+                            reply_markup=markup(message, self._ws),
                         )
                     await self._updates.mark_processed(session, update.update_id)
 
@@ -151,6 +198,12 @@ class TelegramUpdateRouter:
                 ).scalar_one_or_none()
                 if tok is None:
                     return None, None, None, None, 0, None
+                if tok.user_id:
+                    try:
+                        actor = await actor_for(s, tok.user_id, self._owner)
+                        actor.check()
+                    except Problem:
+                        return None, None, None, None, 0, None
                 desc = None
                 if tok.action_kind == "description" and tok.media_item_id is not None:
                     if tok.request_id is not None:
@@ -247,42 +300,71 @@ class TelegramUpdateRouter:
                     chat_id, chunk, reply_to_message_id=msg_id, parse_mode=None
                 )
 
-        elif action_token.action_kind == "audio":
-            dedupe_key = f"audio:{media_item_id}:standard"
+        elif action_token.action_kind == "video_note" and token_owner_id and action_token.asset_id:
+
+            async def enqueue_note(s: AsyncSession) -> None:
+                owner = await self._users.get_by_id(s, token_owner_id)
+                if owner is None or owner.status != UserStatus.ACTIVE:
+                    return
+                await self._delivery.enqueue_note(
+                    s,
+                    self._jobs,
+                    user_id=token_owner_id,
+                    chat_id=None,
+                    telegram_chat_id=chat_id,
+                    reply_to_message_id=msg_id,
+                    message_thread_id=callback_query.message.message_thread_id
+                    if callback_query.message
+                    else None,
+                    key=f"note:callback:{callback_query.id}",
+                    source={
+                        "asset_id": str(action_token.asset_id),
+                        "original_id": str(action_token.delivery_id),
+                    },
+                )
+
+            if session is not None:
+                await enqueue_note(session)
+            else:
+                async with self._session_factory.begin() as s:
+                    await enqueue_note(s)
+        elif action_token.action_kind == "cover" and token_owner_id and media_item_id:
+
+            async def cover(db: AsyncSession) -> None:
+                url = await db.scalar(
+                    select(MediaItemRow.canonical_url).where(MediaItemRow.id == media_item_id)
+                )
+                if url and url.startswith(("https://", "http://")):
+                    actor = await actor_for(db, token_owner_id, self._owner)
+                    await self._ops.submit(
+                        db,
+                        actor,
+                        Submit(text=url, key=uuid4(), action=DownloadAction.IMAGE),
+                        unmirrored=True,
+                    )
+
+            try:
+                if session is not None:
+                    await cover(session)
+                else:
+                    async with self._session_factory.begin() as db:
+                        await cover(db)
+            except (Problem, SourceNotSupportedError, UrlExtractionError):
+                await self._gateway.send_message(
+                    chat_id, "Обложка сейчас недоступна.", reply_to_message_id=msg_id
+                )
+        elif action_token.action_kind == "audio" and token_owner_id and media_item_id:
 
             async def _enqueue_job(s: AsyncSession) -> None:
-                dependencies: list[UUID] = []
-                if audio_asset_id is None:
-                    derivation, _ = await self._jobs.enqueue(
-                        s,
-                        "audio_derivation",
-                        JobResourceClass.CPU,
-                        f"derive:{callback_query.id}",
-                        {
-                            "media_item_id": str(media_item_id),
-                            "quality_profile": "standard",
-                        },
-                        dedupe_key=dedupe_key,
-                        priority=40,
-                        owner_user_id=token_owner_id,
-                        request_id=action_token.request_id,
-                    )
-                    dependencies.append(derivation.id)
-                await self._jobs.enqueue(
+                await send_audio(
                     s,
-                    "audio_send",
-                    JobResourceClass.TELEGRAM,
-                    f"audio_send:{callback_query.id}",
-                    {
-                        "media_item_id": str(media_item_id),
-                        "chat_id": chat_id,
-                        "quality_profile": "standard",
-                    },
-                    dedupe_key=f"audio_send:{media_item_id}:{chat_id}:standard",
-                    priority=20,
-                    owner_user_id=token_owner_id,
-                    request_id=action_token.request_id,
-                    depends_on_job_ids=dependencies,
+                    self._jobs,
+                    token_owner_id,
+                    chat_id,
+                    media_item_id,
+                    callback_query.id,
+                    action_token.request_id,
+                    cached=audio_asset_id is not None,
                 )
 
             if session is not None:
@@ -300,7 +382,7 @@ class TelegramUpdateRouter:
         if message.from_user is None:
             raise ValueError("Message sender is required")
         sender = message.from_user
-        user, _identity, _created = await self._users.get_or_create_from_telegram_identity(
+        user, _identity, _created = await self._provision.get_or_create_from_telegram_identity(
             session,
             TelegramIdentityInput(
                 telegram_user_id=sender.id,
@@ -328,107 +410,231 @@ class TelegramUpdateRouter:
         user_id: UUID,
         chat_id: UUID,
     ) -> str | None:
-        text = message.text
-        if not text:
-            return "Отправьте ссылку на файл или страницу."
+        text = message.text or ""
         command = parse_command(text)
-        if command is not None:
-            if command.name == "/start":
-                return "Пришлите ссылку — я скачаю доступные медиа и отправлю их сюда."
-            if command.name == "/help":
-                return "URL, /image URL, /video URL, /audio URL, /all URL, /status, /cancel"
-            if command.name == "/status":
-                return await self._status(session, user_id)
-            if command.name == "/cancel":
-                return await self._cancel(session, user_id, command.argument)
+        actor = await actor_for(session, user_id, self._owner)
+        target = Target(
+            chat_id,
+            message.chat.id,
+            update.update_id,
+            message.message_id,
+            message.message_thread_id,
+        )
+        ws = self._ws
+        if command and command.name == "/start" and command.argument.startswith("i_"):
+            private_only(message)
+            await identity.consume(session, "invite", command.argument[2:], actor.id)
+            return "Доступ открыт.\n\n" + HELP
+        actor.check()
+        if command:
+            name = command.name
+            if name in ("/start", "/help"):
+                return HELP + (
+                    "\n\n/admin — управление ботом"
+                    if actor.admin and message.chat.type == "private"
+                    else ""
+                )
+            if name == "/me":
+                private_only(message)
+                return (
+                    f"Ваш ID в MyBots — <code>{user_id}</code>.\nTelegram ID — <code>{actor.telegram_id}</code>."
+                    + ("\nВладелец бота." if actor.owner else "")
+                )
+            if name == "/sources":
+                rows = await self._ops.destinations(session)
+                lines: list[str] = []
+                for row in rows:
+                    pause = (
+                        f" · пауза до {row.paused_until:%d.%m %H:%M} UTC"
+                        if row.paused_until
+                        else ""
+                    )
+                    suffix = " · только ссылки" if row.links_only else ""
+                    lines.append(
+                        f"{html.escape(row.name)} — <code>{html.escape(row.key)}</code>{suffix}{pause}"
+                    )
+                return (
+                    "<b>Источники и ключи для /bind</b>\n"
+                    + "\n".join(lines)
+                    + "\n\nYouTube — ролики, Shorts, записи завершённых эфиров и посты. Доступность зависит от публикации и ограничений сайта."
+                )
+            if name in CHANNEL_COMMANDS:
+                return await channel_command(
+                    session, self._gateway, user_id, message, name, command.argument
+                )
+            if name in ("/gallery", "/get"):
+                private_only(message)
+                return await gallery_command(
+                    session, self._ops, actor, target, name, command.argument
+                )
+            if name in ADMIN_COMMANDS:
+                private_only(message)
+                if not ws:
+                    return "Управление недоступно."
+                return await handle_admin(session, actor, ws, command)
+            if name == "/browser":
+                private_only(message)
+                link = await identity.issue(session, actor, "browser", ws.base if ws else "")
+                await self._gateway.send_private_notice(
+                    actor.telegram_id,
+                    "Ссылка открывает ваши личные файлы. Никому её не отправляйте. Один вход за 5 минут.\n"
+                    f'<a href="{html.escape(link.url)}">Войти в MyBots</a>',
+                )
+                return None
+            if name == "/search":
+                return await self._submit(
+                    session, actor, target, search_url(command.argument), DownloadAction.AUTO
+                )
+            if name in ("/history", "/status"):
+                private_only(message)
+                return await self._history(session, actor, name == "/status")
+            if name in ("/fileon", "/fileoff", "/circleon", "/circleoff"):
+                private_only(message)
+                enabled = name.endswith("on")
+                circle = name.startswith("/circle")
+                await preferences(
+                    session,
+                    actor,
+                    actor.preferences.model_copy(
+                        update={"auto_circle" if circle else "as_file": enabled}
+                    ),
+                )
+                if circle:
+                    return "Автокружочки включены." if enabled else "Автокружочки выключены."
+                return (
+                    "Обычные ссылки теперь отправляются файлами."
+                    if enabled
+                    else "Обычные ссылки снова отправляются как медиа."
+                )
+            if command.action == DownloadAction.VIDEO_NOTE:
+                urls = extract_urls(command.argument)
+                start, duration = clip_options(command.argument, urls)
+                if urls:
+                    return await self._submit(
+                        session, actor, target, urls[0], command.action, start, duration
+                    )
+                if not attached_video(message.raw or {}):
+                    return "Ответьте на видео командой /circle или пришлите /circle со ссылкой. Пример отрезка — <code>/circle 0:15 20</code>."
+                await self._note(session, actor, target, start, duration)
+                return None
+            if name == "/cancel":
+                if message.chat.type != "private":
+                    raise Problem("Отмена доступна в личной переписке с ботом.")
+                return await self._cancel(session, actor, command.argument)
+            if name in ("/save", "/remux"):
+                private_only(message)
+                return await queue_import(
+                    session, self._jobs, actor, target, message.raw or {}, remux=name == "/remux"
+                )
             if command.action is not None:
                 if not command.argument:
-                    return f"После {command.name} укажите URL."
-                return await self._create_request(
-                    session, update, message, user_id, chat_id, command.argument, command.action
+                    return f"После {name} укажите URL."
+                return await self._submit(session, actor, target, command.argument, command.action)
+            if name in PAGES:
+                private_only(message)
+                if not ws or not ws.base:
+                    return "Приложение подключается. Повторите через минуту."
+                return (
+                    "Откройте MyBots по кнопке ниже. Для входа с компьютера используйте /browser."
                 )
             return "Неизвестная команда. Используйте /help."
+        raw = message.raw or {}
+        if message.chat.type == "private" and any(
+            raw.get(k)
+            for k in ("photo", "audio", "voice", "document", "video", "video_note", "animation")
+        ):
+            if actor.preferences.auto_circle and attached_video(raw):
+                await self._note(session, actor, target, 0, 60)
+                return None
+            if not extract_urls(text):
+                if actor.policy.audio_archive and (raw.get("audio") or raw.get("voice")):
+                    return await queue_import(session, self._jobs, actor, target, raw)
+                return "Ответьте на вложение командой /save, чтобы сохранить его в медиатеку. Для видео также доступны /circle и /remux."
         if not extract_urls(text):
-            return "Отправьте ссылку или используйте /help."
-        return await self._create_request(
-            session, update, message, user_id, chat_id, text, DownloadAction.AUTO
-        )
+            return "Отправьте ссылку или используйте /help. Для кружочка ответьте на видео командой /circle."
+        return await self._submit(session, actor, target, text, tagged_action(text))
 
-    async def _create_request(
-        self,
-        session: AsyncSession,
-        update: TelegramUpdate,
-        message: TelegramMessage,
-        user_id: UUID,
-        chat_id: UUID,
-        raw_input: str,
-        action: DownloadAction,
+    async def _note(
+        self, db: AsyncSession, actor: Actor, target: Target, start: int, duration: int
     ) -> None:
-        aggregate = await self._downloads.create_request(
-            session,
-            DownloadRequestCreateInput(
-                user_id=user_id,
-                chat_id=chat_id,
-                telegram_update_id=update.update_id,
-                telegram_message_id=message.message_id,
-                origin_kind="telegram_bot",
-                origin_request_key=f"telegram:{update.update_id}",
-                correlation_id=f"tg_{update.update_id}",
-                raw_input=raw_input,
-                requested_action=action,
-            ),
-        )
-        await self._delivery.create_telegram_intent(
-            session,
-            user_id=user_id,
-            chat_id=chat_id,
-            telegram_chat_id=message.chat.id,
-            reply_to_message_id=message.message_id,
-            message_thread_id=message.message_thread_id,
-            download_request_id=aggregate.request.id,
-        )
-        await self._jobs.enqueue(
-            session,
-            "telegram_cleanup",
-            JobResourceClass.TELEGRAM,
-            f"telegram_cleanup:{message.chat.id}:{message.message_id}",
-            {"chat_id": message.chat.id, "message_id": message.message_id},
-            priority=10,
-            max_attempts=3,
+        await self._delivery.enqueue_note(
+            db,
+            self._jobs,
+            user_id=actor.id,
+            chat_id=target.chat_id,
+            telegram_chat_id=target.telegram_id,
+            reply_to_message_id=target.message_id,
+            message_thread_id=target.thread_id,
+            key=f"note:update:{target.update_id}",
+            source={"start": start, "duration": duration, "update_id": target.update_id},
         )
 
-    async def _status(self, session: AsyncSession, user_id: UUID) -> str:
-        rows = (
-            (
-                await session.execute(
-                    select(DownloadRequestRow)
-                    .where(DownloadRequestRow.user_id == user_id)
-                    .where(DownloadRequestRow.status.in_(["queued", "running"]))
-                    .order_by(DownloadRequestRow.created_at.desc())
-                    .limit(5)
-                )
+    async def _submit(
+        self,
+        db: AsyncSession,
+        actor: Actor,
+        target: Target,
+        value: str,
+        action: DownloadAction | None,
+        start: int = 0,
+        duration: int = 60,
+    ) -> str | None:
+        if len(value) > 4096:
+            raise Problem("Разделите сообщение на части до 4096 символов.")
+        item = Submit(text=value, action=action, key=uuid4(), start=start, duration=duration)
+        result = await self._ops.submit(db, actor, item, target)
+        return (
+            "Загрузка отложена. Она запустится автоматически после обслуживания."
+            if result.deferred
+            else None
+        )
+
+    async def _history(self, db: AsyncSession, actor: Actor, active: bool) -> str:
+        queue = await history(db, actor, limit=10, active=active)
+        if not queue.items:
+            return (
+                "Активных загрузок нет."
+                if active
+                else "Загрузок пока нет. Отправьте первую ссылку."
             )
-            .scalars()
-            .all()
-        )
-        if not rows:
-            return "Активных загрузок нет."
-        return "Активные загрузки: " + ", ".join(
-            f"{str(row.id)[:8]} ({row.status})" for row in rows
-        )
+        labels = {
+            "queued": "в очереди",
+            "running": "обработка",
+            "completed": "готово",
+            "failed": "ошибка",
+            "cancelled": "отменено",
+            "partially_completed": "частично",
+            "received": "принято",
+        }
+        lines = ["<b>Активные загрузки</b>" if active else "<b>Последние загрузки · UTC</b>"]
+        for item in queue.items:
+            key = str(item.id)[-8:]
+            status = "отложено" if item.deferred else labels[item.status.value]
+            suffix = f"/cancel_{key}" if active else f"<code>{key}</code>"
+            lines.append(
+                f"{item.queued_at:%d.%m %H:%M} · {html.escape(item.source)} · {status} · {suffix}"
+            )
+        return "\n".join(lines)
 
-    async def _cancel(self, session: AsyncSession, user_id: UUID, argument: str) -> str:
-        query = (
-            select(DownloadRequestRow)
-            .where(DownloadRequestRow.user_id == user_id)
-            .where(DownloadRequestRow.status.in_(["queued", "running"]))
+    async def _cancel(self, session: AsyncSession, actor: Actor, argument: str) -> str:
+        if argument and not re.fullmatch(
+            r"[A-Fa-f0-9]{8}(?:-[A-Fa-f0-9]{4}-[A-Fa-f0-9]{4}-[A-Fa-f0-9]{4}-[A-Fa-f0-9]{12})?",
+            argument,
+        ):
+            return "Укажите номер из /queue или отправьте /cancel без номера."
+        query = select(DownloadRequestRow.id).where(
+            DownloadRequestRow.user_id == actor.id,
+            DownloadRequestRow.status.in_(["queued", "running", "received"]),
         )
         if argument:
-            query = query.where(cast(DownloadRequestRow.id, String).like(f"{argument}%"))
-        row = (
-            await session.execute(query.order_by(DownloadRequestRow.created_at.desc()).limit(1))
-        ).scalar_one_or_none()
-        if row is None:
+            query = query.where(cast(DownloadRequestRow.id, String).endswith(argument.lower()))
+        ids = (
+            await session.scalars(
+                query.order_by(DownloadRequestRow.created_at.desc()).limit(2 if argument else 1)
+            )
+        ).all()
+        if not ids:
             return "Нет активной загрузки для отмены."
-        await self._downloads.cancel_request(session, row.id)
-        return "Загрузка отменена."
+        if len(ids) != 1:
+            return "Номер совпал у нескольких загрузок. Отмену не выполнял."
+        return (await self._ops.cancel(session, actor, ids[0])).message

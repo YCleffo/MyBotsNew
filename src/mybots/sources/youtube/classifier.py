@@ -45,9 +45,70 @@ def classify_youtube_error(
         return PermanentJobError("yt-dlp output exceeded its limit", "youtube_output_limit")
 
     if isinstance(exc, YtDlpExecutionError):
-        message = exc.stderr.lower()
+        message = " ".join(exc.stderr.casefold().replace("’", "'").split())
 
-        # 1. Network / Transport errors
+        # A verification prompt takes precedence over the accompanying login hint.
+        if any(
+            term in message
+            for term in (
+                "captcha",
+                "not a bot",
+                "not a robot",
+                "challenge",
+                "verify you are human",
+                "verify you're human",
+                "unusual traffic",
+                "что вы не робот",
+            )
+        ):
+            return SourceAccessFailure(
+                SourceAccessFailureKind.CHALLENGE_REQUIRED,
+                "YouTube presented a bot verification challenge",
+                scope=FailureScope.PROFILE
+                if auth_context or authenticated
+                else FailureScope.SOURCE,
+                retryable=False,
+                source_key="youtube",
+                profile_id=auth_context.profile_id if auth_context else None,
+            )
+
+        # Rate limits take precedence over network or cookie advice.
+        if any(
+            term in message
+            for term in (
+                "http error 429",
+                "http 429",
+                "too many requests",
+                "rate-limited by youtube",
+                "rate limited by youtube",
+            )
+        ):
+            return SourceAccessFailure(
+                SourceAccessFailureKind.RATE_LIMITED,
+                "YouTube rate limit reached",
+                cooldown_seconds=3600 if "up to an hour" in message else None,
+                scope=FailureScope.PROFILE
+                if auth_context or authenticated
+                else FailureScope.SOURCE,
+                retryable=True,
+                source_key="youtube",
+                profile_id=auth_context.profile_id if auth_context else None,
+            )
+
+        # Temporary blocks
+        if any(term in message for term in ("temporarily blocked", "block your ip")):
+            return SourceAccessFailure(
+                SourceAccessFailureKind.TEMPORARY_BLOCK,
+                "YouTube temporarily blocked access",
+                scope=FailureScope.PROFILE
+                if auth_context or authenticated
+                else FailureScope.SOURCE,
+                retryable=True,
+                source_key="youtube",
+                profile_id=auth_context.profile_id if auth_context else None,
+            )
+
+        # Network / Transport errors
         if any(
             term in message
             for term in (
@@ -70,11 +131,11 @@ def classify_youtube_error(
                 profile_id=auth_context.profile_id if auth_context else None,
             )
 
-        # 2. Token requirements
+        # Token requirements
         if any(term in message for term in ("po token", "po-token", "pot required")):
             return PermanentJobError("YouTube format requires a token", "youtube_token_required")
 
-        # 3. Geo restriction (MUST be checked before generic "unavailable"!)
+        # Geo restriction (MUST be checked before generic "unavailable"!)
         if any(
             term in message
             for term in (
@@ -93,7 +154,7 @@ def classify_youtube_error(
                 profile_id=auth_context.profile_id if auth_context else None,
             )
 
-        # 4. Removed by uploader (MUST be checked before generic "unavailable"!)
+        # Removed by uploader (MUST be checked before generic "unavailable"!)
         if any(
             term in message
             for term in (
@@ -111,49 +172,18 @@ def classify_youtube_error(
                 profile_id=auth_context.profile_id if auth_context else None,
             )
 
-        # 5. Captcha / Bot challenges
-        if any(
+        if (authenticated or auth_context) and any(
             term in message
-            for term in ("captcha", "confirm you're not a bot", "challenge", "verify you are human")
+            for term in ("members-only", "members only", "private video", "this video is private")
         ):
             return SourceAccessFailure(
-                SourceAccessFailureKind.CHALLENGE_REQUIRED,
-                "YouTube presented a bot verification challenge",
-                scope=FailureScope.PROFILE
-                if auth_context or authenticated
-                else FailureScope.SOURCE,
-                retryable=True,
+                SourceAccessFailureKind.PRIVATE_OR_RESTRICTED,
+                "Access to this video is restricted",
+                scope=FailureScope.CONTENT,
                 source_key="youtube",
-                profile_id=auth_context.profile_id if auth_context else None,
             )
 
-        # 6. Rate limiting (HTTP 429)
-        if any(term in message for term in ("http error 429", "too many requests")):
-            return SourceAccessFailure(
-                SourceAccessFailureKind.RATE_LIMITED,
-                "YouTube rate limit reached",
-                scope=FailureScope.PROFILE
-                if auth_context or authenticated
-                else FailureScope.SOURCE,
-                retryable=True,
-                source_key="youtube",
-                profile_id=auth_context.profile_id if auth_context else None,
-            )
-
-        # 7. Temporary blocks
-        if any(term in message for term in ("temporarily blocked", "block your ip")):
-            return SourceAccessFailure(
-                SourceAccessFailureKind.TEMPORARY_BLOCK,
-                "YouTube temporarily blocked access",
-                scope=FailureScope.PROFILE
-                if auth_context or authenticated
-                else FailureScope.SOURCE,
-                retryable=True,
-                source_key="youtube",
-                profile_id=auth_context.profile_id if auth_context else None,
-            )
-
-        # 8. Authentication / Login required
+        # Authentication / Login required
         if any(
             term in message
             for term in ("sign in", "login", "cookies", "private video", "members-only")
@@ -176,7 +206,7 @@ def classify_youtube_error(
                 source_key="youtube",
             )
 
-        # 9. Unsupported URL
+        # Unsupported URL
         if any(term in message for term in ("unsupported url", "is not a valid url")):
             return SourceAccessFailure(
                 SourceAccessFailureKind.UNSUPPORTED,
@@ -186,7 +216,7 @@ def classify_youtube_error(
                 source_key="youtube",
             )
 
-        # 10. Remote 5xx or transient errors
+        # Remote 5xx or transient errors
         if any(term in message for term in ("http error 5", "internal server error")):
             return SourceAccessFailure(
                 SourceAccessFailureKind.TEMPORARY_REMOTE,
@@ -205,7 +235,7 @@ def classify_youtube_error(
                 "YouTube media format is unavailable", "youtube_format_unavailable"
             )
 
-        # 11. Generic unavailable / Not found (after specific geo and removed checks)
+        # Generic unavailable / Not found (after specific geo and removed checks)
         if any(
             term in message for term in ("unavailable", "deleted", "not found", "does not exist")
         ):

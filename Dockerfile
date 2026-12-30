@@ -1,3 +1,11 @@
+FROM node:24-alpine@sha256:deb5d6677935319519001805859a80efb24b45a7e9e291f574809f3b938eba6f AS ui
+WORKDIR /ui
+COPY frontend/package.json frontend/package-lock.json ./
+RUN --mount=type=cache,target=/root/.npm npm ci --no-audit --no-fund --fetch-retries=5
+COPY frontend/ ./
+RUN npm run contract && npm run build
+
+FROM alpine:3.25.1@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e AS tls
 FROM public.ecr.aws/ubuntu/ubuntu:24.04@sha256:5ce7043d3beb84e91bfeecacb5fafc80602bf247a1dd6016bc0fe7d69d707eca
 
 ARG NODE_VERSION=24.21.0
@@ -10,7 +18,11 @@ ENV DEBIAN_FRONTEND=noninteractive \
     VIRTUAL_ENV=/opt/venv \
     PATH=/opt/venv/bin:$PATH
 
-RUN apt-get update \
+# Bootstrap HTTPS before Ubuntu's ca-certificates package is installed.
+RUN --mount=type=bind,from=tls,source=/etc/ssl/certs/ca-certificates.crt,target=/tmp/apt-ca.crt \
+    sed -i 's|http://|https://|g' /etc/apt/sources.list.d/ubuntu.sources \
+    && printf 'Acquire::https::CaInfo "/tmp/apt-ca.crt";\nAcquire::Retries "3";\n' > /etc/apt/apt.conf.d/90bootstrap \
+    && apt-get update --error-on=any \
     && apt-get upgrade -y --no-install-recommends \
     && apt-get install -y --no-install-recommends \
     ca-certificates \
@@ -20,7 +32,10 @@ RUN apt-get update \
     python3-venv \
     xz-utils \
     tini \
-    && case "$TARGETARCH" in \
+    && rm -f /etc/apt/apt.conf.d/90bootstrap \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN case "$TARGETARCH" in \
     amd64) node_arch=x64 ;; \
     arm64) node_arch=arm64 ;; \
     arm) node_arch=armv7l ;; \
@@ -61,6 +76,8 @@ RUN --mount=type=cache,target=/root/.cache/pip \
 RUN useradd --create-home --uid 10001 mybots \
     && mkdir -p /data/media /data/tmp \
     && chown -R mybots:mybots /app /data
+
+COPY --from=ui /ui/dist /app/web
 
 USER mybots
 

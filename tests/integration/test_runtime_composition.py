@@ -17,6 +17,7 @@ from mybots.db.models.jobs import JobRow
 from mybots.jobs.models import JobResourceClass
 from mybots.jobs.scheduler import JobScheduler
 from mybots.jobs.worker import JobWorker
+from mybots.sources.public_video import PUBLIC_VIDEO_SOURCES
 
 
 @pytest.mark.integration
@@ -47,10 +48,10 @@ async def test_runtime_registries_are_frozen_and_capability_filtered(
     runtime = await Runtime.create()
     try:
         assert runtime.source_registry.registered_keys == frozenset(
-            {"youtube", "instagram", "generic_web"}
+            {"youtube", "instagram", "generic_web", *PUBLIC_VIDEO_SOURCES}
         )
         assert runtime.fetch_backend_registry.registered_keys == frozenset(
-            {"safe_http", "yt_dlp", "instagram"}
+            {"safe_http", "yt_dlp", "instagram", "public_video"}
         )
         expected_handlers = {"download", "asset_acquisition", "audio_derivation"}
         if telegram_enabled:

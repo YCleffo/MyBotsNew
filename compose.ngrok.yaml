@@ -1,0 +1,24 @@
+services:
+  mybots-app:
+    networks: [default, miniapp]
+  mybots-ngrok:
+    image: ngrok/ngrok@sha256:4df1fd68f6dfbcea2e43febba850269c308ae5cae6bc4f64486d17e818e39bb9
+    restart: unless-stopped
+    command: ["http", "http://mybots-app:8088", "--config=/etc/ngrok.yml", "--inspect=false", "--log=stdout", "--log-format=json"]
+    volumes:
+      - type: bind
+        source: ${NGROK_CONFIG_FILE:?Set NGROK_CONFIG_FILE in .env}
+        target: /etc/ngrok.yml
+        read_only: true
+        bind:
+          create_host_path: false
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    networks: [miniapp]
+    logging:
+      options:
+        max-size: "5m"
+        max-file: "2"
+networks:
+  miniapp:

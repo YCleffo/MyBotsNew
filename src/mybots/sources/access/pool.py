@@ -20,10 +20,7 @@ from mybots.sources.access.material import (
     compute_profile_id,
 )
 from mybots.sources.access.models import AuthProfileRef
-from mybots.sources.access.parser import (
-    is_usable_netscape_cookie_file,
-    validate_netscape_cookie_file,
-)
+from mybots.sources.access.parser import cookie_expiration, is_usable_netscape_cookie_file
 
 if TYPE_CHECKING:
     from mybots.config import SourceAuthSettings
@@ -38,8 +35,16 @@ class DiscoveredProfile:
     mtime_ns: int
     size_bytes: int
     material_revision: str
-    is_valid: bool
-    is_usable: bool
+    expires_at: float | None
+
+    @property
+    def is_valid(self) -> bool:
+        return self.expires_at is not None
+
+    @property
+    def is_usable(self) -> bool:
+        # A file can expire between scans without any metadata change.
+        return self.expires_at is not None and self.expires_at > time.time()
 
 
 class ProfileLeaseBusy(RuntimeError):
@@ -158,11 +163,8 @@ class CookieProfileRegistry:
             ):
                 new_profiles[profile_id] = existing
             else:
-                is_valid = await asyncio.to_thread(
-                    validate_netscape_cookie_file, path, self.max_cookie_file_bytes
-                )
-                is_usable = is_valid and await asyncio.to_thread(
-                    is_usable_netscape_cookie_file, path, self.max_cookie_file_bytes
+                expires = await asyncio.to_thread(
+                    cookie_expiration, path, self.max_cookie_file_bytes
                 )
                 discovered = DiscoveredProfile(
                     profile_id=profile_id,
@@ -171,8 +173,7 @@ class CookieProfileRegistry:
                     mtime_ns=mtime_ns,
                     size_bytes=size_bytes,
                     material_revision=revision,
-                    is_valid=is_valid,
-                    is_usable=is_usable,
+                    expires_at=expires,
                 )
                 new_profiles[profile_id] = discovered
                 # Compare against the durable revision even on process restart.
@@ -272,6 +273,11 @@ class CookieProfileRegistry:
             async with self.material.temporary_cookie_copy(
                 file_path, max_bytes=self.max_cookie_file_bytes
             ) as temp_copy:
+                # An operator can replace a cached file before the next scheduled scan.
+                if not await asyncio.to_thread(
+                    is_usable_netscape_cookie_file, temp_copy, self.max_cookie_file_bytes
+                ):
+                    raise FileNotFoundError("Cookie profile is no longer usable")
                 try:
                     yield temp_copy
                     if lease_lost:

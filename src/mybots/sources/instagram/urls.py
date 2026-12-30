@@ -15,6 +15,20 @@ _STORY = re.compile(r"/stories/(?P<user>[A-Za-z0-9_.]{1,30})/(?P<id>[0-9]{1,30})
 _SHARE = re.compile(r"/share/(?:(?:p|reel|reels)/)?[A-Za-z0-9_-]{3,128}/?")
 
 
+def reserved_host(hostname: str) -> bool:
+    host = hostname.lower().rstrip(".")
+    return any(
+        host == root or host.endswith("." + root)
+        for root in ("instagram.com", "instagr.am", "cdninstagram.com")
+    )
+
+
+def validate_unscoped_destination(url: str) -> None:
+    """Keep unsolicited links and redirects out of the Instagram request budget."""
+    if reserved_host(urlsplit(url).hostname or ""):
+        raise UnsafeDestinationError("Use a supported Instagram post URL")
+
+
 @dataclass(frozen=True, slots=True)
 class InstagramUrl:
     kind: str

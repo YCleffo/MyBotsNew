@@ -2,17 +2,28 @@
 
 import asyncio
 import tempfile
+import time
+from collections import OrderedDict
 from collections.abc import AsyncGenerator, AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
 
 from mybots.core.errors import PermanentJobError, RetryableJobError
 from mybots.media.ffmpeg import FfmpegError, FfmpegRunner
+from mybots.sources.access.models import AuthProfileRef
 from mybots.sources.fetch import FetchSpec
 from mybots.sources.instagram.adapter import entries
-from mybots.sources.instagram.extractor import SOURCE_KEY, InstagramExtractor, choose_media
-from mybots.sources.instagram.urls import parse_url, validate_media_destination
+from mybots.sources.instagram.extractor import (
+    SOURCE_KEY,
+    InstagramExtractor,
+    MediaChoice,
+    choose_media,
+)
+from mybots.sources.instagram.urls import InstagramUrl, parse_url, validate_media_destination
 from mybots.storage.http import RemoteHttpStatusError, SafeHttpClient, StreamResponse
+
+_CAROUSEL_TTL = 15.0
+_CAROUSEL_LIMIT = 8
 
 
 class InstagramFetchBackend:
@@ -24,12 +35,60 @@ class InstagramFetchBackend:
         self.extractor = extractor
         self.http = http
         self.ffmpeg = ffmpeg
+        self._public_carousels: OrderedDict[
+            str, tuple[float, dict[tuple[str, str], MediaChoice]]
+        ] = OrderedDict()
+        self._refresh_lock = asyncio.Lock()
+
+    async def _choice(
+        self,
+        target: InstagramUrl,
+        profile: AuthProfileRef | None,
+        item_id: str,
+        kind: str,
+        is_collection: bool,
+    ) -> MediaChoice | None:
+        if not is_collection or profile is not None:
+            info, _ = await self.extractor.extract(
+                target, profile, allow_cookies=profile is not None
+            )
+            if isinstance(info.get("entries"), list) != is_collection:
+                raise PermanentJobError("Instagram media layout changed", "source_access_not_found")
+            for identifier, row in entries(info, target):
+                if identifier == item_id:
+                    return choose_media(row, "carousel" if is_collection else target.kind, kind)
+            return None
+
+        # Sibling jobs share only freshly resolved public URLs, never an operator session.
+        async with self._refresh_lock:
+            now = time.monotonic()
+            while self._public_carousels and next(iter(self._public_carousels.values()))[0] <= now:
+                self._public_carousels.popitem(last=False)
+            cached = self._public_carousels.get(target.url)
+            if cached is not None:
+                return cached[1].get((item_id, kind))
+            info, _ = await self.extractor.extract(target)
+            if not isinstance(info.get("entries"), list):
+                raise PermanentJobError("Instagram media layout changed", "source_access_not_found")
+            choices = {
+                (identifier, action): choice
+                for identifier, row in entries(info, target)
+                for action in ("image", "video", "audio")
+                if (choice := choose_media(row, "carousel", action)) is not None
+            }
+            self._public_carousels[target.url] = (time.monotonic() + _CAROUSEL_TTL, choices)
+            if len(self._public_carousels) > _CAROUSEL_LIMIT:
+                self._public_carousels.popitem(last=False)
+            return choices.get((item_id, kind))
 
     async def _copy(self, url: str, path: Path, max_bytes: int) -> int:
         received = 0
-        async with self.http.fetch_stream(
-            url, max_bytes=max_bytes, validate_destination=validate_media_destination
-        ) as response:
+        async with (
+            self.extractor.http_request(),
+            self.http.fetch_stream(
+                url, max_bytes=max_bytes, validate_destination=validate_media_destination
+            ) as response,
+        ):
             with path.open("wb") as output:
                 async for chunk in response.chunks:
                     received += len(chunk)
@@ -60,26 +119,19 @@ class InstagramFetchBackend:
             raise PermanentJobError(
                 "Invalid Instagram fetch specification", "instagram_fetch_invalid"
             )
-        info, _ = await self.extractor.extract(
-            target, spec.auth_profile, allow_cookies=spec.auth_profile is not None
-        )
-        if isinstance(info.get("entries"), list) != is_collection:
-            raise PermanentJobError("Instagram media layout changed", "source_access_not_found")
-        row = next(
-            (data for identifier, data in entries(info, target) if identifier == item_id), None
-        )
-        choice = (
-            choose_media(row, "carousel" if is_collection else target.kind, kind) if row else None
-        )
+        choice = await self._choice(target, spec.auth_profile, item_id, kind, is_collection)
         if choice is None:
             raise PermanentJobError(
                 "Instagram media is no longer available", "source_access_not_found"
             )
         try:
             if not choice.audio_url and not choice.extract_audio:
-                async with self.http.fetch_stream(
-                    choice.url, max_bytes=limit, validate_destination=validate_media_destination
-                ) as response:
+                async with (
+                    self.extractor.http_request(),
+                    self.http.fetch_stream(
+                        choice.url, max_bytes=limit, validate_destination=validate_media_destination
+                    ) as response,
+                ):
                     yield StreamResponse(
                         spec.locator,
                         response.status_code,
@@ -147,7 +199,11 @@ class InstagramFetchBackend:
                             yield chunk
 
                 yield StreamResponse(spec.locator, 200, mime, size, chunks())
+        except RetryableJobError:
+            self._public_carousels.pop(target.url, None)
+            raise
         except RemoteHttpStatusError as exc:
+            self._public_carousels.pop(target.url, None)
             if exc.status_code == 403:
                 raise RetryableJobError(
                     "Instagram media URL expired or was refused", "remote_http_retryable"
@@ -155,16 +211,5 @@ class InstagramFetchBackend:
             if exc.status_code in {404, 410}:
                 raise PermanentJobError(
                     "Instagram media is no longer available", "source_access_not_found"
-                ) from None
-            if exc.status_code == 429:
-                retry_after = (
-                    await self.extractor.access.record_source_rate_limit(self.key, 60)
-                    if self.extractor.access is not None
-                    else 60.0
-                )
-                raise RetryableJobError(
-                    "Instagram rate limit",
-                    "source_access_rate_limited",
-                    retry_after_seconds=retry_after,
                 ) from None
             raise

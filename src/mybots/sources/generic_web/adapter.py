@@ -2,13 +2,16 @@ from __future__ import annotations
 
 import json
 import mimetypes
+import re
+from collections.abc import Iterator
 from dataclasses import dataclass
 from html.parser import HTMLParser
-from typing import Any, cast
+from typing import cast
 from urllib.parse import urljoin, urlsplit
 
 from mybots.downloads.models import DownloadAction
 from mybots.sources.fetch import FetchSpec
+from mybots.sources.instagram.urls import reserved_host, validate_unscoped_destination
 from mybots.sources.models import (
     DownloadContext,
     MediaVariant,
@@ -19,97 +22,245 @@ from mybots.sources.models import (
 from mybots.storage.http import SafeHttpClient
 
 _MEDIA = {"image", "video", "audio", "document"}
+_HTML = {"text/html", "application/xhtml+xml"}
+_GROUPS = {"picture": "image", "video": "video", "audio": "audio"}
+_SCHEMA_TYPES = {"ImageObject": "image", "VideoObject": "video", "AudioObject": "audio"}
+# The system MIME database is different on Windows and in minimal Linux images.
+_EXTRA_EXTENSIONS = {
+    "audio": (".flac", ".m4a", ".ogg", ".oga", ".wav"),
+    "video": (".avi", ".m4v", ".mkv", ".ogv"),
+    "image": (".jxl", ".webp"),
+}
+_META = {
+    "og:image": "image",
+    "og:audio": "audio",
+    "og:video": "video",
+    "twitter:image": "image",
+    "twitter:image:src": "image",
+    "twitter:player:stream": "video",
+}
+_SRCSET_URL = re.compile(r"[^\s,]\S*")
+_DESCRIPTOR = re.compile(r"(\d{1,7}(?:\.\d{1,4})?)(w|x)")
+_RESOLUTION = re.compile(r"(\d{1,7})p?")
 
 
-def _kind(url: str, mime: str | None = None) -> str:
-    value = (mime or mimetypes.guess_type(url)[0] or "").lower()
-    if value.startswith("image/"):
-        return "image"
-    if value.startswith("video/"):
-        return "video"
-    if value.startswith("audio/"):
-        return "audio"
-    if value == "application/pdf" or value == "application/octet-stream":
-        return "document"
-    return "document"
+def _mime(value: str | None) -> str:
+    return (value or "").partition(";")[0].strip().lower()
+
+
+def _kind(url: str, mime: str | None = None) -> str | None:
+    value = _mime(mime)
+    if value in {"", "application/octet-stream", "application/ogg"}:
+        path = urlsplit(url).path.lower()
+        for kind, extensions in _EXTRA_EXTENSIONS.items():
+            if path.endswith(extensions):
+                return kind
+        value = mimetypes.guess_type(path, strict=False)[0] or ""
+    major = value.partition("/")[0]
+    if major in {"image", "video", "audio"}:
+        return major
+    return "document" if value == "application/pdf" else None
+
+
+def _url(base: str, value: object) -> str | None:
+    if not isinstance(value, str) or not (value := value.strip()) or value.startswith("#"):
+        return None
+    try:
+        parts = urlsplit(urljoin(base, value))
+        if (
+            parts.scheme in {"http", "https"}
+            and parts.hostname
+            and not reserved_host(parts.hostname)
+            and parts.username is None
+            and parts.password is None
+            and parts.port != 0
+        ):
+            return parts._replace(fragment="").geturl()
+    except ValueError:
+        pass
+    return None
+
+
+def _srcset(text: str, width: int) -> Iterator[tuple[str, float]]:
+    # A URL can contain commas (including signed queries or data URLs).
+    cursor = 0
+    while match := _SRCSET_URL.search(text, cursor):
+        raw, cursor = match.group(), match.end()
+        if raw.endswith(","):
+            yield raw.rstrip(","), width
+            continue
+        end = text.find(",", cursor)
+        descriptor = text[cursor : end if end != -1 else None].strip()
+        cursor = end + 1 if end != -1 else len(text)
+        if not descriptor:
+            yield raw, width
+        elif size := _DESCRIPTOR.fullmatch(descriptor):
+            score = float(size[1]) * (width if size[2] == "x" else 1)
+            if score > 0:
+                yield raw, score
+
+
+@dataclass(frozen=True, slots=True)
+class _Candidate:
+    url: str
+    kind: str
+    quality: float = 0
 
 
 class _Parser(HTMLParser):
-    def __init__(self, base: str) -> None:
+    def __init__(self, base: str, action: str, limit: int) -> None:
         super().__init__()
         self.base = base
-        self.candidates: list[str] = []
-        self.jsonld: list[Any] = []
-        self._script = False
-        self._buf = ""
+        self._page_url = base
+        self.action = "video" if action == DownloadAction.VIDEO_NOTE else action
+        self.limit = limit
+        self.candidates: dict[str, str] = {}
+        self._script: list[str] | None = None
+        self._group: str | None = None
+        self._best: _Candidate | None = None
+        self._linked_image = False
+
+    def _add(self, candidate: _Candidate | None) -> None:
+        if candidate is None or len(self.candidates) >= self.limit:
+            return
+        if self.action not in _MEDIA or candidate.kind == self.action:
+            self.candidates.setdefault(candidate.url, candidate.kind)
+
+    def _candidate(
+        self, raw: object, kind: str | None = None, quality: float = 0
+    ) -> _Candidate | None:
+        url = _url(self.base, raw)
+        if (
+            not url
+            or url == self._page_url
+            or urlsplit(url).path.lower().endswith((".m3u8", ".mpd", ".m3u", ".html", ".htm"))
+        ):
+            return None
+        kind = kind or _kind(url)
+        return _Candidate(url, kind, quality) if kind else None
+
+    def _end_group(self) -> None:
+        self._add(self._best)
+        self._group = self._best = None
+
+    def _element(self, tag: str, attrs: dict[str, str | None]) -> None:
+        kind = "image" if tag == "img" else _GROUPS.get(self._group or "")
+        mime = _mime(attrs.get("type"))
+        if not kind and mime:
+            kind = _kind("", mime)
+        if self._linked_image and kind == "image":
+            return
+        size = (
+            attrs.get("data-quality")
+            or attrs.get("label")
+            or attrs.get("height")
+            or attrs.get("width")
+            or ""
+        )
+        resolution = _RESOLUTION.fullmatch(size)
+        width = int(resolution[1]) if resolution else 1
+        best = None
+        for key in ("data-original", "data-src", "data-lazy-src", "src"):
+            best = self._candidate(attrs.get(key), kind, width if kind in {"audio", "video"} else 0)
+            if best:
+                break
+        for key in ("data-srcset", "srcset"):
+            for raw, score in _srcset(attrs.get(key) or "", width):
+                option = self._candidate(raw, kind or "image", score)
+                if option and (best is None or option.quality > best.quality):
+                    best = option
+        if self._group:
+            if best and (self._best is None or best.quality > self._best.quality):
+                self._best = best
+        else:
+            self._add(best)
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if len(self.candidates) >= self.limit:
+            return
         values = dict(attrs)
-        if tag == "script" and values.get("type") == "application/ld+json":
-            self._script, self._buf = True, ""
-        if tag == "meta" and (values.get("property") or "").lower() in {
-            "og:image",
-            "og:video",
-            "og:audio",
-        }:
-            self._add(values.get("content"))
-        if tag == "meta" and (values.get("name") or "").lower() in {
-            "twitter:image",
-            "twitter:player",
-        }:
-            self._add(values.get("content"))
-        if tag in {"img", "video", "audio", "source"}:
-            for key in ("src", "data-src", "data-original", "data-lazy-src"):
-                if values.get(key):
-                    self._add(values[key])
-            if values.get("srcset"):
-                for entry in (values["srcset"] or "").split(","):
-                    self._add(entry.strip().split()[0])
-        if tag == "a" and values.get("href"):
-            href = values["href"] or ""
-            if urlsplit(urljoin(self.base, href)).path.lower().endswith(".pdf"):
-                self._add(href)
+        prop = (values.get("property") or values.get("name") or "").strip().lower()
+        if self._group and self._group.startswith("og:"):
+            if tag == "meta" and prop.startswith(f"{self._group}:"):
+                if prop == f"{self._group}:secure_url":
+                    secure = self._candidate(values.get("content"), _META[self._group])
+                    if secure and secure.url.startswith("https://"):
+                        self._best = secure
+                return
+            self._end_group()
+        if tag == "base" and self.base == self._page_url:
+            self.base = _url(self.base, values.get("href")) or self.base
+        elif tag == "script" and _mime(values.get("type")) == "application/ld+json":
+            self._script = []
+        elif tag == "meta":
+            if prop.startswith("og:"):
+                prop = prop.removesuffix(":secure_url").removesuffix(":url")
+                if prop in _META:
+                    self._group = prop
+                    self._best = self._candidate(values.get("content"), _META[prop])
+            elif prop in _META or prop == "twitter:player":
+                self._add(self._candidate(values.get("content"), _META.get(prop)))
+        elif tag == "a":
+            candidate = self._candidate(values.get("href"))
+            self._linked_image = bool(candidate and candidate.kind == "image")
+            self._add(candidate)
+        elif tag in _GROUPS:
+            self._end_group()
+            self._group = tag
+            self._element(tag, values)
+            if tag == "video" and self.action == "image":
+                self._add(self._candidate(values.get("poster"), "image"))
+        elif tag in {"source", "img"}:
+            self._element(tag, values)
 
     def handle_data(self, data: str) -> None:
-        if self._script:
-            self._buf += data
+        if self._script is not None:
+            self._script.append(data)
 
     def handle_endtag(self, tag: str) -> None:
-        if tag == "script" and self._script:
-            self._script = False
+        if tag == "a":
+            self._linked_image = False
+        elif tag == self._group or (
+            tag == "head" and self._group and self._group.startswith("og:")
+        ):
+            self._end_group()
+        elif tag == "script" and self._script is not None:
+            data, self._script = "".join(self._script), None
             try:
-                self.jsonld.append(json.loads(self._buf))
-            except json.JSONDecodeError:
-                pass
-
-    def _add(self, value: str | None) -> None:
-        if value:
-            candidate = urljoin(self.base, value.strip())
-            if urlsplit(candidate).scheme in {"http", "https"}:
-                self.candidates.append(candidate)
-
-    def add_jsonld_candidates(self) -> None:
-        def visit(value: Any) -> None:
-            if isinstance(value, list):
-                for child in cast(list[Any], value):
-                    visit(child)
+                document: object = json.loads(data)
+            except (ValueError, RecursionError):
                 return
-            if not isinstance(value, dict):
-                return
-            node = cast(dict[str, Any], value)
-            type_value = node.get("@type")
-            types = {type_value} if isinstance(type_value, str) else set(type_value or [])
-            if types & {"ImageObject", "VideoObject", "AudioObject"}:
-                for key in ("contentUrl", "url", "thumbnailUrl", "embedUrl"):
-                    candidate = node.get(key)
-                    if isinstance(candidate, str):
+            self._visit(document)
+
+    def close(self) -> None:
+        super().close()
+        self._end_group()
+
+    def _visit(self, value: object, hint: str | None = None, depth: int = 0) -> None:
+        if depth > 32 or len(self.candidates) >= self.limit:
+            return
+        if isinstance(value, list):
+            for child in cast(list[object], value):
+                self._visit(child, hint, depth + 1)
+        elif isinstance(value, str) and hint:
+            self._add(self._candidate(value, hint))
+        elif isinstance(value, dict):
+            node = cast(dict[str, object], value)
+            names = node.get("@type")
+            types = cast(list[object], names) if isinstance(names, list) else [names]
+            for name in types:
+                if isinstance(name, str) and (kind := _SCHEMA_TYPES.get(name.rsplit("/", 1)[-1])):
+                    hint = kind
+                    break
+            if hint:
+                for field in ("contentUrl", "url"):
+                    if candidate := self._candidate(node.get(field), hint):
                         self._add(candidate)
-            for key in ("@graph", "mainEntity", "subjectOf", "associatedMedia"):
-                if key in node:
-                    visit(node[key])
-
-        for document in self.jsonld:
-            visit(document)
+                        break
+                if self.action == "image" and hint != "image":
+                    self._visit(node.get("thumbnailUrl"), "image", depth + 1)
+            for key, child in node.items():
+                self._visit(child, key if key in {"video", "image", "audio"} else None, depth + 1)
 
 
 @dataclass
@@ -133,13 +284,12 @@ class GenericWebAdapter:
         )
 
     def match(self, url: str) -> bool:
-        return urlsplit(url).scheme in {"http", "https"} and bool(urlsplit(url).netloc)
+        return _url("", url) is not None
 
     async def normalize(self, url: str) -> NormalizedSource:
-        if not self.match(url):
+        canonical = _url("", url)
+        if not canonical:
             raise ValueError("unsupported URL")
-        parts = urlsplit(url)
-        canonical = parts._replace(fragment="").geturl()
         return NormalizedSource(canonical, canonical_url=canonical, adapter_key=self.key)
 
     async def resolve(
@@ -149,14 +299,18 @@ class GenericWebAdapter:
         content_type: str | None = None,
         body: bytes | None = None,
     ) -> ResolvedContent:
+        base = context.normalized_url
         if content_type is None and body is None:
             if self.http_client is None:
                 raise RuntimeError("GenericWebAdapter requires SafeHttpClient")
             async with self.http_client.fetch_stream(
-                context.normalized_url, max_bytes=self.max_asset_bytes
+                context.normalized_url,
+                max_bytes=self.max_asset_bytes,
+                validate_destination=validate_unscoped_destination,
             ) as response:
-                content_type = response.content_type
-                if content_type == "text/html" or content_type == "application/xhtml+xml":
+                base = response.url
+                content_type = _mime(response.content_type)
+                if content_type in _HTML:
                     if (
                         response.content_length is not None
                         and response.content_length > self.max_html_bytes
@@ -170,13 +324,7 @@ class GenericWebAdapter:
                             raise ValueError("HTML response exceeds configured limit")
                         chunks.append(chunk)
                     body = b"".join(chunks)
-        if content_type and (
-            content_type.startswith("image/")
-            or content_type.startswith("video/")
-            or content_type.startswith("audio/")
-            or content_type == "application/pdf"
-        ):
-            kind = _kind(context.normalized_url, content_type)
+        if (content_type or body is None) and (kind := _kind(base, content_type)):
             return ResolvedContent(
                 self.key,
                 context.normalized_url,
@@ -191,22 +339,20 @@ class GenericWebAdapter:
             )
         if body is None:
             raise ValueError("HTML body is required for page resolution")
-        parser = _Parser(context.normalized_url)
-        parser.feed(body[: 2 * 1024 * 1024].decode("utf-8", errors="replace"))
-        parser.add_jsonld_candidates()
-        candidates = list(dict.fromkeys(parser.candidates))[: self.max_items]
-        action = context.action
-        if action != DownloadAction.ALL.value and action in _MEDIA:
-            candidates = [u for u in candidates if _kind(u) == action]
+        if len(body) > self.max_html_bytes:
+            raise ValueError("HTML response exceeds configured limit")
+        parser = _Parser(base, context.action, self.max_items)
+        parser.feed(body.decode("utf-8", errors="replace"))
+        parser.close()
         items = [
             ResolvedItem(
                 i,
                 None,
-                _kind(url),
-                variants=[self._variant(url, _kind(url))],
+                kind,
+                variants=[self._variant(url, kind)],
                 metadata={"url": url},
             )
-            for i, url in enumerate(candidates, 1)
+            for i, (url, kind) in enumerate(parser.candidates.items(), 1)
         ]
         if not items:
             raise ValueError("no supported media found")

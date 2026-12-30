@@ -1,12 +1,18 @@
 from __future__ import annotations
 
 import logging
+import re
 import sys
 from typing import Any, cast
 from urllib.parse import urlsplit, urlunsplit
 
+import httpx
 import structlog
 from structlog.types import EventDict
+
+_HTTP_URL = re.compile(r"""https?://[^\s<>"']+""", re.IGNORECASE)
+# Local Bot API hosts use the same /bot<TOKEN>/ and /file/bot<TOKEN>/ paths.
+_BOT_TOKEN = re.compile(r"(/bot|(?<!\w))\d{5,}(?::|%3a)[a-z0-9_-]{5,}", re.IGNORECASE)
 
 REDACTED_KEYS = frozenset(
     {
@@ -34,24 +40,52 @@ REDACTED_KEYS = frozenset(
 )
 
 
+def _mask_telegram(text: str) -> str:
+    return _BOT_TOKEN.sub(r"\1[REDACTED]", text)
+
+
 def sanitize_url(url: str) -> str:
     """Strip user credentials, query string parameters, and fragments from URLs for safe logging."""
     if not url:
         return ""
     try:
-        parts = urlsplit(url)
+        parts = urlsplit(_mask_telegram(url))
         if not parts.scheme and not parts.netloc:
             # Not a structured URL; don't risk leaking anything that might look like parameters
-            return url.split("?")[0].split("#")[0]
+            return parts.path
 
         # Remove username:password from netloc
         netloc = parts.hostname or ""
+        if ":" in netloc:
+            netloc = f"[{netloc}]"
         if parts.port:
             netloc = f"{netloc}:{parts.port}"
 
         return urlunsplit((parts.scheme, netloc, parts.path, "", ""))
     except Exception:
         return "[sanitized_url]"
+
+
+def _sanitize_text(text: str) -> str:
+    return _mask_telegram(_HTTP_URL.sub(lambda match: sanitize_url(match.group()), text))
+
+
+class _SafeLogFilter(logging.Filter):
+    """Sanitize interpolated messages and tracebacks before stdlib handlers emit them."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        record.msg = _sanitize_text(record.getMessage())
+        record.args = ()
+        if record.exc_info and not record.exc_text:
+            record.exc_text = logging.Formatter().formatException(record.exc_info)
+        if record.exc_text:
+            record.exc_text = _sanitize_text(record.exc_text)
+        if record.stack_info:
+            record.stack_info = _sanitize_text(record.stack_info)
+        return True
+
+
+_LOG_FILTER = _SafeLogFilter()
 
 
 def _redact_value(key: str, val: object) -> object:
@@ -67,8 +101,12 @@ def _redact_value(key: str, val: object) -> object:
     if isinstance(val, (list, tuple)):
         items = cast(list[object] | tuple[object, ...], val)
         return [_redact_value(key, item) for item in items]
-    if isinstance(val, str) and ("url" in key_lower or val.startswith(("http://", "https://"))):
-        return sanitize_url(val)
+    if isinstance(val, httpx.URL):
+        return sanitize_url(str(val))
+    if isinstance(val, str):
+        return sanitize_url(val) if "url" in key_lower else _sanitize_text(val)
+    if isinstance(val, BaseException):
+        return _sanitize_text(str(val))
 
     return val
 
@@ -80,23 +118,42 @@ def redact_sensitive_data(_logger: Any, _method_name: str, event_dict: EventDict
     return event_dict
 
 
+_event_level = logging.INFO
+
+
+def set_event_level(level: int) -> None:
+    global _event_level
+    _event_level = (logging.ERROR, logging.WARNING, logging.INFO, logging.DEBUG)[level]
+
+
+def _filter_events(_logger: Any, method: str, event: EventDict) -> EventDict:
+    if getattr(logging, method.upper(), logging.INFO) < _event_level:
+        raise structlog.DropEvent
+    return event
+
+
 def configure_logging(level: str) -> None:
     numeric_level = getattr(logging, level.upper(), logging.INFO)
+    global _event_level
+    _event_level = numeric_level
     logging.basicConfig(format="%(message)s", stream=sys.stdout, level=numeric_level)
+    for handler in logging.getLogger().handlers:
+        handler.addFilter(_LOG_FILTER)
     # Bot API credentials are embedded in the request URL path.
     logging.getLogger("httpx").setLevel(logging.WARNING)
     logging.getLogger("httpcore").setLevel(logging.WARNING)
     structlog.configure(
         processors=[
+            _filter_events,
             structlog.contextvars.merge_contextvars,
             structlog.processors.add_log_level,
             structlog.processors.TimeStamper(fmt="iso", utc=True),
-            redact_sensitive_data,
             structlog.processors.StackInfoRenderer(),
             structlog.processors.format_exc_info,
+            redact_sensitive_data,
             structlog.processors.JSONRenderer(),
         ],
-        wrapper_class=structlog.make_filtering_bound_logger(numeric_level),
+        wrapper_class=structlog.make_filtering_bound_logger(logging.DEBUG),
         logger_factory=structlog.PrintLoggerFactory(file=sys.stdout),
         cache_logger_on_first_use=True,
     )

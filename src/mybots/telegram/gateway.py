@@ -56,6 +56,40 @@ class TelegramGateway:
             payload["reply_markup"] = json.dumps(reply_markup)
         return await self._client.call("sendMessage", payload)
 
+    async def send_private_notice(self, telegram_id: int, message: str) -> None:
+        if telegram_id <= 0:
+            raise ValueError("A private chat is required")
+        await self._client.call(
+            "sendMessage",
+            {
+                "chat_id": telegram_id,
+                "text": message,
+                "parse_mode": "HTML",
+                "protect_content": True,
+                "link_preview_options": json.dumps({"is_disabled": True}),
+            },
+        )
+
+    async def menu_url(self) -> str | None:
+        result = await self._client.call("getChatMenuButton")
+        if isinstance(result, dict):
+            button = cast(dict[str, object], result)
+            app = button.get("web_app")
+            if button.get("type") == "web_app" and isinstance(app, dict):
+                url = cast(dict[str, object], app).get("url")
+                return url if isinstance(url, str) else None
+        return None
+
+    async def set_menu_url(self, url: str) -> None:
+        await self._client.call(
+            "setChatMenuButton",
+            {
+                "menu_button": json.dumps(
+                    {"type": "web_app", "text": "Открыть", "web_app": {"url": url}}
+                )
+            },
+        )
+
     async def send_chat_action(
         self, chat_id: int, action: str, *, message_thread_id: int | None = None
     ) -> Any:
@@ -85,6 +119,39 @@ class TelegramGateway:
 
     async def get_file(self, file_id: str) -> Any:
         return await self._client.call("getFile", {"file_id": file_id})
+
+    async def posting_channel(self, target: int | str, user_id: int) -> tuple[int, str] | None:
+        """Both the binding owner and the bot need posting rights, including on re-check."""
+        info: dict[str, Any] = await self._client.call("getChat", {"chat_id": target})
+        if info.get("type") != "channel" or type(info.get("id")) is not int:
+            return None
+        channel_id = int(info["id"])
+        for actor in ((await self.get_me()).id, user_id):
+            member: dict[str, Any] = await self._client.call(
+                "getChatMember", {"chat_id": channel_id, "user_id": actor}
+            )
+            if member.get("status") != "creator" and not (
+                member.get("status") == "administrator" and member.get("can_post_messages") is True
+            ):
+                return None
+        return channel_id, str(info.get("title") or channel_id)
+
+    async def copy_messages(
+        self, channel_id: int, from_chat_id: int, ids: list[int]
+    ) -> list[dict[str, Any]]:
+        if not 1 <= len(ids) <= 100 or ids != sorted(set(ids)):
+            raise ValueError("Expected 1 to 100 ordered, distinct message IDs")
+        result: list[dict[str, Any]] = await self._client.call(
+            "copyMessages",
+            {
+                "chat_id": channel_id,
+                "from_chat_id": from_chat_id,
+                "message_ids": ids,
+                "remove_caption": True,
+                "disable_notification": True,
+            },
+        )
+        return result
 
     async def download_file(self, file_path: str) -> AsyncIterator[bytes]:
         async for chunk in self._client.download_file(file_path):

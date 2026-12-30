@@ -9,7 +9,7 @@ from typing import Any, cast
 from urllib.parse import parse_qs, urlsplit
 
 from mybots.config import YoutubeSettings
-from mybots.core.errors import PermanentJobError
+from mybots.core.errors import PermanentJobError, RetryableJobError
 from mybots.sources.access.models import AuthProfileRef, SourceAuthPolicy
 from mybots.sources.access.service import SourceAccessService
 from mybots.sources.backends.yt_dlp import YtDlpRunner
@@ -22,10 +22,14 @@ from mybots.sources.models import (
     ResolvedItem,
 )
 from mybots.sources.youtube.classifier import classify_youtube_error
+from mybots.sources.youtube.community import resolve_post
 from mybots.sources.youtube.format_policy import YouTubeFormatPolicy
+from mybots.sources.youtube.public_page import VIDEO_ID
+from mybots.sources.youtube.search import canonical_search, resolve_search
+from mybots.storage.http import SafeHttpClient
 
-_VIDEO_ID = re.compile(r"^[A-Za-z0-9_-]{11}$")
 _PLAYLIST_ID = re.compile(r"^[A-Za-z0-9_-]{2,128}$")
+_POST_ID = re.compile(r"^[A-Za-z0-9_-]{3,128}$")
 _HOSTS = {"youtube.com", "www.youtube.com", "m.youtube.com", "youtu.be"}
 _ACTIONS = {"auto", "video", "audio", "image", "all", "metadata_only"}
 
@@ -34,9 +38,11 @@ def _canonical(url: str) -> tuple[str, str, str]:
     parsed = urlsplit(url)
     if parsed.scheme not in {"http", "https"} or parsed.hostname not in _HOSTS:
         raise ValueError("unsupported YouTube URL")
-    if parsed.username or parsed.password or parsed.port is not None:
+    if parsed.username is not None or parsed.password is not None or parsed.port is not None:
         raise ValueError("unsupported YouTube URL")
     parts = [part for part in parsed.path.split("/") if part]
+    if parsed.hostname != "youtu.be" and parts == ["results"]:
+        return canonical_search(parsed.query)
     query = parse_qs(parsed.query)
     kind = "video"
     identifier = ""
@@ -49,7 +55,27 @@ def _canonical(url: str) -> tuple[str, str, str]:
     elif parts == ["playlist"]:
         kind = "playlist"
         identifier = query.get("list", [""])[0]
-    if kind == "video" and _VIDEO_ID.fullmatch(identifier):
+    elif parsed.hostname != "youtu.be":
+        if len(parts) == 2 and parts[0] == "post":
+            identifier = parts[1]
+        elif (
+            parts == ["community"]
+            or (
+                len(parts) == 3
+                and parts[0] == "channel"
+                and parts[2] == "community"
+                and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", parts[1])
+            )
+            or (
+                len(parts) == 2
+                and parts[1] == "community"
+                and re.fullmatch(r"@[\w.-]{1,128}", parts[0])
+            )
+        ) and len(query.get("lb", [])) == 1:
+            identifier = query["lb"][0]
+        if _POST_ID.fullmatch(identifier):
+            return "post", identifier, f"https://www.youtube.com/post/{identifier}"
+    if kind == "video" and VIDEO_ID.fullmatch(identifier):
         return kind, identifier, f"https://www.youtube.com/watch?v={identifier}"
     if kind == "playlist" and _PLAYLIST_ID.fullmatch(identifier):
         return kind, identifier, f"https://www.youtube.com/playlist?list={identifier}"
@@ -87,10 +113,13 @@ class YouTubeAdapter:
         runner: YtDlpRunner,
         settings: YoutubeSettings,
         access_service: SourceAccessService | None = None,
+        *,
+        http_client: SafeHttpClient | None = None,
     ) -> None:
         self.runner = runner
         self.settings = settings
         self.access_service = access_service
+        self.http = http_client or SafeHttpClient()
 
     def match(self, url: str) -> bool:
         if not self.settings.enabled:
@@ -113,7 +142,7 @@ class YouTubeAdapter:
         auth_profile: AuthProfileRef | None = None,
     ) -> ResolvedItem | None:
         external_id = info.get("id")
-        if not isinstance(external_id, str) or not _VIDEO_ID.fullmatch(external_id):
+        if not isinstance(external_id, str) or not VIDEO_ID.fullmatch(external_id):
             return None
         if info.get("is_live") is True or info.get("live_status") == "is_live":
             raise PermanentJobError(
@@ -191,6 +220,22 @@ class YouTubeAdapter:
         except ValueError as exc:
             raise PermanentJobError("Invalid YouTube URL", "youtube_url_invalid") from exc
 
+        if kind in {"post", "search"}:
+            if self.access_service is not None:
+                await self.access_service.check_source_cooldown(self.key)
+            try:
+                if kind == "post":
+                    return await resolve_post(
+                        self.http, self.settings, canonical, external_id, action
+                    )
+                return await resolve_search(self.http, canonical, external_id, action)
+            except RetryableJobError as exc:
+                if self.access_service is not None and exc.code == "source_access_rate_limited":
+                    await self.access_service.record_source_rate_limit(
+                        self.key, exc.retry_after_seconds
+                    )
+                raise
+
         async def _do_extract(cookies_path: Path | None) -> dict[str, Any]:
             try:
                 return await self.runner.extract(
@@ -207,9 +252,12 @@ class YouTubeAdapter:
         if self.access_service is not None:
             info, used_profile = await self.access_service.execute_access(
                 self.key,
-                self.auth_policy,
+                self.auth_policy
+                if context.allow_operator_auth
+                else SourceAuthPolicy.ANONYMOUS_ONLY,
                 _do_extract,
                 preferred_profile_id=context.preferred_auth_profile_id,
+                persist_source_cooldown=True,
             )
         else:
             info = await _do_extract(None)

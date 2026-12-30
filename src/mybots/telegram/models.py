@@ -81,7 +81,11 @@ def parse_message(parsed_message: dict[str, Any]) -> TelegramMessage | None:
         message_id=int(parsed_message["message_id"]),
         chat=parse_chat(chat_data),
         from_user=parse_user(cast(dict[str, Any], sender)) if isinstance(sender, dict) else None,
-        text=parsed_message["text"] if isinstance(parsed_message.get("text"), str) else None,
+        text=parsed_message["text"]
+        if isinstance(parsed_message.get("text"), str)
+        else (
+            parsed_message["caption"] if isinstance(parsed_message.get("caption"), str) else None
+        ),
         message_thread_id=parsed_message["message_thread_id"]
         if isinstance(parsed_message.get("message_thread_id"), int)
         else None,

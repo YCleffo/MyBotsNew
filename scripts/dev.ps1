@@ -63,10 +63,17 @@ function Resolve-TelegramBotApiExecutable([string]$ConfiguredPath) {
 
 Import-DotEnv $EnvPath
 
+$services = @(docker compose --project-directory $Root config --services)
+if ($LASTEXITCODE -ne 0) { throw "Unable to resolve Docker Compose services." }
+$containerApi = $services -contains "telegram-bot-api"
+if ($containerApi -and $StartTelegramApi) {
+    throw "The Compose Bot API is enabled. Omit -StartTelegramApi to avoid a second server."
+}
+
 $telegramProcess = $null
 $autoStart = $env:TELEGRAM_BOT_API_AUTOSTART -eq "true"
 
-if ($StartTelegramApi -or $autoStart) {
+if (-not $containerApi -and ($StartTelegramApi -or $autoStart)) {
     $telegramExecutable = Resolve-TelegramBotApiExecutable $env:TELEGRAM_BOT_API_EXECUTABLE
 
     if ([string]::IsNullOrWhiteSpace($env:TELEGRAM_API_ID) -or [string]::IsNullOrWhiteSpace($env:TELEGRAM_API_HASH)) {
@@ -110,7 +117,9 @@ Push-Location $Root
 try {
     $compose = @("compose")
     if ($WithGpu) {
-        $compose += @("-f", "compose.yaml", "-f", "compose.gpu.yaml")
+        $compose += @("-f", "compose.yaml")
+        if ($containerApi) { $compose += @("-f", "compose.telegram.yaml") }
+        $compose += @("-f", "compose.gpu.yaml")
     }
     $compose += @("up", "--build", "--remove-orphans")
 

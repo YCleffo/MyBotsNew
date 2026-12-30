@@ -71,6 +71,10 @@ class DownloadRequestService:
         self._max_url_length = max_url_length
         self._delivery_reconciler: DeliveryReconciler | None = None
 
+    @property
+    def source_keys(self) -> frozenset[str]:
+        return self._source_registry.registered_keys
+
     def set_delivery_reconciler(self, reconciler: DeliveryReconciler) -> None:
         self._delivery_reconciler = reconciler
 
@@ -109,12 +113,16 @@ class DownloadRequestService:
 
         items: list[DownloadRequestItem] = []
         item_source_keys: dict[UUID, str] = {}
+        queue_keys: dict[UUID, str | None] = {}
 
         for idx, url in enumerate(urls, start=1):
             url_hash = compute_url_hash(url)
 
             # Match with registered sources
-            matched = self._source_registry.match_source(url, db_sources)
+            try:
+                matched = self._source_registry.match_source(url, db_sources)
+            except ValueError as exc:
+                raise SourceNotSupportedError(url) from exc
             if matched is None:
                 # Never persist a job that cannot be dispatched.  A generic_web
                 # adapter may be registered as the explicit fallback later; in
@@ -135,13 +143,14 @@ class DownloadRequestService:
                     "url_normalization_failed",
                     url=sanitize_url(url),
                     adapter=adapter.key,
-                    error=str(exc),
+                    error=type(exc).__name__,
                 )
                 raise SourceNotSupportedError(url) from exc
 
             # E9: When enqueued, initial durable item status is QUEUED
             item_id = new_id()
             item_source_keys[item_id] = source_key
+            queue_keys[item_id] = getattr(adapter, "concurrency_key", None)
 
             item = DownloadRequestItem(
                 id=item_id,
@@ -154,7 +163,7 @@ class DownloadRequestService:
                 normalized_url=normalized_url,
                 url_hash=url_hash,
                 external_id=None,
-                options={},
+                options=dict(inp.options),
                 error_code=None,
                 error_message=None,
                 created_at=now,
@@ -202,6 +211,7 @@ class DownloadRequestService:
                     payload=payload,
                     payload_version=1,
                     priority=40,
+                    concurrency_key=queue_keys.get(it.id),
                     owner_user_id=persisted_req.user_id,
                     request_id=persisted_req.id,
                     request_item_id=it.id,

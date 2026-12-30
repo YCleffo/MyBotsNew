@@ -66,10 +66,12 @@ class AuthProfileRepository:
         )
         row = (
             await session.execute(
-                select(SourceAuthProfileRow).where(
+                select(SourceAuthProfileRow)
+                .where(
                     SourceAuthProfileRow.source_key == source_key,
                     SourceAuthProfileRow.profile_key == profile_key,
                 )
+                .with_for_update()
             )
         ).scalar_one_or_none()
 
@@ -115,9 +117,16 @@ class AuthProfileRepository:
         return result
 
     async def record_success(
-        self, session: AsyncSession, source_key: str, profile_key: str
+        self,
+        session: AsyncSession,
+        source_key: str,
+        profile_key: str,
+        *,
+        expected_revision: str | None = None,
     ) -> None:
         row = await self.get_or_create(session, source_key, profile_key)
+        if expected_revision is not None and row.material_revision != expected_revision:
+            return
         now = datetime.now(UTC)
         row.state = ProfileHealthState.HEALTHY.value
         row.consecutive_failures = 0
@@ -136,8 +145,11 @@ class AuthProfileRepository:
         *,
         quarantine: bool = False,
         invalid: bool = False,
+        expected_revision: str | None = None,
     ) -> None:
         row = await self.get_or_create(session, source_key, profile_key)
+        if expected_revision is not None and row.material_revision != expected_revision:
+            return
         now = datetime.now(UTC)
         row.consecutive_failures += 1
         row.last_failure_at = now
@@ -166,9 +178,10 @@ class AuthProfileRepository:
         row = await self.get_or_create(session, source_key, profile_key)
         if row.material_revision != material_revision:
             now = datetime.now(UTC)
-            row.state = ProfileHealthState.UNKNOWN.value
-            row.consecutive_failures = 0
-            row.cooldown_until = None
+            if row.cooldown_until is None or row.cooldown_until <= now:
+                row.state = ProfileHealthState.UNKNOWN.value
+                row.consecutive_failures = 0
+                row.cooldown_until = None
             if material_revision is not None:
                 row.material_revision = material_revision
             row.last_seen_at = now
@@ -211,19 +224,7 @@ class AuthProfileRepository:
     ) -> uuid.UUID | None:
         """Atomically claim a lease on the profile row if free or expired. Returns lease_token if acquired, else None."""
         now = datetime.now(UTC)
-        await self.get_or_create(session, source_key, profile_key)
-        row = (
-            await session.execute(
-                select(SourceAuthProfileRow)
-                .where(
-                    SourceAuthProfileRow.source_key == source_key,
-                    SourceAuthProfileRow.profile_key == profile_key,
-                )
-                .with_for_update()
-            )
-        ).scalar_one_or_none()
-        if row is None:
-            raise RuntimeError("Profile row is unavailable")
+        row = await self.get_or_create(session, source_key, profile_key)
 
         if row.lease_until is not None and row.lease_until > now:
             return None

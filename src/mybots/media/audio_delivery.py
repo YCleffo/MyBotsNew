@@ -7,7 +7,7 @@ from datetime import UTC, datetime
 from typing import cast
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -106,6 +106,25 @@ class AudioDeliveryJobHandler:
                             },
                         )
                     )
+        if context.job.owner_user_id and chat_id > 0:
+            async with self.sessions.begin() as session:
+                await session.execute(
+                    text("""
+                    INSERT INTO gallery.entries(id,user_id,asset_id,media_item_id,origin)
+                    SELECT gen_random_uuid(),f.user_id,:asset,:media,'audio'
+                    FROM gallery.library f JOIN core.telegram_identities t ON t.user_id=f.user_id
+                    CROSS JOIN core.bot_policy p
+                    WHERE f.user_id=:uid AND t.telegram_user_id=:chat AND f.media_item_id=:media
+                    AND NOT f.is_private AND f.deleted_at IS NULL AND p.audio_archive
+                    LIMIT 1 ON CONFLICT DO NOTHING
+                """),
+                    {
+                        "asset": asset_id,
+                        "media": media_item_id,
+                        "uid": context.job.owner_user_id,
+                        "chat": chat_id,
+                    },
+                )
         return JobResult(True, {"asset_id": str(asset_id)})
 
     @staticmethod

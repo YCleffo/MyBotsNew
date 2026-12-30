@@ -105,14 +105,20 @@ class YtDlpRunner:
         output_dir: Path | None = None,
         max_bytes: int | None = None,
         cookies_file: Path | None = None,
+        public_source: str | None = None,
     ) -> bytes:
-        command = [
-            self.python,
-            "-m",
-            "yt_dlp",
+        command = [self.python, "-m"]
+        if public_source is not None:
+            if cookies_file is not None:
+                raise ValueError("Public sources cannot use a cookie file")
+            command += ["mybots.sources.public_video.worker", public_source]
+        else:
+            command.append("yt_dlp")
+        command += [
             "--no-config",
             "--no-cache-dir",
             "--no-colors",
+            "--no-geo-bypass",
             "--js-runtimes",
             self.js_runtime,
         ]
@@ -122,6 +128,12 @@ class YtDlpRunner:
         kwargs: dict[str, Any] = (
             {"creationflags": 0x00000200} if os.name == "nt" else {"start_new_session": True}
         )
+        if public_source is not None:
+            kwargs["env"] = {
+                k: v
+                for k, v in os.environ.items()
+                if k.upper() in {"PATH", "LANG", "LC_ALL", "SYSTEMROOT", "TEMP", "TMP", "TMPDIR"}
+            }
         process = await asyncio.create_subprocess_exec(
             *command,
             stdout=asyncio.subprocess.PIPE,
@@ -194,10 +206,21 @@ class YtDlpRunner:
         cookies_file: Path | None = None,
         extractors: tuple[str, ...] = (),
         allow_missing_formats: bool = False,
+        public_source: str | None = None,
     ) -> dict[str, Any]:
+        if public_source is not None and (extractors or playlist_end is not None):
+            raise ValueError("Public sources use the catalog extractor and post limits")
         args = ["--dump-single-json", "--skip-download"]
         if extractors:
-            args += ["--use-extractors", ",".join(extractors)]
+            # Leave retries to the queue and its shared source cooldown.
+            args += [
+                "--use-extractors",
+                ",".join(extractors),
+                "--extractor-retries",
+                "0",
+                "--retries",
+                "0",
+            ]
         if allow_missing_formats:
             args.append("--ignore-no-formats-error")
         if playlist_end is None:
@@ -212,6 +235,7 @@ class YtDlpRunner:
                 max_stdout=8 * 1024 * 1024,
                 output_dir=Path(directory),
                 cookies_file=cookies_file,
+                public_source=public_source,
             )
         try:
             parsed = json.loads(output)
@@ -230,6 +254,8 @@ class YtDlpRunner:
         max_bytes: int,
         format_selector: str | None = None,
         cookies_file: Path | None = None,
+        public_source: str | None = None,
+        public_item: tuple[int, str] | None = None,
     ) -> Path:
         formats = {
             "video": "bestvideo[vcodec^=avc1][ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/bestvideo+bestaudio/best",
@@ -242,6 +268,21 @@ class YtDlpRunner:
         ):
             raise YtDlpExecutionError("Invalid format selector", 1, "")
         args = ["--no-playlist", "--output", str(output_dir / "media.%(ext)s")]
+        if public_source is not None:
+            if public_item is None or not re.fullmatch(r"[\w.-]{1,128}", public_item[1], re.ASCII):
+                raise ValueError("Invalid public media ID")
+            index, identifier = public_item
+            args += [
+                "--playlist-items",
+                str(index),
+                "--match-filters",
+                f"!is_live & live_status!=?is_upcoming & availability=?public & id='{identifier}'",
+            ]
+            if mode == "audio":
+                formats["audio"] += "/best"
+                args += ["--extract-audio", "--audio-format", "m4a"]
+            elif mode == "thumbnail":
+                args.append("--ignore-no-formats-error")
         if mode == "thumbnail":
             args += ["--skip-download", "--write-thumbnail", "--convert-thumbnails", "jpg"]
         else:
@@ -256,6 +297,7 @@ class YtDlpRunner:
             output_dir=output_dir,
             max_bytes=max_bytes,
             cookies_file=cookies_file,
+            public_source=public_source,
         )
 
         def find_files() -> list[Path]:
@@ -271,6 +313,17 @@ class YtDlpRunner:
         if files[0].stat().st_size > max_bytes:
             raise YtDlpAssetTooLargeError(max_bytes)
         return files[0]
+
+
+def local_media_response(locator: str, path: Path) -> StreamResponse:
+    async def chunks() -> AsyncIterator[bytes]:
+        with path.open("rb") as file:
+            while data := await asyncio.to_thread(file.read, 65536):
+                yield data
+
+    return StreamResponse(
+        locator, 200, mimetypes.guess_type(path.name)[0], path.stat().st_size, chunks()
+    )
 
 
 class YtDlpFetchBackend:
@@ -319,10 +372,11 @@ class YtDlpFetchBackend:
             if spec.source_key is not None and self.source_access is not None:
                 path, _ = await self.source_access.execute_access(
                     spec.source_key,
-                    SourceAuthPolicy.ANONYMOUS_THEN_COOKIE_POOL
+                    SourceAuthPolicy.ANONYMOUS_ONLY
                     if spec.auth_profile is None
                     else SourceAuthPolicy.COOKIE_POOL_ONLY,
                     _do_download,
+                    persist_source_cooldown=True,
                     preferred_profile_id=spec.auth_profile.profile_id
                     if spec.auth_profile
                     else None,
@@ -355,15 +409,4 @@ class YtDlpFetchBackend:
             else:
                 path = await _do_download(None)
 
-            async def chunks() -> AsyncIterator[bytes]:
-                with path.open("rb") as file:
-                    while data := await asyncio.to_thread(file.read, 65536):
-                        yield data
-
-            yield StreamResponse(
-                spec.locator,
-                200,
-                mimetypes.guess_type(path.name)[0],
-                path.stat().st_size,
-                chunks(),
-            )
+            yield local_media_response(spec.locator, path)

@@ -9,6 +9,8 @@ import ssl
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from typing import Protocol
 from urllib.parse import urljoin, urlsplit
 
@@ -41,10 +43,32 @@ class RemoteAssetTooLargeError(SafeHttpError):
     pass
 
 
+def parse_retry_after(value: str | None) -> float | None:
+    """Parse delay-seconds or HTTP-date, retaining no raw response metadata."""
+    if not value:
+        return None
+    value = value.strip()
+    if not value or len(value) > 128:
+        return None
+    if value.isascii() and value.isdecimal():
+        seconds = float(value)
+    else:
+        try:
+            until = parsedate_to_datetime(value)
+            if until.tzinfo is None:
+                until = until.replace(tzinfo=UTC)
+            seconds = (until - datetime.now(UTC)).total_seconds()
+        except (TypeError, ValueError, OverflowError):
+            return None
+    # Never let a malformed upstream delay overflow the job scheduler.
+    return min(max(0.0, seconds), 7 * 86400.0)
+
+
 class RemoteHttpStatusError(SafeHttpError):
-    def __init__(self, status_code: int) -> None:
+    def __init__(self, status_code: int, *, retry_after_seconds: float | None = None) -> None:
         super().__init__(f"HTTP status {status_code}")
         self.status_code = status_code
+        self.retry_after_seconds = retry_after_seconds
 
 
 class AddressResolver(Protocol):
@@ -188,7 +212,12 @@ class SafeHttpClient:
                             current = urljoin(current, location)
                             continue
                         if response.status_code >= 400:
-                            raise RemoteHttpStatusError(response.status_code)
+                            raise RemoteHttpStatusError(
+                                response.status_code,
+                                retry_after_seconds=parse_retry_after(
+                                    response.headers.get("retry-after")
+                                ),
+                            )
                         length = response.headers.get("content-length")
                         content_length = int(length) if length and length.isdigit() else None
                         if content_length is not None and content_length > limit:

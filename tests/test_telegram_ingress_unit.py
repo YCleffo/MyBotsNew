@@ -126,6 +126,7 @@ class ActiveLiveRunner(YtDlpRunner):
         cookies_file: Path | None = None,
         extractors: tuple[str, ...] = (),
         allow_missing_formats: bool = False,
+        public_source: str | None = None,
     ) -> dict[str, Any]:
         return {"id": "jNQXAC9IVRw", "is_live": True}
 

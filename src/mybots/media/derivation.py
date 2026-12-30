@@ -13,7 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from mybots.core.errors import PermanentJobError, RetryableJobError
 from mybots.db.models.media import MediaAssetRow
 from mybots.jobs.models import JobExecutionContext, JobResult
-from mybots.media.probe import MediaProbe, normalize_ffprobe
+from mybots.media.probe import LOCAL_FORMATS, MediaProbe, normalize_ffprobe
 from mybots.media.service import MediaService
 from mybots.storage.service import StorageService
 
@@ -109,6 +109,10 @@ class AudioDerivationJobHandler:
         cmd = [
             self.ffmpeg_bin,
             "-y",
+            "-protocol_whitelist",
+            "file",
+            "-format_whitelist",
+            LOCAL_FORMATS,
             "-i",
             str(source_path),
             "-vn",

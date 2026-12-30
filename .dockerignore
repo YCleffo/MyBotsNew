@@ -1,6 +1,10 @@
 .git
 .github
 .venv
+**/node_modules
+**/dist
+**/.env*
+**/*.tsbuildinfo
 __pycache__
 .pytest_cache
 .ruff_cache

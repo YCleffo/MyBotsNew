@@ -1,6 +1,6 @@
 # MyBots
 
-Production-grade Telegram media service designed for long-term scalability and independent source adapters. Users submit media URLs via Telegram; the engine detects the source platform, attempts anonymous retrieval first, automatically falls back to managed cookie pools when authenticated access is required, acquires media in maximum available quality, stores artifacts durably, and delivers rich result cards with interactive actions.
+MyBots downloads media from public links and sends the result to Telegram. The service includes a personal gallery, video notes, YouTube search and optional source-specific channels. See the [Russian command guide](docs/TELEGRAM.md) for the source catalog, examples and limits.
 
 Instagram supports Reels, photo and video posts, and ordered mixed carousels. Individual video Stories require an authorized operator session. See [Source Access & Cookies](docs/SOURCE_ACCESS.md) for setup and [Testing](docs/TESTING.md) for the optional Instagram smoke.
 
@@ -10,16 +10,16 @@ Instagram supports Reels, photo and video posts, and ordered mixed carousels. In
 # 1. Initialize environment and dependencies
 .\scripts\init.ps1
 
-# 2. Configure environment (.env)
-Copy-Item .env.example .env
+# 2. Edit the .env created by init.ps1 and set credentials.
 
-# 3. Initialize a new database and start the bot
+# 3. Build once, initialize a new database and start the bot
+docker compose build mybots-app
 docker compose up -d --wait postgres
-docker compose --profile maintenance run --rm --build migrate
-docker compose up -d --build mybots-app
+docker compose --profile maintenance run --rm --no-deps migrate
+docker compose up -d --no-build --wait mybots-app
 ```
 
-For an existing database, follow the controlled migration and rollback procedure in [Operations](docs/OPERATIONS.md). To run the local bot worker directly:
+For an all-Docker deployment, enable [the local Bot API service](docs/OPERATIONS.md#local-bot-api-in-docker) in `.env` before running Compose. For an existing database, follow the controlled migration and rollback procedure in [Operations](docs/OPERATIONS.md). To run the local bot worker directly:
 
 ```powershell
 python -m mybots.bot

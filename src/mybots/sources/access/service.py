@@ -41,16 +41,24 @@ class SourceAccessService:
         self.sessions = session_factory
 
     async def record_source_rate_limit(self, source_key: str, seconds: float | None) -> float:
-        duration = max(
-            1.0,
-            min(
-                seconds or self.planner.default_cooldown_seconds,
-                self.planner.max_cooldown_seconds,
-            ),
-        )
+        # Explicit server delays take precedence over the locally generated backoff.
+        default = min(self.planner.default_cooldown_seconds, self.planner.max_cooldown_seconds)
+        duration = max(1.0, seconds or default)
         async with self.sessions.begin() as session:
             await self.repository.extend_source_cooldown(session, source_key, duration)
         return duration
+
+    async def check_source_cooldown(self, source_key: str) -> None:
+        async with self.sessions() as session:
+            remaining = await self.repository.source_cooldown_remaining(session, source_key)
+        if remaining > 0:
+            raise SourceAccessFailure(
+                SourceAccessFailureKind.RATE_LIMITED,
+                "Source is cooling down",
+                scope=FailureScope.SOURCE,
+                retryable=True,
+                cooldown_seconds=remaining,
+            )
 
     async def execute_access(
         self,
@@ -73,24 +81,19 @@ class SourceAccessService:
 
         async def attempt(cookies: Path | None) -> T:
             if persist_source_cooldown:
-                async with self.sessions() as session:
-                    remaining = await self.repository.source_cooldown_remaining(session, source_key)
-                if remaining:
-                    raise SourceAccessFailure(
-                        SourceAccessFailureKind.RATE_LIMITED,
-                        "Source is cooling down",
-                        scope=FailureScope.SOURCE,
-                        retryable=True,
-                        cooldown_seconds=remaining,
-                    )
+                await self.check_source_cooldown(source_key)
             try:
                 return await operation(cookies)
             except SourceAccessFailure as exc:
-                if (
-                    persist_source_cooldown
-                    and exc.scope == FailureScope.SOURCE
-                    and exc.kind == SourceAccessFailureKind.RATE_LIMITED
+                if persist_source_cooldown and exc.kind in (
+                    SourceAccessFailureKind.RATE_LIMITED,
+                    SourceAccessFailureKind.TEMPORARY_BLOCK,
+                    SourceAccessFailureKind.CHALLENGE_REQUIRED,
                 ):
+                    if exc.kind == SourceAccessFailureKind.CHALLENGE_REQUIRED:
+                        exc.cooldown_seconds = max(
+                            exc.cooldown_seconds or 0.0, self.planner.max_cooldown_seconds
+                        )
                     exc.cooldown_seconds = await self.record_source_rate_limit(
                         source_key, exc.cooldown_seconds
                     )
@@ -176,6 +179,8 @@ class SourceAccessService:
 
             attempted_profiles.add(profile_ref.profile_id)
             active_preferred = None  # only use affinity on first pool attempt
+            health = health_map.get(profile_ref.profile_id)
+            revision = health.material_revision if health else None
 
             try:
                 async with self.registry.lease_profile(profile_ref) as temp_copy:
@@ -184,7 +189,7 @@ class SourceAccessService:
                 async with self.sessions() as session:
                     async with session.begin():
                         await self.repository.record_success(
-                            session, source_key, profile_ref.profile_id
+                            session, source_key, profile_ref.profile_id, expected_revision=revision
                         )
                 return result, profile_ref
 
@@ -202,13 +207,17 @@ class SourceAccessService:
 
                 # A content, transport, or source-wide failure does not implicate
                 # the selected credential and must not change its health.
-                if not should_rotate:
+                is_limited = exc.scope == FailureScope.PROFILE and exc.kind in (
+                    SourceAccessFailureKind.RATE_LIMITED,
+                    SourceAccessFailureKind.TEMPORARY_BLOCK,
+                )
+                if not (should_rotate or is_quarantine or is_limited):
                     raise
 
-                health = health_map.get(profile_ref.profile_id)
                 consecutive = (health.consecutive_failures + 1) if health else 1
-                cooldown_seconds = self.planner.calculate_cooldown(
-                    consecutive, is_challenge=is_quarantine
+                cooldown_seconds = max(
+                    self.planner.calculate_cooldown(consecutive, is_challenge=is_quarantine),
+                    exc.cooldown_seconds or 0.0,
                 )
 
                 async with self.sessions() as session:
@@ -221,7 +230,12 @@ class SourceAccessService:
                             cooldown_seconds,
                             quarantine=is_quarantine,
                             invalid=is_invalid,
+                            expected_revision=revision,
                         )
+
+                if not should_rotate:
+                    exc.cooldown_seconds = cooldown_seconds
+                    raise
 
                 # Update in-memory health map for subsequent loop iterations
                 now_utc = datetime.now(UTC)

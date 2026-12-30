@@ -28,6 +28,7 @@ from mybots.db.models.media import (
     MediaItemRow,
     MediaOriginRow,
 )
+from mybots.db.models.telegram import TelegramActionTokenRow
 from mybots.db.repositories.delivery import DeliveryRepositoryImpl
 from mybots.db.repositories.downloads import DownloadRepositoryImpl
 from mybots.db.repositories.jobs import JobRepositoryImpl
@@ -370,6 +371,12 @@ async def test_instagram_carousel_durable_pipeline(
     await app.run_one()
     rows = await app.rows(request_id)
     assert rows["request"].status == "running"
+    async with app.sessions() as session:
+        scheduled = (
+            await session.scalars(select(JobRow).where(JobRow.request_id == request_id))
+        ).all()
+        assert len(scheduled) == 4
+        assert {job.concurrency_key for job in scheduled} == {"source:instagram"}
     for _ in range(3):
         await app.run_one_asset()
     rows = await app.rows(request_id)
@@ -421,7 +428,18 @@ async def test_instagram_carousel_durable_pipeline(
                 select(JobRow).where(JobRow.request_id == request_id, JobRow.type == "delivery")
             )
             assert delivery_job is not None
-            assert "actions" not in delivery_job.payload
+            tokens = (
+                await session.scalars(
+                    select(TelegramActionTokenRow).where(
+                        TelegramActionTokenRow.delivery_id == delivery.id
+                    )
+                )
+            ).all()
+            assert len(tokens) == 1 and tokens[0].asset_id == delivered[1].asset_id
+            assert tokens[0].action_kind == "video_note"
+            assert delivery_job.payload["actions"] == [
+                {"kind": "video_note", "text": "Кружочек", "token": tokens[0].token}
+            ]
 
 
 @pytest.mark.integration

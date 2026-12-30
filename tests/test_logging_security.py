@@ -2,6 +2,12 @@
 
 from __future__ import annotations
 
+import subprocess
+import sys
+from textwrap import dedent
+
+import httpx
+
 from mybots.logging import redact_sensitive_data, sanitize_url
 
 
@@ -24,6 +30,51 @@ def test_sanitize_url_removes_userinfo():
 def test_sanitize_url_invalid():
     assert sanitize_url("not a url") == "not a url"
     assert sanitize_url("") == ""
+
+
+def test_bot_api_urls_and_nested_errors() -> None:
+    token = "123456:synthetic_Marker-1"
+    url = f"http://[::1]:8081/file/bot{token}/photos/p.jpg?signature=private"
+    assert sanitize_url(url) == "http://[::1]:8081/file/bot[REDACTED]/photos/p.jpg"
+    assert sanitize_url("/bot123456%3Asynthetic_Marker-1/getMe") == "/bot[REDACTED]/getMe"
+    event = redact_sensitive_data(
+        None,
+        "error",
+        {
+            "error": f"GET {url} failed",
+            "nested": [RuntimeError(token), {"request_url": url}, httpx.URL(url)],
+        },
+    )
+    assert "synthetic_Marker" not in str(event)
+    assert "private" not in str(event)
+    assert event["error"] == "GET http://[::1]:8081/file/bot[REDACTED]/photos/p.jpg failed"
+
+
+def test_rendered_http_logs_and_tracebacks() -> None:
+    # Exercise the actual process-wide setup without replacing pytest's capture handlers.
+    script = dedent("""
+        import logging
+        import structlog
+        from mybots.logging import configure_logging
+
+        configure_logging("DEBUG")
+        url = "http://user:private@telegram.local:8081/bot123456:synthetic_Marker/getMe?k=private"
+        logging.getLogger("httpx").info("suppressed %s", url)
+        logging.getLogger("httpx").warning("request %s", url)
+        try:
+            raise ValueError("failure at " + url)
+        except ValueError:
+            logging.getLogger("httpcore.connection").exception("retry %s", url)
+            structlog.get_logger().exception("api_failure", error="POST " + url)
+    """)
+    result = subprocess.run(
+        [sys.executable, "-c", script], capture_output=True, check=True, text=True
+    )
+    output = result.stdout + result.stderr
+    assert "request http://telegram.local:8081/bot[REDACTED]/getMe" in output
+    assert "retry " in output and "api_failure" in output and "ValueError" in output
+    assert "synthetic_Marker" not in output and "private" not in output
+    assert "suppressed" not in output
 
 
 def test_redact_sensitive_data_processor():

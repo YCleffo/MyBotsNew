@@ -23,6 +23,7 @@ from mybots.db.repositories.delivery import DeliveryRepositoryImpl
 from mybots.db.repositories.downloads import DownloadRepositoryImpl
 from mybots.db.repositories.jobs import JobRepositoryImpl
 from mybots.db.repositories.sources import SourceRepositoryImpl
+from mybots.db.repositories.users import UserRepository
 from mybots.delivery.handler import DeliveryJobHandler
 from mybots.delivery.reconciler import DeliveryReconciler
 from mybots.delivery.service import DeliveryService
@@ -34,24 +35,32 @@ from mybots.jobs.scheduler import JobScheduler
 from mybots.jobs.service import JobService
 from mybots.jobs.terminal import JobTerminalReconciler
 from mybots.jobs.worker import JobWorker
-from mybots.logging import configure_logging
+from mybots.logging import configure_logging, set_event_level
 from mybots.media.audio_delivery import AudioDeliveryJobHandler
 from mybots.media.derivation import AudioDerivationJobHandler
 from mybots.media.ffmpeg import FfmpegRunner
 from mybots.media.probe import MediaProbe
 from mybots.media.repository import MediaRepository
 from mybots.media.service import MediaService
+from mybots.media.video_note import VideoNoteEncoder
 from mybots.sources.access.material import CookieMaterialProvider
 from mybots.sources.access.planner import AuthAttemptPlanner
 from mybots.sources.access.pool import CookieProfileRegistry
 from mybots.sources.access.repository import AuthProfileRepository
 from mybots.sources.access.service import SourceAccessService
 from mybots.sources.backends.yt_dlp import YtDlpFetchBackend, YtDlpRunner
+from mybots.sources.bookmarks import SERVICES, BookmarkAdapter
 from mybots.sources.fetch import FetchBackendRegistry, SafeHttpFetchBackend
 from mybots.sources.generic_web import GenericWebAdapter
 from mybots.sources.instagram.adapter import InstagramAdapter
 from mybots.sources.instagram.extractor import InstagramExtractor
 from mybots.sources.instagram.fetch import InstagramFetchBackend
+from mybots.sources.public_video import (
+    PUBLIC_VIDEO_SOURCES,
+    PublicVideoAdapter,
+    PublicVideoFetchBackend,
+    PublicVideoResolver,
+)
 from mybots.sources.registry import SourceRegistry
 from mybots.sources.youtube.adapter import YouTubeAdapter
 from mybots.sources.youtube.classifier import classify_youtube_error
@@ -63,6 +72,10 @@ from mybots.telegram.delivery import TelegramDeliveryPlanner
 from mybots.telegram.gateway import TelegramGateway
 from mybots.telegram.processor import TelegramUpdateJobHandler
 from mybots.telegram.router import TelegramUpdateRouter
+from mybots.workspace.admin import read_policy
+from mybots.workspace.requests import Operations
+from mybots.workspace.runtime import Workspace
+from mybots.workspace.workers import MediaWorker
 
 log = structlog.get_logger(__name__)
 
@@ -82,6 +95,7 @@ class Runtime:
     job_worker: JobWorker
     job_workers: list[JobWorker]
     _exit_stack: AsyncExitStack
+    workspace: Workspace | None = None
 
     @classmethod
     async def create(cls) -> Runtime:
@@ -139,6 +153,8 @@ class Runtime:
                 max_bytes=settings.downloads.generic_web_max_asset_bytes
             )
             source_registry = SourceRegistry()
+            for service in SERVICES:
+                source_registry.register(BookmarkAdapter(service))
             yt_dlp_runner = YtDlpRunner(
                 metadata_timeout=settings.youtube.metadata_timeout_seconds,
                 download_timeout=settings.youtube.download_timeout_seconds,
@@ -149,10 +165,22 @@ class Runtime:
                     yt_dlp_runner,
                     settings.youtube,
                     access_service=source_access_service,
+                    http_client=safe_http_client,
                 )
             )
-            instagram = InstagramExtractor(yt_dlp_runner, source_access_service)
+            instagram = InstagramExtractor(
+                yt_dlp_runner, source_access_service, min_interval_seconds=2.0
+            )
             source_registry.register(InstagramAdapter(instagram, safe_http_client))
+            public_resolver = PublicVideoResolver(
+                yt_dlp_runner,
+                safe_http_client,
+                max_asset_bytes=settings.youtube.max_asset_bytes,
+                max_total_bytes=settings.youtube.max_total_bytes_per_item,
+                access_service=source_access_service,
+            )
+            for key in PUBLIC_VIDEO_SOURCES:
+                source_registry.register(PublicVideoAdapter(key, public_resolver))
             source_registry.register(
                 GenericWebAdapter(
                     max_items=settings.downloads.generic_web_max_resolved_items,
@@ -167,11 +195,11 @@ class Runtime:
                 source_registry.report_mismatches(await source_repo.list_all(session))
 
             fetch_backend_registry = FetchBackendRegistry()
+            ffmpeg = FfmpegRunner(settings.media.ffmpeg_bin)
+            fetch_backend_registry.register(PublicVideoFetchBackend(public_resolver, ffmpeg))
             fetch_backend_registry.register(SafeHttpFetchBackend(safe_http_client))
             fetch_backend_registry.register(
-                InstagramFetchBackend(
-                    instagram, safe_http_client, FfmpegRunner(settings.media.ffmpeg_bin)
-                )
+                InstagramFetchBackend(instagram, safe_http_client, ffmpeg)
             )
             fetch_backend_registry.register(
                 YtDlpFetchBackend(
@@ -214,12 +242,16 @@ class Runtime:
                 MediaProbe(settings.media.ffprobe_bin),
                 max_total_bytes_per_item=settings.downloads.generic_web_max_total_bytes_per_item,
                 job_service=job_service,
-                instagram_allowed_user_ids=settings.source_auth.instagram_allowed_user_ids,
+                allowed_users_by_source={
+                    "instagram": settings.source_auth.instagram_allowed_user_ids,
+                    "youtube": settings.source_auth.youtube_allowed_user_ids,
+                },
             )
             job_handler_registry.register(download_handler)
             job_handler_registry.register(AssetAcquisitionJobHandler(download_handler))
             delivery_reconciler = None
             telegram_gateway: TelegramGateway | None = None
+            workspace: Workspace | None = None
             token = settings.telegram.bot_token
             if token is not None and token.get_secret_value():
                 telegram_gateway = TelegramGateway(
@@ -230,9 +262,24 @@ class Runtime:
                     )
                 )
                 stack.push_async_callback(telegram_gateway.close)
+                async with session_factory() as db:
+                    set_event_level((await read_policy(db)).log_level)
+                workspace = Workspace(
+                    Operations(
+                        settings, download_service, job_service, delivery_service, UserRepository()
+                    ),
+                    session_factory,
+                    telegram_gateway,
+                    safe_http_client,
+                    storage_service,
+                    cookie_profile_registry,
+                )
+                job_handler_registry.register(MediaWorker(workspace, "media_edit"))
+                job_handler_registry.register(MediaWorker(workspace, "telegram_import"))
                 job_handler_registry.register(
                     TelegramUpdateJobHandler(
                         TelegramUpdateRouter(
+                            workspace=workspace,
                             session_factory=session_factory,
                             gateway=telegram_gateway,
                             download_service=download_service,
@@ -255,6 +302,9 @@ class Runtime:
                             max_upload_bytes=settings.telegram.max_upload_bytes
                         ),
                         job_service,
+                        encoder=VideoNoteEncoder(
+                            settings.media.ffmpeg_bin, settings.media.ffprobe_bin
+                        ),
                     )
                 )
                 delivery_reconciler = DeliveryReconciler(delivery_repo, job_service)
@@ -371,6 +421,7 @@ class Runtime:
                 job_worker=network_worker,
                 job_workers=job_workers,
                 _exit_stack=stack.pop_all(),
+                workspace=workspace,
             )
         except Exception:
             await stack.aclose()

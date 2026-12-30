@@ -2,6 +2,7 @@ import asyncio
 import hashlib
 from collections.abc import AsyncIterator, Mapping
 from contextlib import AsyncExitStack
+from dataclasses import replace
 from pathlib import Path
 from typing import cast
 from uuid import UUID
@@ -11,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from mybots.core.errors import PermanentJobError, RetryableJobError
 from mybots.core.types import JSONObject
+from mybots.db.models.core import TelegramChatRow, TelegramIdentityRow, UserRow
 from mybots.db.models.downloads import DownloadRequestItemRow, DownloadRequestRow
 from mybots.db.models.jobs import JobRow
 from mybots.db.models.media import MediaAssetRow, MediaOriginRow
@@ -126,7 +128,7 @@ class DownloadJobHandler:
         max_total_bytes_per_item: int | None = None,
         max_acquisition_concurrency: int = 4,
         job_service: JobService | None = None,
-        instagram_allowed_user_ids: frozenset[UUID] = frozenset(),
+        allowed_users_by_source: Mapping[str, frozenset[UUID]] | None = None,
     ) -> None:
         self.sessions = session_factory
         self.download_service = download_service
@@ -140,13 +142,25 @@ class DownloadJobHandler:
         self.max_total_bytes_per_item = max_total_bytes_per_item
         self.max_acquisition_concurrency = max_acquisition_concurrency
         self.job_service = job_service
-        self.instagram_allowed_user_ids = instagram_allowed_user_ids
+        self.allowed_users_by_source = allowed_users_by_source or {}
 
-    async def instagram_auth_allowed(self, session: AsyncSession, request_id: UUID) -> bool:
+    async def auth_allowed(self, session: AsyncSession, request_id: UUID, key: str) -> bool:
+        allowed = self.allowed_users_by_source.get(key)
+        if not allowed:
+            return False
         owner = await session.scalar(
-            select(DownloadRequestRow.user_id).where(DownloadRequestRow.id == request_id)
+            select(DownloadRequestRow.user_id)
+            .join(TelegramChatRow, TelegramChatRow.id == DownloadRequestRow.chat_id)
+            .join(UserRow, UserRow.id == DownloadRequestRow.user_id)
+            .join(TelegramIdentityRow, TelegramIdentityRow.user_id == UserRow.id)
+            .where(
+                DownloadRequestRow.id == request_id,
+                UserRow.status == "active",
+                TelegramChatRow.type == "private",
+                TelegramChatRow.telegram_chat_id == TelegramIdentityRow.telegram_user_id,
+            )
         )
-        return owner is not None and owner in self.instagram_allowed_user_ids
+        return owner in allowed
 
     @staticmethod
     def job_error(exc: Exception) -> Exception:
@@ -323,8 +337,8 @@ class DownloadJobHandler:
                         False, error_code="source_not_supported", error_message="No source adapter"
                     )
                 source, adapter = matched
-                allow_instagram_auth = source.adapter_key == "instagram" and (
-                    await self.instagram_auth_allowed(session, item.request_id)
+                allow_operator_auth = await self.auth_allowed(
+                    session, item.request_id, source.adapter_key
                 )
                 original_url, normalized_url, action = (
                     item.original_url,
@@ -339,13 +353,19 @@ class DownloadJobHandler:
                     item_id,
                     original_url,
                     normalized_url,
-                    action,
-                    allow_instagram_auth=allow_instagram_auth,
+                    {"video_note": "video", "document": "auto"}.get(action, action),
+                    allow_operator_auth=allow_operator_auth,
                 )
             )
         except Exception as exc:
             raise self.job_error(exc) from exc
         context.raise_if_cancelled()
+        if action == DownloadAction.VIDEO_NOTE.value:
+            # One note can use one video. Do not fetch every item in a playlist.
+            clip = next((entry for entry in resolved.items if entry.media_kind == "video"), None)
+            if clip is None:
+                raise PermanentJobError("No video in this post", "video_missing")
+            resolved = replace(resolved, content_type="single", items=[replace(clip, position=1)])
 
         reservations: list[tuple[FetchSpec, str, UUID, str, UUID]] = []
         consumed_bytes = 0
@@ -381,6 +401,7 @@ class DownloadJobHandler:
                     for asset in available_assets
                     if asset.variant_key in requested_keys and self._asset_file_is_valid(asset)
                 )
+                selected_ids: list[str] = []
                 if action != DownloadAction.METADATA_ONLY.value:
                     for resolved_item, media_item_id in zip(
                         resolved.items, graph.media_item_ids, strict=True
@@ -388,6 +409,12 @@ class DownloadJobHandler:
                         variant = next(
                             (value for value in resolved_item.variants if value.fetch_spec), None
                         )
+                        if (
+                            variant is None
+                            and resolved_item.metadata.get("text_only") is True
+                            and resolved.description
+                        ):
+                            continue
                         if variant is None or variant.fetch_spec is None:
                             raise ValueError("resolved item has no fetchable variant")
                         m_kind = (
@@ -405,6 +432,7 @@ class DownloadJobHandler:
                             variant.kind,
                             m_kind,
                         )
+                        selected_ids.append(str(asset.id))
                         valid_available = self._asset_file_is_valid(asset)
                         if not valid_available:
                             if asset.state == "available":
@@ -413,6 +441,21 @@ class DownloadJobHandler:
                                 (variant.fetch_spec, key, asset.id, variant.kind, media_item_id)
                             )
 
+                # Only deliver variants chosen for this request, even after other
+                # requests have saved audio derivatives or covers for the same item.
+                request_item = await session.get(DownloadRequestItemRow, item_id)
+                if request_item is not None:
+                    request_item.options = {
+                        **request_item.options,
+                        "selected_assets": [*selected_ids],
+                        "operator_auth": resolved.auth_profile is not None
+                        or any(
+                            variant.fetch_spec is not None
+                            and variant.fetch_spec.auth_profile is not None
+                            for entry in resolved.items
+                            for variant in entry.variants
+                        ),
+                    }
                 # Persist the graph and all durable children in the same transaction.
                 if self.job_service is not None and reservations:
                     request = await session.get(DownloadRequestRow, item.request_id)
@@ -436,6 +479,7 @@ class DownloadJobHandler:
                             request_item_id=item_id,
                             media_item_id=media_item_id,
                             parent_job_id=context.job.id,
+                            concurrency_key=context.job.concurrency_key,
                             max_attempts=context.job.max_attempts,
                         )
                         child_row = await session.get(JobRow, child.id)
@@ -502,16 +546,19 @@ class AssetAcquisitionJobHandler:
             )
         except (KeyError, TypeError, ValueError) as exc:
             raise PermanentJobError("Invalid asset job payload", "invalid_asset_job") from exc
-        if spec.backend_key == "instagram" and spec.auth_profile is not None:
+        if spec.auth_profile is not None:
             request_id = context.job.request_id
             async with self.download_handler.sessions() as session:
                 allowed = (
                     request_id is not None
-                    and await self.download_handler.instagram_auth_allowed(session, request_id)
+                    and spec.source_key == spec.auth_profile.source_key
+                    and await self.download_handler.auth_allowed(
+                        session, request_id, spec.auth_profile.source_key
+                    )
                 )
             if not allowed:
                 raise PermanentJobError(
-                    "This user is not authorized to use the Instagram account",
+                    "This user is not authorized to use the source account",
                     "source_access_auth_required",
                 )
         try:

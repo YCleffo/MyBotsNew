@@ -139,7 +139,7 @@ class DownloadContext:
     normalized_url: str
     action: str
     preferred_auth_profile_id: str | None = None
-    allow_instagram_auth: bool = False
+    allow_operator_auth: bool = False
 
 
 @dataclass(frozen=True, slots=True)

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from contextlib import AsyncExitStack
+from pathlib import Path
 from typing import NoReturn, cast
 from uuid import UUID
 
@@ -11,10 +13,13 @@ from mybots.core.errors import PermanentJobError, RetryableJobError
 from mybots.db.models.delivery import DeliveryItemRow
 from mybots.db.models.media import MediaAssetRow, MediaItemRow
 from mybots.db.repositories.delivery import DeliveryRepositoryImpl
+from mybots.delivery.models import Delivery, DeliveryTargetKind
 from mybots.delivery.service import DeliveryService
 from mybots.jobs.models import JobExecutionContext, JobResult
 from mybots.jobs.service import JobService
+from mybots.media.video_note import VideoNoteEncoder, VideoNoteError
 from mybots.storage.service import StorageService
+from mybots.telegram.channels import enqueue_copies, index_links, still_bound
 from mybots.telegram.delivery import (
     TelegramDeliveryAsset,
     TelegramDeliveryPlanner,
@@ -22,17 +27,9 @@ from mybots.telegram.delivery import (
 )
 from mybots.telegram.errors import TelegramApiError, TelegramTransportError
 from mybots.telegram.gateway import TelegramGateway
-
-_FAILURE_MESSAGES = {
-    "source_access_auth_required": "Для этой публикации нужен вход в аккаунт источника.",
-    "source_access_auth_expired": "Сессия источника истекла. Нужен повторный вход.",
-    "source_access_private_or_restricted": "Публикация закрыта или доступ к ней ограничен.",
-    "source_access_not_found": "Публикация удалена, устарела или недоступна.",
-    "source_access_rate_limited": "Источник ограничил число запросов. Попробуйте позже.",
-    "source_access_challenge_required": "Источник требует проверки аккаунта.",
-    "source_access_network": "Источник временно недоступен. Попробуйте позже.",
-    "source_audio_unavailable": "В публикации нет доступной аудиодорожки.",
-}
+from mybots.telegram.notes import NoteRenderer
+from mybots.workspace.failures import FAILURE_MESSAGES
+from mybots.workspace.library import index_delivery
 
 
 def _extract_actions_markup(payload: Mapping[str, object]) -> dict[str, object] | None:
@@ -51,7 +48,7 @@ def _extract_actions_markup(payload: Mapping[str, object]) -> dict[str, object] 
                 text_str = str(text) if text is not None else ""
                 buttons.append({"text": text_str, "callback_data": f"act:{token_str}"})
     if buttons:
-        return {"inline_keyboard": [buttons]}
+        return {"inline_keyboard": [buttons[i : i + 2] for i in range(0, len(buttons), 2)]}
     return None
 
 
@@ -66,8 +63,11 @@ class DeliveryJobHandler:
         storage: StorageService,
         planner: TelegramDeliveryPlanner,
         jobs: JobService,
+        *,
+        encoder: VideoNoteEncoder | None = None,
     ) -> None:
         self.jobs = jobs
+        self.notes = NoteRenderer(sessions, storage, gateway, encoder or VideoNoteEncoder())
         self.deliveries = DeliveryService(repository)
         self.sessions, self.repository, self.gateway, self.storage, self.planner = (
             sessions,
@@ -97,29 +97,17 @@ class DeliveryJobHandler:
             raise PermanentJobError("Telegram chat is missing", "delivery_target_missing")
         text = payload.get("text")
         if payload.get("message_only") == "failed":
-            text = _FAILURE_MESSAGES.get(
+            text = FAILURE_MESSAGES.get(
                 str(payload.get("error_code")), "Не удалось загрузить содержимое ссылки."
             )
-        if isinstance(text, str):
-            async with self.sessions.begin() as session:
-                if not await self.repository.begin_text_send(session, delivery_id):
-                    raise self._ambiguous_send()
-            try:
-                text_response: object = await self.gateway.send_message(
-                    chat_id,
-                    text,
-                    reply_to_message_id=delivery.reply_to_message_id,
-                    message_thread_id=delivery.message_thread_id,
-                    reply_markup=cast(dict[str, object] | None, payload.get("reply_markup")),
-                )
-            except (TelegramApiError, TelegramTransportError) as exc:
-                await self._raise_telegram_error(delivery_id, exc)
-            message_id = self._message_id(text_response)
-            async with self.sessions.begin() as session:
-                await self.repository.mark_sent(
-                    session, delivery_id, telegram_message_id=message_id
-                )
-            return JobResult(True, {"delivery_id": str(delivery_id)})
+        if (
+            isinstance(text, str)
+            or payload.get("video_note")
+            or delivery.target_kind == DeliveryTargetKind.MIRROR
+        ):
+            return await self._send_single(
+                context, delivery, chat_id, payload, text if isinstance(text, str) else None
+            )
         async with self.sessions() as session:
             rows = (
                 await session.execute(
@@ -135,7 +123,7 @@ class DeliveryJobHandler:
             TelegramDeliveryAsset(
                 str(asset.id),
                 index,
-                asset.media_kind,
+                "document" if payload.get("as_document") else asset.media_kind,
                 asset.mime_type,
                 asset.filename,
                 asset.size_bytes,
@@ -245,9 +233,109 @@ class DeliveryJobHandler:
                         queue_name=context.job.queue_name,
                     )
                 await self.repository.mark_sent(session, delivery_id)
+                await index_delivery(session, delivery_id)
+                await index_links(session, delivery, self.jobs, self.repository)
+                await enqueue_copies(session, delivery, self.jobs, self.repository)
             return JobResult(True, {"delivery_id": str(delivery_id)})
         except TelegramPlanningError as exc:
             raise PermanentJobError(str(exc), exc.code) from exc
+
+    async def _send_single(
+        self,
+        context: JobExecutionContext,
+        delivery: Delivery,
+        chat_id: int,
+        payload: Mapping[str, object],
+        text: str | None,
+    ) -> JobResult:
+        # Encode and check channel permissions before persisting the send boundary.
+        path: Path | None = None
+        ids: list[int] = []
+        sender = 0
+        async with AsyncExitStack() as stack:
+            try:
+                if delivery.target_kind == DeliveryTargetKind.MIRROR:
+                    sender = int(str(payload["from_chat"]))
+                    ids = cast(list[int], payload["message_ids"])
+                    rule = UUID(str(payload["rule"]))
+                    async with self.sessions() as session:
+                        active = await still_bound(session, delivery, rule)
+                    if not active or not await self.gateway.posting_channel(chat_id, sender):
+                        async with self.sessions.begin() as session:
+                            await self.repository.mark_cancelled(session, delivery.id)
+                        return JobResult(True, {"cancelled": True})
+                elif payload.get("video_note"):
+                    path = await stack.enter_async_context(self.notes.render(delivery, payload))
+            except VideoNoteError as exc:
+                text = str(exc)
+            except (TelegramApiError, TelegramTransportError) as exc:
+                if isinstance(exc, TelegramTransportError) or exc.retryable:
+                    raise RetryableJobError(
+                        "Telegram lookup failed",
+                        "telegram_lookup",
+                        getattr(exc, "retry_after", None),
+                    ) from None
+                if delivery.target_kind == DeliveryTargetKind.MIRROR:
+                    raise PermanentJobError(
+                        "Channel permission unavailable", "mirror_forbidden"
+                    ) from None
+                text = "Не удалось получить видео. Пришлите другой файл."
+            context.raise_if_cancelled()
+            async with self.sessions.begin() as session:
+                if delivery.target_kind == DeliveryTargetKind.MIRROR and not await still_bound(
+                    session, delivery, UUID(str(payload["rule"]))
+                ):
+                    await self.repository.mark_cancelled(session, delivery.id)
+                    return JobResult(True, {"cancelled": True})
+                if not await self.repository.begin_text_send(session, delivery.id):
+                    raise self._ambiguous_send()
+            try:
+                response: object
+                if delivery.target_kind == DeliveryTargetKind.MIRROR and not payload.get("card"):
+                    copies = await self.gateway.copy_messages(chat_id, sender, ids)
+                    if not copies or len(copies) != len(ids):
+                        raise self._ambiguous_send()
+                    for result in copies:
+                        self._message_id(result)
+                    response = copies[0]
+                elif path is not None:
+                    response = await self.gateway.send_video_note(
+                        chat_id,
+                        path,
+                        reply_to_message_id=delivery.reply_to_message_id,
+                        message_thread_id=delivery.message_thread_id,
+                    )
+                else:
+                    response = await self.gateway.send_message(
+                        chat_id,
+                        text or "Не удалось обработать запрос.",
+                        reply_to_message_id=delivery.reply_to_message_id,
+                        message_thread_id=delivery.message_thread_id,
+                        reply_markup=cast(dict[str, object] | None, payload.get("reply_markup")),
+                    )
+            except (TelegramApiError, TelegramTransportError) as exc:
+                await self._raise_telegram_error(delivery.id, exc)
+            async with self.sessions.begin() as session:
+                message_id = self._message_id(response)
+                for item in delivery.items:
+                    if path is not None:
+                        await self.repository.mark_item_sent(
+                            session, delivery.id, item.asset_id, cast(dict[str, object], response)
+                        )
+                    else:
+                        await self.repository.mark_item_failed(
+                            session,
+                            delivery.id,
+                            item.asset_id,
+                            "video_note_invalid",
+                            "Video note unavailable",
+                        )
+                await self.repository.mark_sent(
+                    session, delivery.id, telegram_message_id=message_id
+                )
+                if text and not payload.get("message_only"):
+                    await index_links(session, delivery, self.jobs, self.repository)
+        return JobResult(True, {"delivery_id": str(delivery.id)})
 
     @staticmethod
     def _ambiguous_send() -> PermanentJobError:

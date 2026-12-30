@@ -82,7 +82,7 @@ class TelegramWebAppAuthService:
         existing_session = await self._auth_repo.get_session_by_init_data_hash(
             session, validated.init_data_hash
         )
-        if existing_session is not None and existing_session.is_active:
+        if existing_session is not None:
             log.warning(
                 "webapp_init_data_replay_rejected",
                 telegram_user_id=validated.user.id,
@@ -112,6 +112,33 @@ class TelegramWebAppAuthService:
         except (UserBlockedError, UserNotFoundError) as exc:
             raise UserBlockedAuthError(f"User {user.id} is blocked or inactive.") from exc
 
+        # Serialize competing launches, including multiple simultaneous first opens.
+        if (
+            await self._auth_repo.get_session_by_init_data_hash(session, validated.init_data_hash)
+            is not None
+        ):
+            raise InitDataReplayError("Telegram launch has already been consumed.")
+        return await self._issue(
+            session, user, is_new_user, validated.init_data_hash, validated.auth_date
+        )
+
+    async def issue_for_browser(self, session: AsyncSession, user_id: UUID) -> AuthenticatedSession:
+        """The caller has consumed a short-lived ticket issued in the owner's private chat."""
+        user = await self._user_repo.get_by_id(session, user_id)
+        if not user or not user.is_active:
+            raise UserBlockedAuthError("This account is unavailable.")
+        return await self._issue(
+            session, user, False, _hash_token(secrets.token_urlsafe(32)), datetime.now(UTC)
+        )
+
+    async def _issue(
+        self,
+        session: AsyncSession,
+        user: User,
+        is_new_user: bool,
+        launch_hash: str,
+        auth_date: datetime,
+    ) -> AuthenticatedSession:
         # 5. Generate cryptographically strong opaque bearer tokens
         raw_session_token = secrets.token_urlsafe(32)
         token_hash = _hash_token(raw_session_token)
@@ -126,8 +153,8 @@ class TelegramWebAppAuthService:
             id=new_id(),
             user_id=user.id,
             token_hash=token_hash,
-            init_data_hash=validated.init_data_hash,
-            telegram_auth_date=validated.auth_date,
+            init_data_hash=launch_hash,
+            telegram_auth_date=auth_date,
             created_at=now,
             last_seen_at=now,
             expires_at=expires_at,
@@ -140,7 +167,6 @@ class TelegramWebAppAuthService:
             "webapp_session_created",
             session_id=str(persisted.id),
             user_id=str(user.id),
-            telegram_user_id=validated.user.id,
             is_new_user=is_new_user,
         )
 
@@ -185,7 +211,8 @@ class TelegramWebAppAuthService:
             raise UserBlockedAuthError(f"User {webapp_session.user_id} not found.")
 
         # Update last_seen_at
-        await self._auth_repo.touch_session(session, webapp_session.id, now)
+        if (now - webapp_session.last_seen_at).total_seconds() >= 30:
+            await self._auth_repo.touch_session(session, webapp_session.id, now)
 
         return webapp_session, user
 

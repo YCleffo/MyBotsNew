@@ -66,6 +66,7 @@ class DeliveryRepositoryImpl:
         message_thread_id: int | None,
         download_request_id: UUID | None = None,
         idempotency_key: str | None = None,
+        target_kind: DeliveryTargetKind = DeliveryTargetKind.TELEGRAM,
     ) -> Delivery:
         if idempotency_key is None and download_request_id is None:
             raise ValueError("A delivery requires a request or an idempotency key")
@@ -76,7 +77,7 @@ class DeliveryRepositoryImpl:
                 id=new_id(),
                 user_id=user_id,
                 chat_id=chat_id,
-                target_kind="telegram",
+                target_kind=target_kind.value,
                 status="pending",
                 idempotency_key=key,
                 telegram_chat_id=telegram_chat_id,
@@ -92,7 +93,7 @@ class DeliveryRepositoryImpl:
         row = (
             await session.execute(
                 select(DeliveryRow).where(
-                    DeliveryRow.target_kind == "telegram", DeliveryRow.idempotency_key == key
+                    DeliveryRow.target_kind == target_kind.value, DeliveryRow.idempotency_key == key
                 )
             )
         ).scalar_one()
@@ -176,7 +177,11 @@ class DeliveryRepositoryImpl:
     ) -> None:
         message_id = response.get("message_id")
         file = next(
-            (response.get(k) for k in ("photo", "video", "audio", "document") if response.get(k)),
+            (
+                response.get(k)
+                for k in ("photo", "video", "video_note", "audio", "document")
+                if response.get(k)
+            ),
             None,
         )
         if isinstance(file, list):

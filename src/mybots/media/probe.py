@@ -8,6 +8,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
 
+# Only local, single-file containers. Exclude playlist, concat and manifest demuxers.
+LOCAL_FORMATS = (
+    "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,flv,mpegts,mpeg,ogg,asf,"
+    "mp3,aac,wav,flac,ape,amr,ac3,aiff,opus,mjpeg,png_pipe,jpeg_pipe,webp_pipe,gif,bmp_pipe,avif"
+)
+
 
 class MediaProbeError(RuntimeError):
     pass
@@ -72,11 +78,16 @@ class MediaProbe:
         self.ffprobe_bin = ffprobe_bin
         self.timeout_seconds = timeout_seconds
 
-    async def probe(self, path: Path) -> dict[str, Any]:
+    async def probe(self, path: Path, *, local_media: bool = False) -> dict[str, Any]:
         process = await asyncio.create_subprocess_exec(
             self.ffprobe_bin,
             "-v",
             "error",
+            *(
+                ["-protocol_whitelist", "file", "-format_whitelist", LOCAL_FORMATS]
+                if local_media
+                else []
+            ),
             "-print_format",
             "json",
             "-show_format",
