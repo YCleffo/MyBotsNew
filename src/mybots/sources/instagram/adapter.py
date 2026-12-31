@@ -130,11 +130,13 @@ class InstagramAdapter:
         media_rows = entries(info, target)
         items: list[ResolvedItem] = []
         for identifier, row in media_rows:
-            choice = choose_media(row, kind, action)
+            choice = choose_media(row, kind, action, context.video_quality)
             if choice is None:
                 continue
             variants: list[MediaVariant] = []
             if action != "metadata_only":
+                if choice.kind == "video" and not is_collection and profile is None:
+                    self.extractor.remember_clip(target.url, context.video_quality, choice)
                 # A file download must not reuse an iPhone conversion or replace it in cache.
                 keep_video = context.as_document and choice.kind == "video"
                 variants.append(
@@ -154,7 +156,7 @@ class InstagramAdapter:
                             source_key=self.key,
                             max_bytes=MAX_ASSET_BYTES,
                             auth_profile=profile,
-                        ),
+                        ).with_video_quality(choice.kind, context.video_quality),
                     )
                 )
             items.append(

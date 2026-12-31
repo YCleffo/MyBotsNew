@@ -32,16 +32,30 @@ ADMIN_COMMANDS = {
     "/admin",
 }
 
-_ARCHIVE_HELP = "/mon · /moff — архив аудио и ссылок\n"
 ADMIN_HELP = (
     "<b>Управление ботом</b>\n"
+    "/guide — мой гид · /guide user — версия для пересылки\n"
     "/users · /user ID · /searchusername имя\n"
-    "/user_on ID · /user_off ID · /approve · /tgn\n"
-    "/cookie — состояние доступа к источникам\n"
-    "/off · /on — отложить или возобновить новые загрузки\n"
-    + _ARCHIVE_HELP
-    + "/log 0–3 — подробность журнала"
+    "/approve ID · /approve · /tgn · /user_on ID · /user_off ID\n"
+    "/cookie — профили доступа · /log — текущий уровень журнала"
 )
+
+
+def admin_help(*, owner: bool, telegram_only: bool) -> str:
+    if not owner:
+        return ADMIN_HELP
+    archive = "" if telegram_only else "\n/mon · /moff — архив аудио и ссылок"
+    return (
+        ADMIN_HELP + "\n\n<b>Владелец</b>\n"
+        "/off · /on — отложить или возобновить загрузки\n"
+        "/log 0–3 — изменить уровень журнала"
+        + archive
+        + "\n/logs · /logs ID · /errors · /stats · /stats 24h · /user ID\n"
+        "Для файла добавьте txt или csv, например /stats 24h csv.\n"
+        "/pc_status · /pc_60 · /pc_auto · /pc_on · /pc_off — помощь ПК"
+    )
+
+
 PAGES = {
     "/app": "",
     "/gallery": "",
@@ -154,12 +168,7 @@ async def handle_admin(
             + "\nПроверка локальных файлов, без запросов к сайтам."
         )
     if name == "/admin":
-        help_text = ADMIN_HELP
-        if actor.owner:
-            help_text += "\n/pc_status · /pc_60 · /pc_auto · /pc_on · /pc_off — помощь домашнего ПК"
-        if ws.ops.settings.runtime.telegram_only:
-            return help_text.replace(_ARCHIVE_HELP, "")
-        return help_text
+        return admin_help(owner=actor.owner, telegram_only=ws.ops.settings.runtime.telegram_only)
     if name == "/log" and arg not in ("0", "1", "2", "3"):
         return f"Уровень — {actor.policy.log_level}. Используйте /log 0, 1, 2 или 3."
     change = (

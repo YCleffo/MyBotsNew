@@ -78,6 +78,7 @@ class AudioDeliveryJobHandler:
                     output=output,
                 )
             context.raise_if_cancelled()
+            size = output.stat().st_size
             await self.gateway.send_audio(
                 chat_id,
                 output,
@@ -94,7 +95,7 @@ class AudioDeliveryJobHandler:
             raise self._telegram_error(exc) from exc
         finally:
             output.unlink(missing_ok=True)
-        return JobResult(True, {"source_asset_id": str(asset_id)})
+        return JobResult(True, {"source_asset_id": str(asset_id), "files": 1, "size_bytes": size})
 
     async def execute(
         self, context: JobExecutionContext, payload: Mapping[str, object]
@@ -136,6 +137,7 @@ class AudioDeliveryJobHandler:
             duration = max(1, (duration_ms + 500) // 1000) if duration_ms else None
             title, performer = item.title, item.author_name
             cached = await session.get(TelegramFileCacheRow, asset.id)
+            size = asset.size_bytes
             asset_id, storage_key = asset.id, asset.storage_key
             file_id = cached.file_id if cached is not None else None
             caption = None
@@ -217,7 +219,7 @@ class AudioDeliveryJobHandler:
                         "chat": chat_id,
                     },
                 )
-        return JobResult(True, {"asset_id": str(asset_id)})
+        return JobResult(True, {"asset_id": str(asset_id), "files": 1, "size_bytes": size})
 
     @staticmethod
     def _file_id(response: object) -> str | None:

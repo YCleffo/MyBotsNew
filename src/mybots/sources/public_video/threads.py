@@ -12,6 +12,7 @@ from typing import cast
 from urllib.parse import urlsplit
 
 from mybots.core.errors import PermanentJobError
+from mybots.downloads.quality import VideoQuality
 from mybots.sources.public_video.catalog import MAX_ITEMS, SITES, Target, parse_url
 from mybots.storage.http import SafeHttpClient, UnsafeDestinationError
 
@@ -21,6 +22,12 @@ class ThreadMedia:
     id: str
     video: str | None
     image: str | None
+    versions: tuple[tuple[int, int, str], ...] = ()
+
+    def select_video(self, quality: VideoQuality) -> str | None:
+        if not self.versions:
+            return self.video
+        return max(self.versions, key=lambda row: quality.rank(row[0], row[1]))[2]
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,14 +73,18 @@ def _entries(value: object) -> list[object]:
     return cast(list[object], value) if isinstance(value, list) else []
 
 
-def _largest(rows: object) -> str | None:
-    sizes: list[tuple[int, str]] = []
+def _versions(rows: object) -> tuple[tuple[int, int, str], ...]:
+    sizes: list[tuple[int, int, str]] = []
     for entry in _entries(rows):
         row = _record(entry)
         if url := _media_url(row.get("url")):
             w, h = row.get("width"), row.get("height")
-            sizes.append((w * h if isinstance(w, int) and isinstance(h, int) else 0, url))
-    return max(sizes)[1] if sizes else None
+            sizes.append((w if isinstance(w, int) else 0, h if isinstance(h, int) else 0, url))
+    return tuple(sizes)
+
+
+def _largest(versions: tuple[tuple[int, int, str], ...]) -> str | None:
+    return max(versions, key=lambda row: row[0] * row[1])[2] if versions else None
 
 
 class _PostParser(HTMLParser):
@@ -128,8 +139,9 @@ def parse_post(body: bytes, code: str) -> Post:
     media: list[ThreadMedia] = []
     for item in rows:
         row = _record(item)
-        video = _largest(row.get("video_versions"))
-        image = _largest(_record(row.get("image_versions2")).get("candidates"))
+        versions = _versions(row.get("video_versions"))
+        video = _largest(versions)
+        image = _largest(_versions(_record(row.get("image_versions2")).get("candidates")))
         if not post:
             video = _media_url(tags.get("og:video:secure_url") or tags.get("og:video"))
             image = _media_url(tags.get("og:image"))
@@ -138,7 +150,7 @@ def parse_post(body: bytes, code: str) -> Post:
         # Stable item identity, independent of signed query values and carousel order.
         raw_id = str(row.get("pk") or row.get("id") or urlsplit(video or image or "").path)
         identifier = hashlib.sha256(raw_id.encode()).hexdigest()[:24]
-        media.append(ThreadMedia(identifier, video, image))
+        media.append(ThreadMedia(identifier, video, image, versions))
     return Post(
         tags.get("og:title", "")[:1000],
         str(_record(post.get("caption")).get("text") or tags.get("og:description", ""))[:4000],

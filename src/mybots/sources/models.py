@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 from uuid import UUID
 
 from mybots.core.types import JSONObject
+from mybots.downloads.quality import VideoQuality
 
 if TYPE_CHECKING:
     from mybots.sources.access.models import AuthProfileRef
@@ -141,6 +142,7 @@ class DownloadContext:
     preferred_auth_profile_id: str | None = None
     allow_operator_auth: bool = False
     as_document: bool = False
+    video_quality: VideoQuality = VideoQuality.MEDIUM
 
 
 @dataclass(frozen=True, slots=True)

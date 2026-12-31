@@ -10,7 +10,10 @@ from sqlalchemy import select
 from sqlalchemy import text as sql_text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from mybots.activity import public_source
+from mybots.config import load_settings
 from mybots.core.errors import PermanentJobError, RetryableJobError
+from mybots.core.types import JSONObject
 from mybots.db.models.delivery import DeliveryItemRow
 from mybots.db.models.media import MediaAssetRow, MediaItemRow
 from mybots.db.models.telegram import TelegramUpdateRow
@@ -34,8 +37,10 @@ from mybots.telegram.delivery import (
 )
 from mybots.telegram.errors import TelegramApiError, TelegramTransportError
 from mybots.telegram.gateway import TelegramGateway
+from mybots.telegram.guides import requested_guide
 from mybots.telegram.models import parse_update
 from mybots.telegram.notes import NoteRenderer
+from mybots.telegram.reports import requested_report
 from mybots.telegram.song import own_audio
 from mybots.workspace.assets import display_name
 from mybots.workspace.failures import FAILURE_MESSAGES
@@ -50,7 +55,9 @@ def _delivery_mime_type(asset: MediaAssetRow) -> str | None:
         if (
             asset.media_kind == "video"
             and asset.container in {"mov", "mp4"}
-            and (asset.video_codec == "h264" or asset.variant_key == "instagram_video_file")
+            and (
+                asset.video_codec == "h264" or asset.variant_key.startswith("instagram_video_file")
+            )
         ):
             return "video/mp4"
         if asset.media_kind == "audio" and asset.container == "mp3" and asset.audio_codec == "mp3":
@@ -327,7 +334,19 @@ class DeliveryJobHandler:
                 await enqueue_copies(session, delivery, self.jobs, self.repository)
             if not save and delivery.download_request_id:
                 await release_transient(self.sessions, self.storage, delivery.download_request_id)
-            return JobResult(True, {"delivery_id": str(delivery_id)})
+            return JobResult(
+                True,
+                {
+                    "delivery_id": str(delivery_id),
+                    "files": len(rows),
+                    **(
+                        {"public_url": public_source(rows[0][2].canonical_url)}
+                        if payload.get("library_track") and len(rows) == 1
+                        else {}
+                    ),
+                    "size_bytes": sum(a.size_bytes or 0 for _, a, _ in rows),
+                },
+            )
         except TelegramPlanningError as exc:
             raise PermanentJobError(str(exc), exc.code) from exc
 
@@ -343,6 +362,15 @@ class DeliveryJobHandler:
         path: Path | None = None
         note_url: str | None = None
         guide = payload.get("guide")
+        report = None
+        if isinstance(report_id := payload.get("report_update"), int):
+            if delivery.target_kind != DeliveryTargetKind.TELEGRAM:
+                raise PermanentJobError("Report target unavailable", "delivery_disabled")
+            async with self.sessions() as db:
+                report = await requested_report(
+                    db, report_id, chat_id, delivery.user_id, load_settings().telegram.owner_id
+                )
+        outcome: JSONObject = {"delivery_id": str(delivery.id)}
         audio: str | None = None
         if isinstance(update_id := payload.get("song_update"), int):
             async with self.sessions() as db:
@@ -365,13 +393,13 @@ class DeliveryJobHandler:
             if supplied and matches and matches[0].rank(set(query.split())) == 100:
                 audio = supplied
                 text = matches[0].caption
+                outcome["public_url"] = public_source(matches[0].url)
             elif matches:
                 text += "\n\nЧтобы получить своё аудио с источником, ответьте на него командой /song с названием и исполнителем."
         manual: Path | None = None
-        if guide in ("md", "txt"):
-            manual = Path(__file__).parents[1] / "telegram" / f"MyBots.{guide}"
-            if not manual.is_file():
-                raise PermanentJobError("Guide missing", "asset_file_missing")
+        if guide is not None:
+            async with self.sessions() as db:
+                manual, text = await requested_guide(db, delivery, chat_id, guide)
         ids: list[int] = []
         sender = 0
         async with AsyncExitStack() as stack:
@@ -399,6 +427,7 @@ class DeliveryJobHandler:
                         if aid in links:
                             note_url = links[aid].url
                     path = await stack.enter_async_context(self.notes.render(delivery, payload))
+                    outcome.update(files=1, size_bytes=path.stat().st_size)
             except VideoNoteError as exc:
                 text = str(exc)
                 if delivery.download_request_id:
@@ -434,6 +463,11 @@ class DeliveryJobHandler:
                     for result in copies:
                         self._message_id(result)
                     response = copies[0]
+                    outcome["files"] = len(copies)
+                elif report is not None:
+                    response = await self.gateway.send_private_report(
+                        chat_id, report.message, report.filename, report.content
+                    )
                 elif manual is not None:
                     response = await self.gateway.send_document(chat_id, manual, caption=text)
                 elif audio:
@@ -458,6 +492,11 @@ class DeliveryJobHandler:
                     )
             except (TelegramApiError, TelegramTransportError) as exc:
                 await self._raise_telegram_error(delivery.id, exc)
+            if payload.get("video_note") and path is None:
+                outcome["activity_error"] = "video_note_invalid"
+            if audio:
+                outcome["files"] = 1
+                outcome["size_bytes"] = self._audio_size(response)
             async with self.sessions.begin() as session:
                 message_id = self._message_id(response)
                 for item in delivery.items:
@@ -476,7 +515,7 @@ class DeliveryJobHandler:
                 await self.repository.mark_sent(
                     session, delivery.id, telegram_message_id=message_id
                 )
-                if text and not payload.get("message_only"):
+                if text and report is None and not payload.get("message_only"):
                     await index_links(
                         session,
                         delivery,
@@ -486,7 +525,17 @@ class DeliveryJobHandler:
                     )
         if self.storage.telegram_only and delivery.download_request_id:
             await release_transient(self.sessions, self.storage, delivery.download_request_id)
-        return JobResult(True, {"delivery_id": str(delivery.id)})
+        return JobResult(True, outcome)
+
+    @staticmethod
+    def _audio_size(response: object) -> int | None:
+        if not isinstance(response, dict):
+            return None
+        audio = cast(Mapping[str, object], response).get("audio")
+        if not isinstance(audio, dict):
+            return None
+        size = cast(Mapping[str, object], audio).get("file_size")
+        return size if isinstance(size, int) else None
 
     @staticmethod
     def _ambiguous_send() -> PermanentJobError:

@@ -288,3 +288,56 @@ async def test_interruption_falls_back_once(tmp_path: Path, failure: str) -> Non
         info = normalize_ffprobe(await engine.probe.probe(out))
         assert info.duration_ms == 500 and info.width == info.height == 640
     assert not await asyncio.to_thread(lambda: list(tmp_path.glob("mybots-pc-*")))
+
+
+async def test_ready_mp4_skips_processing_only_when_it_fits(tmp_path: Path) -> None:
+    runner = FfmpegRunner()
+    engine = VideoEngine()
+    path = tmp_path / "fast.mp4"
+    await runner.run(
+        [
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=red:s=800x450:r=5:d=1",
+            "-f",
+            "lavfi",
+            "-i",
+            "anullsrc=d=1",
+            "-c:v",
+            "libx264",
+            "-c:a",
+            "aac",
+            "-movflags",
+            "+faststart",
+            str(path),
+        ]
+    )
+    info = normalize_ffprobe(await engine.probe.probe(path), "video/mp4")
+    storage = StorageService(tmp_path)
+    assert (
+        await prepare_apple_media(
+            path,
+            "video",
+            info,
+            ffmpeg=runner,
+            storage=storage,
+            video=engine,
+            max_bytes=1024 * 1024,
+            short_edge=720,
+        )
+        is None
+    )
+    resized = await prepare_apple_media(
+        path,
+        "video",
+        info,
+        ffmpeg=runner,
+        storage=storage,
+        video=engine,
+        max_bytes=1024 * 1024,
+        short_edge=360,
+    )
+    assert resized
+    actual = normalize_ffprobe(await engine.probe.probe(resized))
+    assert (actual.width, actual.height, actual.audio_codec) == (640, 360, "aac")

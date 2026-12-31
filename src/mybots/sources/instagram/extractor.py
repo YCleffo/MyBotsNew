@@ -10,6 +10,7 @@ from time import monotonic
 from typing import cast
 
 from mybots.core.errors import PermanentJobError, RetryableJobError
+from mybots.downloads.quality import VideoQuality
 from mybots.sources.access.models import (
     AuthProfileRef,
     FailureScope,
@@ -183,7 +184,9 @@ class MediaChoice:
     extract_audio: bool = False
 
 
-def choose_media(info: Mapping[str, object], kind: str, action: str) -> MediaChoice | None:
+def choose_media(
+    info: Mapping[str, object], kind: str, action: str, preset: VideoQuality = VideoQuality.MEDIUM
+) -> MediaChoice | None:
     formats = [
         row
         for row in records(info.get("formats"))
@@ -214,12 +217,13 @@ def choose_media(info: Mapping[str, object], kind: str, action: str) -> MediaCho
     if videos and action != "image":
         # At equal quality keep the original muxed file. Merge only when it adds
         # available quality or preserves audio from a separate stream.
+        has_sound = any(item[2] for item in videos)
         ranked = [
-            (quality, sound, url)
+            (preset.rank(quality[1], quality[0]), sound, quality[2], url)
             for quality, url, sound in videos
-            if sound or audio or not any(item[2] for item in videos)
+            if sound or audio or not has_sound
         ]
-        _, sound, url = max(ranked)
+        _, sound, _, url = max(ranked)
         return MediaChoice(url, "video", max(audio)[1] if not sound and audio else None)
     if videos or kind not in {"p", "carousel"} or action == "video":
         return None
@@ -254,6 +258,17 @@ class InstagramExtractor:
         self._interval = min_interval_seconds
         self._next_start = 0.0
         self._start_lock = Lock()
+        self._public_clips: dict[tuple[str, VideoQuality], tuple[float, MediaChoice]] = {}
+
+    def remember_clip(self, url: str, quality: VideoQuality, choice: MediaChoice) -> None:
+        # Signed URLs only live in this process. A retry always resolves afresh.
+        if len(self._public_clips) >= 32:
+            self._public_clips.pop(next(iter(self._public_clips)))
+        self._public_clips[url, quality] = (monotonic() + 15, choice)
+
+    def take_clip(self, url: str, quality: VideoQuality) -> MediaChoice | None:
+        cached = self._public_clips.pop((url, quality), None)
+        return cached[1] if cached and cached[0] > monotonic() else None
 
     async def _before_request(self, *, cooldown_checked: bool = False) -> None:
         """Space starts across refreshes, extraction attempts and direct HTTP calls."""

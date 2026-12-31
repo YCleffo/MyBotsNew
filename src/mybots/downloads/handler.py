@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import cast
 from uuid import UUID
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, true
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from mybots.core.errors import PermanentJobError, RetryableJobError
@@ -17,6 +17,7 @@ from mybots.db.models.downloads import DownloadRequestItemRow, DownloadRequestRo
 from mybots.db.models.jobs import JobRow
 from mybots.db.models.media import MediaAssetRow, MediaOriginRow
 from mybots.downloads.models import DownloadAction, DownloadItemStatus
+from mybots.downloads.quality import VideoQuality
 from mybots.downloads.service import DownloadRequestService
 from mybots.jobs.models import JobExecutionContext, JobResourceClass, JobResult
 from mybots.jobs.service import JobService
@@ -237,9 +238,7 @@ class DownloadJobHandler:
             context.raise_if_cancelled()
             final_path = self.storage.resolve_path(storage_key)
             temporary: Path | None = None
-            convert = (
-                kind in {"video", "audio"} and spec.metadata.get("preserve_original") is not True
-            )
+            convert = kind in {"video", "audio"}
             if final_path.is_file():
                 inspection = await self._inspect(final_path, kind, None)
                 if self.ffmpeg is not None and convert:
@@ -249,6 +248,8 @@ class DownloadJobHandler:
                         inspection,
                         ffmpeg=self.ffmpeg,
                         video=self.video,
+                        short_edge=spec.video_quality.edge,
+                        preserve_original=spec.metadata.get("preserve_original") is True,
                         storage=self.storage,
                         max_bytes=spec.max_bytes,
                     )
@@ -293,6 +294,8 @@ class DownloadJobHandler:
                         inspection,
                         ffmpeg=self.ffmpeg,
                         video=self.video,
+                        short_edge=spec.video_quality.edge,
+                        preserve_original=spec.metadata.get("preserve_original") is True,
                         storage=self.storage,
                         max_bytes=spec.max_bytes,
                     )
@@ -314,11 +317,12 @@ class DownloadJobHandler:
                     if request_item_id is not None and total_limit is not None:
                         # Cross-worker collection budget: lock the request item,
                         # then count committed sibling assets before finalizing.
-                        await session.execute(
-                            select(DownloadRequestItemRow.id)
-                            .where(DownloadRequestItemRow.id == request_item_id)
-                            .with_for_update()
+                        item = await session.get_one(
+                            DownloadRequestItemRow, request_item_id, with_for_update=True
                         )
+                        # Only siblings chosen for this request consume its budget.
+                        # The library may hold other resolutions of the same video.
+                        selected = item.options.get("selected_assets")
                         consumed = await session.scalar(
                             select(func.coalesce(func.sum(MediaAssetRow.size_bytes), 0)).where(
                                 MediaAssetRow.media_item_id.in_(
@@ -328,6 +332,9 @@ class DownloadJobHandler:
                                 ),
                                 MediaAssetRow.state == "available",
                                 MediaAssetRow.id != asset_id,
+                                MediaAssetRow.id.in_([UUID(str(a)) for a in selected])
+                                if isinstance(selected, list)
+                                else true(),
                             )
                         )
                         if int(consumed or 0) + size_bytes > total_limit:
@@ -407,6 +414,7 @@ class DownloadJobHandler:
                     {"video_note": "video", "document": "auto"}.get(action, action),
                     allow_operator_auth=allow_operator_auth,
                     as_document=action == DownloadAction.DOCUMENT.value,
+                    video_quality=VideoQuality.stored(item.options.get("video_quality")),
                 )
             )
         except Exception as exc:

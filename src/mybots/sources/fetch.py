@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 from contextlib import AbstractAsyncContextManager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Protocol
 
 from mybots.core.types import JSONObject
+from mybots.downloads.quality import VideoQuality
 from mybots.sources.access.models import AuthProfileRef
 from mybots.sources.instagram.urls import validate_unscoped_destination
 from mybots.storage.http import SafeHttpClient, StreamResponse
@@ -32,6 +33,19 @@ class FetchSpec:
     max_bytes: int | None = None
     auth_profile: AuthProfileRef | None = None
     source_key: str | None = None
+
+    def with_video_quality(self, kind: str, quality: VideoQuality) -> FetchSpec:
+        if kind != "video":
+            return self
+        return replace(
+            self,
+            variant_key=quality.variant(self.variant_key),
+            metadata={**self.metadata, "video_quality": quality.value},
+        )
+
+    @property
+    def video_quality(self) -> VideoQuality:
+        return VideoQuality.stored(self.metadata.get("video_quality"))
 
 
 class FetchBackend(Protocol):

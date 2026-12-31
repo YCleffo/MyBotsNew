@@ -27,10 +27,12 @@ from mybots.db.repositories.delivery import DeliveryRepositoryImpl
 from mybots.db.repositories.users import UserRepository
 from mybots.delivery.service import DeliveryService
 from mybots.downloads.models import DownloadAction
+from mybots.downloads.quality import VideoQuality
 from mybots.downloads.service import DownloadRequestService
 from mybots.downloads.url_extractor import extract_urls
 from mybots.jobs.models import JobResourceClass
 from mybots.jobs.service import JobService
+from mybots.journal import received
 from mybots.media.video_note import VideoNoteError
 from mybots.sources.songs import song_query
 from mybots.telegram.attribution import asset_links
@@ -39,14 +41,17 @@ from mybots.telegram.cleanup import enqueue_cleanup
 from mybots.telegram.commands import (
     FAST_COMMANDS,
     LIBRARY_COMMANDS,
+    REPORT_COMMANDS,
     ParsedCommand,
     help_text,
     parse_command,
+    split_quality,
     tagged_action,
 )
 from mybots.telegram.errors import TelegramApiError, TelegramTransportError
 from mybots.telegram.gallery import gallery_command
 from mybots.telegram.gateway import TelegramGateway
+from mybots.telegram.guides import guide_request
 from mybots.telegram.models import (
     TelegramCallbackQuery,
     TelegramMessage,
@@ -54,6 +59,7 @@ from mybots.telegram.models import (
     parse_update,
 )
 from mybots.telegram.notes import attached_video, clip_options
+from mybots.telegram.reports import parse_report
 from mybots.telegram.repository import TelegramUpdateRepository
 from mybots.telegram.song import library_song, own_audio
 from mybots.telegram.workspace_commands import (
@@ -126,6 +132,7 @@ class TelegramUpdateRouter:
 
     async def process_persisted(self, update_id: int) -> None:
         callback_info: tuple[TelegramUpdate, TelegramCallbackQuery] | None = None
+        incoming: tuple[int, str | None, str, list[str]] | None = None
         progress: Target | None = None
         async with self._session_factory() as session:
             async with session.begin():
@@ -155,6 +162,13 @@ class TelegramUpdateRouter:
                         return
                     command = parse_command(message.text or "")
                     urls = extract_urls(message.text or "")
+                    if private and (urls or command):
+                        incoming = (
+                            message.from_user.id,
+                            message.from_user.username,
+                            command.name if command else "",
+                            urls,
+                        )
                     reply_id: int | None = message.message_id
                     try:
                         actor = await actor_for(session, user.id, self._owner)
@@ -211,6 +225,8 @@ class TelegramUpdateRouter:
                         )
                     await self._updates.mark_processed(session, update.update_id)
 
+        if incoming:
+            received(*incoming)
         if progress is not None:
             try:
                 async with asyncio.timeout(3):
@@ -540,7 +556,7 @@ class TelegramUpdateRouter:
                 return "Медиатека отключена. Пришлите ссылку для загрузки в этот чат. Каналы — /mirrors."
             if name in ("/start", "/help"):
                 return self._help + (
-                    "\n\n/admin — управление ботом"
+                    "\n\n/admin — управление · /guide — мой гид · /guide user — для пользователей"
                     if actor.admin and message.chat.type == "private"
                     else ""
                 )
@@ -581,6 +597,24 @@ class TelegramUpdateRouter:
                 return await gallery_command(
                     session, self._ops, actor, target, name, command.argument
                 )
+            if name in REPORT_COMMANDS and (name != "/user" or actor.owner):
+                private_only(message)
+                actor.manage(owner=True)
+                query = parse_report(command)
+                await self._delivery.enqueue_telegram_text(
+                    session,
+                    self._jobs,
+                    key=f"telegram_response:{self._bot_key}:{target.update_id}",
+                    user_id=user_id,
+                    chat_id=target.chat_id,
+                    telegram_chat_id=target.telegram_id,
+                    reply_to_message_id=None,
+                    message_thread_id=None,
+                    text="Отчёт MyBots",
+                    report_update=target.update_id,
+                    queue_name="default" if query.format else "commands",
+                )
+                return None
             if name in ADMIN_COMMANDS:
                 private_only(message)
                 if not ws:
@@ -620,10 +654,12 @@ class TelegramUpdateRouter:
                     telegram_chat_id=target.telegram_id,
                     reply_to_message_id=target.reply_id,
                     message_thread_id=target.thread_id,
-                    text="Поиск трека" if song else "MyBots · Все команды и примеры",
+                    text="Поиск трека" if song else "Гид MyBots",
                     song_update=target.update_id if song else None,
                     queue_name="songs" if song else "default",
-                    guide=None if song else ("md" if name == "/guide_md" else "txt"),
+                    guide=None
+                    if song
+                    else guide_request(command, telegram_only=self._telegram_only),
                 )
                 return None
             if name == "/search":
@@ -653,10 +689,13 @@ class TelegramUpdateRouter:
                 )
             if command.action == DownloadAction.VIDEO_NOTE:
                 urls = extract_urls(command.argument)
-                start, duration = clip_options(command.argument, urls)
+                argument, quality = (
+                    self._quality(command.argument) if urls else (command.argument, None)
+                )
+                start, duration = clip_options(argument, urls)
                 if urls:
                     return await self._submit(
-                        session, actor, target, urls[0], command.action, start, duration
+                        session, actor, target, urls[0], command.action, start, duration, quality
                     )
                 if not attached_video(message.raw or {}):
                     return "Ответьте на видео командой /circle или пришлите /circle со ссылкой. Пример отрезка — <code>/circle 0:15 20</code>."
@@ -719,6 +758,13 @@ class TelegramUpdateRouter:
             source={"start": start, "duration": duration, "update_id": target.update_id},
         )
 
+    @staticmethod
+    def _quality(value: str) -> tuple[str, VideoQuality]:
+        try:
+            return split_quality(value)
+        except ValueError as exc:
+            raise Problem("Укажи одно качество на сообщение — @s, @m, @h или @max.") from exc
+
     async def _submit(
         self,
         db: AsyncSession,
@@ -728,11 +774,14 @@ class TelegramUpdateRouter:
         action: DownloadAction | None,
         start: int = 0,
         duration: int = 60,
+        quality: VideoQuality | None = None,
     ) -> str | None:
         if len(value) > 4096:
             raise Problem("Разделите сообщение на части до 4096 символов.")
         item = Submit(text=value, action=action, key=uuid4(), start=start, duration=duration)
-        result = await self._ops.submit(db, actor, item, target)
+        result = await self._ops.submit(
+            db, actor, item, target, quality=quality or self._quality(value)[1]
+        )
         if result.deferred:
             return "Загрузка отложена. Она запустится автоматически после обслуживания."
         return None

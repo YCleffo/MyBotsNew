@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import time
 import uuid
+from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING
 
 import structlog
@@ -53,6 +54,8 @@ class JobWorker:
         queue_name: str | None = None,
         job_types: frozenset[str] | None = None,
         load_limits: LoadLimits | None = None,
+        record_job: Callable[[async_sessionmaker[AsyncSession], Job], Awaitable[None]]
+        | None = None,
     ) -> None:
         self._session_factory = session_factory
         self._repo = repository
@@ -68,6 +71,7 @@ class JobWorker:
         self._queue_name = queue_name
         self._types = job_types
         self._limits = load_limits
+        self._record_job = record_job
 
         self._running = False
         self._main_task: asyncio.Task[None] | None = None
@@ -244,6 +248,7 @@ class JobWorker:
             self._heartbeat_loop(job.id, lease_token, heartbeat_stop_event, context)
         )
 
+        succeeded = False
         try:
             handler = self._registry.require(job.type)
             # E14: Enforce execution timeout if timeout_seconds is set
@@ -266,6 +271,7 @@ class JobWorker:
                         await self._repo.complete(session, job.id, lease_token, result.data)
                         if self._terminal_observer is not None:
                             await self._terminal_observer.reconcile_job(session, job.id)
+                succeeded = True
                 log.info("job_succeeded", job_id=str(job.id), job_type=job.type)
             else:
                 retry_delay = (
@@ -358,6 +364,17 @@ class JobWorker:
                     await heartbeat_task
                 except asyncio.CancelledError:
                     pass
+
+        # Plain text replies are covered by the incoming command log.
+        media_delivery = job.type == "delivery" and (
+            job.request_id
+            or any(
+                key in job.payload
+                for key in ("video_note", "from_chat", "song_update", "library_track")
+            )
+        )
+        if self._record_job and (not succeeded or media_delivery or job.type == "audio_send"):
+            await self._record_job(self._session_factory, job)
 
     async def _fail_and_reconcile(
         self,

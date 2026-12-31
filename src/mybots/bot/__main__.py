@@ -12,6 +12,7 @@ from mybots.telegram.client import TelegramBotApiClient
 from mybots.telegram.gateway import TelegramGateway
 from mybots.telegram.ingress import TelegramIngress
 from mybots.telegram.polling import POLL_HEARTBEAT, TelegramPollingService
+from mybots.telegram.progress import TelegramProgress
 
 
 async def run() -> None:
@@ -76,6 +77,8 @@ async def run() -> None:
                     except NotImplementedError:
                         pass
                 task = asyncio.create_task(poller.run())
+                progress = TelegramProgress(runtime.session_factory, gateway, runtime.job_service)
+                notices = asyncio.create_task(progress.run(stop), name="telegram-progress")
                 stop_task = asyncio.create_task(stop.wait())
                 watched = {task, stop_task}
                 web = None
@@ -97,11 +100,13 @@ async def run() -> None:
                     if web:
                         web.cancel()
                         await asyncio.gather(web, return_exceptions=True)
+                    stop.set()
                     stop_task.cancel()
                     poller.stop()
                     task.cancel()
                     with suppress(asyncio.CancelledError):
                         await task
+                    await notices
                     POLL_HEARTBEAT.unlink(missing_ok=True)
             finally:
                 # Advisory locks are session-scoped. Close the physical connection

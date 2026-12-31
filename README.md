@@ -1,12 +1,23 @@
 # MyBots
 
-MyBots downloads media from public links and sends the result to Telegram. The service includes a personal gallery, video notes, YouTube search and optional source-specific channels. See the [Russian command guide](docs/TELEGRAM.md) for the source catalog, examples and limits.
+[Документация на русском](docs/PROJECT.ru.md) · [English documentation](docs/PROJECT.en.md)
 
-Справочник Telegram для телефона · [TXT](src/mybots/telegram/MyBots.txt) · [Markdown](src/mybots/telegram/MyBots.md) · команды `/guide` и `/guide_md`.
+MyBots delivers media from links to Telegram private chats and, when enabled, to a user's own channels. Choose a Telegram-only installation with temporary media or enable the persistent library and optional Vue Mini App. PostgreSQL stores the queue and request history.
 
-Instagram supports Reels, photo and video posts, and ordered mixed carousels. Individual video Stories require an authorized operator session. See [Source Access & Cookies](docs/SOURCE_ACCESS.md) for setup and [Testing](docs/TESTING.md) for the optional Instagram smoke.
+## Гиды для Telegram
+
+В личном чате `/guide` выдаёт один TXT по роли, `/guide_md` — Markdown. Для пересылки клиенту запроси `/guide user` или `/guide_md user`. Для медиатеки в полном режиме есть `/guide library`.
+
+| Гид | TXT | Markdown |
+| --- | --- | --- |
+| Пользователь | [TXT](src/mybots/telegram/MyBots.txt) | [MD](src/mybots/telegram/MyBots.md) |
+| Администратор | [TXT](src/mybots/telegram/MyBots-Admin.txt) | [MD](src/mybots/telegram/MyBots-Admin.md) |
+| Владелец | [TXT](src/mybots/telegram/MyBots-Owner.txt) | [MD](src/mybots/telegram/MyBots-Owner.md) |
+| Медиатека | [TXT](src/mybots/telegram/MyBots-Library.txt) | [MD](src/mybots/telegram/MyBots-Library.md) |
 
 ## Quick Start
+
+For a new Telegram-only VPS, follow [the Compose setup](docs/PROJECT.en.md#install). The commands below use the files selected by your local `.env`.
 
 ```powershell
 # 1. Initialize environment and dependencies

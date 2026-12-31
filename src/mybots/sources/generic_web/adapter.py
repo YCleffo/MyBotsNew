@@ -14,6 +14,7 @@ if TYPE_CHECKING:
     from mybots.sources.backends.yt_dlp import YtDlpRunner
 
 from mybots.downloads.models import DownloadAction
+from mybots.downloads.quality import VideoQuality
 from mybots.sources.fetch import FetchSpec
 from mybots.sources.instagram.urls import reserved_host, validate_unscoped_destination
 from mybots.sources.models import (
@@ -112,12 +113,13 @@ class _Candidate:
 
 
 class _Parser(HTMLParser):
-    def __init__(self, base: str, action: str, limit: int) -> None:
+    def __init__(self, base: str, action: str, limit: int, quality: VideoQuality) -> None:
         super().__init__()
         self.base = base
         self._page_url = base
         self.action = "video" if action == DownloadAction.VIDEO_NOTE else action
         self.limit = limit
+        self.quality = quality
         self.candidates: dict[str, str] = {}
         self._script: list[str] | None = None
         self._group: str | None = None
@@ -143,6 +145,13 @@ class _Parser(HTMLParser):
         kind = kind or _kind(url)
         return _Candidate(url, kind, quality) if kind else None
 
+    def _better(self, candidate: _Candidate, previous: _Candidate | None) -> bool:
+        if previous is None:
+            return True
+        if candidate.kind == previous.kind == "video":
+            return self.quality.rank(0, candidate.quality) > self.quality.rank(0, previous.quality)
+        return candidate.quality > previous.quality
+
     def _end_group(self) -> None:
         self._add(self._best)
         self._group = self._best = None
@@ -162,7 +171,14 @@ class _Parser(HTMLParser):
             or ""
         )
         resolution = _RESOLUTION.fullmatch(size)
-        width = int(resolution[1]) if resolution else 1
+        width = int(resolution[1]) if resolution else (0 if kind == "video" else 1)
+        if kind == "video" and not (attrs.get("label") or attrs.get("data-quality")):
+            dimensions = [
+                int(v)
+                for name in ("width", "height")
+                if (v := attrs.get(name)) and re.fullmatch(r"[0-9]{1,7}", v)
+            ]
+            width = min(dimensions, default=width)
         best = None
         for key in ("data-original", "data-src", "data-lazy-src", "src"):
             best = self._candidate(attrs.get(key), kind, width if kind in {"audio", "video"} else 0)
@@ -171,10 +187,10 @@ class _Parser(HTMLParser):
         for key in ("data-srcset", "srcset"):
             for raw, score in _srcset(attrs.get(key) or "", width):
                 option = self._candidate(raw, kind or "image", score)
-                if option and (best is None or option.quality > best.quality):
+                if option and self._better(option, best):
                     best = option
         if self._group:
-            if best and (self._best is None or best.quality > self._best.quality):
+            if best and self._better(best, self._best):
                 self._best = best
         else:
             self._add(best)
@@ -277,7 +293,7 @@ class GenericWebAdapter:
     max_total_bytes: int | None = None
     yt_dlp_runner: YtDlpRunner | None = None
 
-    def _variant(self, url: str, kind: str) -> MediaVariant:
+    def _variant(self, url: str, kind: str, quality: VideoQuality) -> MediaVariant:
         return MediaVariant(
             kind=kind,
             fetch_spec=FetchSpec(
@@ -285,7 +301,7 @@ class GenericWebAdapter:
                 locator=url,
                 variant_key=f"source-{kind}",
                 max_bytes=self.max_asset_bytes,
-            ),
+            ).with_video_quality(kind, quality),
         )
 
     def match(self, url: str) -> bool:
@@ -343,7 +359,12 @@ class GenericWebAdapter:
                 "single",
                 items=[
                     ResolvedItem(
-                        1, None, kind, variants=[self._variant(context.normalized_url, kind)]
+                        1,
+                        None,
+                        kind,
+                        variants=[
+                            self._variant(context.normalized_url, kind, context.video_quality)
+                        ],
                     )
                 ],
                 max_total_bytes=self.max_total_bytes,
@@ -352,7 +373,7 @@ class GenericWebAdapter:
             raise ValueError("HTML body is required for page resolution")
         if len(body) > self.max_html_bytes:
             raise ValueError("HTML response exceeds configured limit")
-        parser = _Parser(base, context.action, self.max_items)
+        parser = _Parser(base, context.action, self.max_items, context.video_quality)
         parser.feed(body.decode("utf-8", errors="replace"))
         parser.close()
         items = [
@@ -360,7 +381,7 @@ class GenericWebAdapter:
                 i,
                 None,
                 kind,
-                variants=[self._variant(url, kind)],
+                variants=[self._variant(url, kind, context.video_quality)],
                 metadata={"url": url},
             )
             for i, (url, kind) in enumerate(parser.candidates.items(), 1)
@@ -427,7 +448,7 @@ class GenericWebAdapter:
                 f"generic_{kind}_{identifier}{suffix}"[:120],
                 metadata={"acquisition_mode": kind},
                 max_bytes=self.max_asset_bytes,
-            )
+            ).with_video_quality(kind, context.video_quality)
             duration = row.get("duration")
             duration_ms = int(duration * 1000) if isinstance(duration, (int, float)) else None
             title = row.get("title")

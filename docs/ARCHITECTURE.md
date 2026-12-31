@@ -2,7 +2,7 @@
 
 ## Overview
 
-MyBots is a modular, production-grade media service engineered for reliable, high-fidelity media ingestion and delivery through Telegram, future HTTP APIs, and web clients.
+MyBots shares its PostgreSQL job pipeline between Telegram and an optional FastAPI and Vue Mini App. See [runtime modes](PROJECT.en.md#modes) and the [API reference](PROJECT.en.md#api).
 
 ```mermaid
 graph TD
@@ -16,7 +16,7 @@ graph TD
     H -->|Anonymous First / Cookies| I[Remote Source Platform]
     G -->|Persist Metadata| J[(media Schema)]
     F -->|Persist child jobs| K[Asset Acquisition]
-    K -->|Store Media Files| L[Durable File Storage]
+    K -->|Store Media Files| L[Temporary workspace or library]
     F -->|Format Presentation| M[Result Presentation Builder]
     M -->|Enqueue Delivery| N[Delivery Reconciler]
     N -->|Bot API Gateway| A

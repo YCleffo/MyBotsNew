@@ -21,6 +21,7 @@ from mybots.db.models.jobs import JobRow
 from mybots.db.models.media import MediaAssetRow
 from mybots.db.models.telegram import TelegramActionTokenRow
 from mybots.media.ffmpeg import FfmpegRunner
+from mybots.media.video import VideoEngine
 from mybots.storage.transient import release_transient
 from mybots.telegram.models import parse_update
 from tests.e2e import test_telegram_pipeline as telegram
@@ -104,7 +105,7 @@ async def test_instagram_mixed_album_in_private_chat(
     }
 
     def respond(request: httpx.Request) -> httpx.Response:
-        is_clip = request.url.path == "/clip.mp4"
+        is_clip = request.url.path == "/clip-low.mp4"
         mime = "video/mp4" if is_clip else "image/png"
         if count == 11:
             mime = "application/octet-stream"
@@ -511,3 +512,118 @@ async def test_guides_and_song_results(
         assert "Источник" in caption and "deezer.com/track/1130842062" in caption
         if method == "sendAudio":
             assert data["audio"] == "personal_id"
+
+
+@pytest.mark.parametrize("telegram_only", [True, False])
+async def test_reel_quality_per_request_uses_fresh_public_link(
+    bot_pipeline: telegram.BotPipelineFactory,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    telegram_only: bool,
+) -> None:
+    monkeypatch.setenv("APP_TELEGRAM_ONLY", str(telegram_only).lower())
+    load_settings.cache_clear()
+    shortcode = uuid4().hex[:12]
+    url = f"https://www.instagram.com/reel/{shortcode}/"
+    movie = tmp_path / "sample.mp4"
+    await create_mp4_fixture(movie, "green")
+    clip = await asyncio.to_thread(movie.read_bytes)
+    paths: list[str] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        paths.append(request.url.path)
+        return httpx.Response(200, headers={"content-type": "video/mp4"}, content=clip)
+
+    runner = FixtureRunner(video(shortcode), video(shortcode), video(shortcode))
+    fake = TelegramOnly()
+    app = bot_pipeline(respond, fake, max_upload_bytes=100_000, instagram_runner=runner)
+    app.handler.ffmpeg = FfmpegRunner()
+    owner = uuid4().int % 10**10 + 10000
+    first_id = None
+    for suffix, variant in (
+        (" @fast @file", "instagram_video_file_small"),
+        (" h @file", "instagram_video_file_high"),
+    ):
+        rid = await submitted(app, owner, url + suffix)
+        await app.download_all(rid)
+        await app.run_one_asset()
+        did = await app.queue_delivery(rid)
+        await app.send_one()
+        result, items, _ = await app.delivery_rows(did)
+        assert result.status == "sent" and len(items) == 1
+        async with app.sessions() as db:
+            asset = await db.get_one(MediaAssetRow, items[0].asset_id)
+            assert asset.variant_key == variant
+            if first_id is None:
+                first_id = asset.id
+            else:
+                assert asset.id != first_id
+    if not telegram_only:
+        rid = await submitted(app, owner, url + " @file @s")
+        await app.download_all(rid)
+        did = await app.queue_delivery(rid)
+        await app.send_one()
+        result, items, _ = await app.delivery_rows(did)
+        assert result.status == "sent" and [item.asset_id for item in items] == [first_id]
+    assert paths == ["/clip-low.mp4", "/clip.mp4"]
+    assert len(runner.calls) == fake.count("sendDocument") == (2 if telegram_only else 3)
+
+
+@pytest.mark.parametrize(
+    ("suffix", "shape", "expected"),
+    [
+        ("", "1600x900", (1280, 720)),
+        (" @s", "900x1600", (360, 640)),
+        (" @max", "1600x900", (1600, 900)),
+        (" @h", "640x360", (640, 360)),
+    ],
+)
+async def test_direct_video_quality_and_audio(
+    bot_pipeline: telegram.BotPipelineFactory,
+    tmp_path: Path,
+    suffix: str,
+    shape: str,
+    expected: tuple[int, int],
+) -> None:
+    path = tmp_path / "input.mp4"
+    ffmpeg = FfmpegRunner()
+    await ffmpeg.run(
+        [
+            "-f",
+            "lavfi",
+            "-i",
+            f"color=c=blue:s={shape}:d=1:r=5",
+            "-f",
+            "lavfi",
+            "-i",
+            "anullsrc=d=1",
+            "-c:v",
+            "libx264",
+            "-c:a",
+            "aac",
+            str(path),
+        ]
+    )
+    clip = await asyncio.to_thread(path.read_bytes)
+    fake = TelegramOnly()
+    app = bot_pipeline(
+        lambda _: httpx.Response(200, headers={"content-type": "video/mp4"}, content=clip),
+        fake,
+        max_upload_bytes=200_000,
+    )
+    app.handler.ffmpeg = ffmpeg
+    app.handler.video = VideoEngine()
+    owner = uuid4().int % 10**10 + 10000
+    url = f"https://media.example/{uuid4().hex}.mp4"
+    rid = await submitted(app, owner, url + suffix)
+    await app.download_all(rid)
+    did = await app.queue_delivery(rid)
+    await app.send_one()
+    delivery, items, _ = await app.delivery_rows(did)
+    assert delivery.status == "sent" and len(items) == 1
+    async with app.sessions() as db:
+        asset = await db.get_one(MediaAssetRow, items[0].asset_id)
+        assert (asset.width, asset.height) == expected
+        assert asset.audio_codec == "aac"
+    (body,) = [body for method, body in fake.calls if method == "sendVideo"]
+    assert url.encode() in body and "Источник".encode() in body

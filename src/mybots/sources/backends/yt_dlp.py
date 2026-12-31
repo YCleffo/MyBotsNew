@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 from mybots.core.errors import PermanentJobError
+from mybots.downloads.quality import VideoQuality
 from mybots.sources.access.models import AuthProfileRef, SourceAuthPolicy
 from mybots.sources.fetch import FetchSpec
 from mybots.storage.http import StreamResponse
@@ -256,12 +257,13 @@ class YtDlpRunner:
         output_dir: Path,
         max_bytes: int,
         format_selector: str | None = None,
+        video_quality: VideoQuality = VideoQuality.MEDIUM,
         cookies_file: Path | None = None,
         public_source: str | None = None,
         public_item: tuple[int, str] | None = None,
     ) -> Path:
         formats = {
-            "video": "bestvideo[vcodec^=avc1][ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/bestvideo+bestaudio/best",
+            "video": "bv*+ba/b/bv",
             "audio": "bestaudio[ext=m4a]/bestaudio",
         }
         if mode not in {*formats, "thumbnail"}:
@@ -289,6 +291,14 @@ class YtDlpRunner:
         if mode == "thumbnail":
             args += ["--skip-download", "--write-thumbnail", "--convert-thumbnails", "jpg"]
         else:
+            if mode == "video" and format_selector is None:
+                # yt-dlp's res sort uses the shorter side, including portrait video.
+                res = f"res:{video_quality.edge}" if video_quality.edge else "res"
+                args += [
+                    "--format-sort-force",
+                    "--format-sort",
+                    f"{res},proto:https,vcodec:h264,hasaud,ext:mp4:m4a",
+                ]
             args += ["--format", format_selector or formats[mode], "--max-filesize", str(max_bytes)]
             if mode == "video":
                 args += ["--merge-output-format", "mp4"]
@@ -365,6 +375,7 @@ class YtDlpFetchBackend:
                         output_dir=Path(directory),
                         max_bytes=spec.max_bytes,
                         format_selector=selector,
+                        video_quality=spec.video_quality,
                         cookies_file=cookies_file,
                     )
                 except Exception as exc:

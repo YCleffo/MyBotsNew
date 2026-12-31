@@ -36,6 +36,7 @@ from mybots.jobs.scheduler import JobScheduler
 from mybots.jobs.service import JobService
 from mybots.jobs.terminal import JobTerminalReconciler
 from mybots.jobs.worker import JobWorker
+from mybots.journal import journal, record_job
 from mybots.logging import configure_logging, set_event_level
 from mybots.media.audio_delivery import AudioDeliveryJobHandler
 from mybots.media.derivation import AudioDerivationJobHandler
@@ -109,6 +110,9 @@ class Runtime:
         try:
             settings = load_settings()
             configure_logging(settings.runtime.log_level)
+            stack.enter_context(
+                journal(settings.runtime.journal_dir, settings.runtime.journal_backups)
+            )
             engine = create_engine(settings.postgres)
 
             async def close_engine() -> None:
@@ -432,6 +436,7 @@ class Runtime:
                     queue_name=queue,
                     job_types=types,
                     load_limits=load_limits if adaptive else None,
+                    record_job=record_job,
                 )
 
             # Existing pending jobs keep their queue. Only the claim filters change.

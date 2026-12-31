@@ -24,6 +24,8 @@ class RuntimeSettings(_Settings):
 
     env: Literal["development", "test", "production"] = "development"
     log_level: str = "INFO"
+    journal_dir: Path | None = None
+    journal_backups: int = Field(default=14, ge=1, le=365)
     run_forever: bool = True
     telegram_only: bool = False
 

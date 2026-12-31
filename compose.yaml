@@ -4,6 +4,8 @@ x-app-environment: &app-environment
   APP_ENV: ${APP_ENV:-development}
   APP_TELEGRAM_ONLY: ${APP_TELEGRAM_ONLY:-false}
   APP_LOG_LEVEL: ${APP_LOG_LEVEL:-INFO}
+  APP_JOURNAL_DIR: /data/logs
+  APP_JOURNAL_BACKUPS: ${APP_JOURNAL_BACKUPS:-14}
   APP_RUN_FOREVER: ${APP_RUN_FOREVER:-true}
   POSTGRES_DB: ${POSTGRES_DB:-mybots}
   POSTGRES_USER: ${POSTGRES_USER:-mybots_app}

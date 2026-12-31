@@ -103,26 +103,40 @@ def test_shared_public_video_links(url: str, canonical: str) -> None:
     assert parse_url(url).url == canonical
 
 
-def test_phone_guides_cover_menu_admin_and_flags() -> None:
+def test_phone_guides_match_roles_commands_and_formats() -> None:
     import re
 
     from mybots.telegram import commands
     from mybots.telegram.channels import CHANNEL_COMMANDS
-    from mybots.telegram.workspace_commands import ADMIN_COMMANDS
+    from mybots.telegram.workspace_commands import ADMIN_COMMANDS, PC_COMMANDS, admin_help
 
     folder = Path(commands.__file__).parent
-    md = (folder / "MyBots.md").read_text(encoding="utf-8")
-    plain = (folder / "MyBots.txt").read_text(encoding="utf-8")
-    assert re.sub(r"^#{1,2} ", "", md.replace(chr(96), ""), flags=re.M) == plain
-    names = (
-        {"/" + name for name in commands.MENU}
-        | ADMIN_COMMANDS
-        | CHANNEL_COMMANDS
-        | commands.LIBRARY_COMMANDS
-        | commands.FAST_COMMANDS
-    )
-    tokens = set(re.findall(r"[/@][A-Za-z0-9_]+", plain))
-    assert not names - tokens
-    for line in plain.splitlines():
-        if line.startswith("/") and " — " in line:
-            assert len(line) < 500
+
+    def tokens(body: str) -> set[str]:
+        return set(re.findall(r"[/@][A-Za-z0-9_]+", body))
+
+    def guide(stem: str) -> set[str]:
+        md = (folder / f"{stem}.md").read_text(encoding="utf-8")
+        plain = (folder / f"{stem}.txt").read_text(encoding="utf-8")
+        assert re.sub(r"^#{1,2} ", "", md.replace(chr(96), ""), flags=re.M) == plain
+        assert max(map(len, plain.splitlines())) < 300
+        return tokens(plain)
+
+    user = guide("MyBots")
+    admin = guide("MyBots-Admin")
+    owner = guide("MyBots-Owner")
+    library = guide("MyBots-Library")
+    archive = {"/mon", "/moff"}
+    privileged = ADMIN_COMMANDS | commands.REPORT_COMMANDS
+    owner_only = PC_COMMANDS | (commands.REPORT_COMMANDS - {"/user"}) | {"/off", "/on"} | archive
+    public = {"/" + name for name in commands.MENU} | CHANNEL_COMMANDS | commands.FAST_COMMANDS
+    assert public - commands.LIBRARY_COMMANDS - privileged <= user
+    assert not (user & commands.LIBRARY_COMMANDS)
+    assert not ((user | library) & privileged)
+    assert commands.LIBRARY_COMMANDS - archive <= library
+    assert ADMIN_COMMANDS - owner_only <= admin
+    assert not (admin & owner_only)
+    assert privileged - archive <= owner
+    assert not tokens(admin_help(owner=False, telegram_only=False)) & owner_only
+    assert not tokens(admin_help(owner=True, telegram_only=True)) & archive
+    assert privileged - {"/admin"} <= tokens(admin_help(owner=True, telegram_only=False))

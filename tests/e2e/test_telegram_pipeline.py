@@ -32,6 +32,7 @@ from mybots.delivery.reconciler import DeliveryReconciler
 from mybots.jobs.handlers import JobHandlerRegistry
 from mybots.jobs.terminal import JobTerminalReconciler
 from mybots.jobs.worker import JobWorker
+from mybots.journal import record_job
 from mybots.media.audio_delivery import AudioDeliveryJobHandler
 from mybots.sources.backends.yt_dlp import YtDlpRunner
 from mybots.telegram.cleanup import TelegramCleanupJobHandler
@@ -165,6 +166,7 @@ class BotPipeline(Pipeline):
             self.jobs,
             registry,
             terminal_observer=JobTerminalReconciler(self.downloads, self.delivery_repository),
+            record_job=record_job,
         )
 
     async def accept(self, text: str) -> uuid.UUID:

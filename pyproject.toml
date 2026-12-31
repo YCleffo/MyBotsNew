@@ -42,7 +42,7 @@ mybots-diagnostics = "mybots.diagnostics:main"
 mybots-bot = "mybots.bot.__main__:main"
 
 [tool.setuptools.package-data]
-"mybots.telegram" = ["MyBots.md", "MyBots.txt"]
+"mybots.telegram" = ["MyBots*.md", "MyBots*.txt"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

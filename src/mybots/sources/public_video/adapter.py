@@ -12,6 +12,7 @@ from typing import TypeVar, cast
 from urllib.parse import urlsplit
 
 from mybots.core.errors import PermanentJobError, SourceNotSupportedError
+from mybots.downloads.quality import VideoQuality
 from mybots.media.ffmpeg import FfmpegError, FfmpegRunner
 from mybots.sources.access.models import (
     FailureScope,
@@ -210,11 +211,13 @@ class PublicVideoAdapter:
         async def load() -> ResolvedContent:
             canonical = await self.resolver.expand(target) if target.short else target
             info = await self.resolver.metadata(canonical)
-            return self._content(canonical, info, context.action)
+            return self._content(canonical, info, context.action, context.video_quality)
 
         return await self.resolver.anonymous(self.key, load)
 
-    def _content(self, target: Target, info: dict[str, object], action: str) -> ResolvedContent:
+    def _content(
+        self, target: Target, info: dict[str, object], action: str, quality: VideoQuality
+    ) -> ResolvedContent:
         _check_public(info)
         raw = info.get("entries")
         rows = cast(list[object], raw) if isinstance(raw, list) else [info]
@@ -265,7 +268,7 @@ class PublicVideoAdapter:
                             source_key=self.key,
                             max_bytes=self.resolver.max_asset_bytes,
                             metadata={"item_id": identifier, "index": index, "kind": kind},
-                        ),
+                        ).with_video_quality(kind, quality),
                     )
                 )
             duration = data.get("duration")
@@ -327,7 +330,7 @@ class PublicVideoFetchBackend:
             or not 1 <= index <= MAX_ITEMS
             or not isinstance(kind, str)
             or kind not in {"image", "video", "audio"}
-            or spec.variant_key != f"{target.key}_{kind}"
+            or spec.variant_key != spec.video_quality.variant(f"{target.key}_{kind}")
             or limit is None
             or not 0 < limit <= self.resolver.max_asset_bytes
         ):
@@ -337,7 +340,9 @@ class PublicVideoFetchBackend:
 
             async def fetch() -> Path:
                 if target.key == "threads":
-                    return await self._thread_file(target, identifier, kind, folder, limit)
+                    return await self._thread_file(
+                        target, identifier, kind, folder, limit, spec.video_quality
+                    )
                 return await self.resolver.runner.download(
                     target.url,
                     mode="thumbnail" if kind == "image" else kind,
@@ -345,6 +350,7 @@ class PublicVideoFetchBackend:
                     max_bytes=limit,
                     public_source=target.key,
                     public_item=(index, identifier),
+                    video_quality=spec.video_quality,
                 )
 
             path = await self.resolver.anonymous(target.key, fetch)
@@ -353,11 +359,17 @@ class PublicVideoFetchBackend:
             yield local_media_response(target.url, path)
 
     async def _thread_file(
-        self, target: Target, identifier: str, kind: str, folder: Path, limit: int
+        self,
+        target: Target,
+        identifier: str,
+        kind: str,
+        folder: Path,
+        limit: int,
+        quality: VideoQuality,
     ) -> Path:
         post = await self.resolver.threads.read(target)
         item = next((row for row in post.media if row.id == identifier), None)
-        url = (item.image if kind == "image" else item.video) if item else None
+        url = (item.image if kind == "image" else item.select_video(quality)) if item else None
         if not url:
             raise PermanentJobError("Threads media unavailable", "source_access_not_found")
         path = folder / ("image.jpg" if kind == "image" else "video.mp4")

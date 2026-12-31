@@ -10,6 +10,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from mybots.config import YoutubeSettings
 from mybots.core.errors import PermanentJobError, RetryableJobError
+from mybots.downloads.quality import VideoQuality
 from mybots.sources.access.models import AuthProfileRef, SourceAuthPolicy
 from mybots.sources.access.service import SourceAccessService
 from mybots.sources.backends.yt_dlp import YtDlpRunner
@@ -140,6 +141,7 @@ class YouTubeAdapter:
         position: int,
         action: str,
         auth_profile: AuthProfileRef | None = None,
+        quality: VideoQuality = VideoQuality.MEDIUM,
     ) -> ResolvedItem | None:
         external_id = info.get("id")
         if not isinstance(external_id, str) or not VIDEO_ID.fullmatch(external_id):
@@ -179,7 +181,9 @@ class YouTubeAdapter:
                 )
             else:
                 mode = "audio" if action == "audio" else "video"
-                selector = YouTubeFormatPolicy.select(info, mode, self.settings.max_asset_bytes)
+                selector = YouTubeFormatPolicy.select(
+                    info, mode, self.settings.max_asset_bytes, quality
+                )
                 spec = FetchSpec(
                     "yt_dlp",
                     url,
@@ -197,7 +201,7 @@ class YouTubeAdapter:
                     else "audio"
                     if kind == "audio"
                     else "original",
-                    fetch_spec=spec,
+                    fetch_spec=spec.with_video_quality(kind, quality),
                 )
             )
         return ResolvedItem(
@@ -277,7 +281,13 @@ class YouTubeAdapter:
                     skipped += 1
                     continue
                 try:
-                    item = self._item(entry_data, len(items) + 1, action, auth_profile=used_profile)
+                    item = self._item(
+                        entry_data,
+                        len(items) + 1,
+                        action,
+                        auth_profile=used_profile,
+                        quality=context.video_quality,
+                    )
                 except PermanentJobError as exc:
                     if exc.code == "youtube_active_live_not_supported":
                         skipped += 1
@@ -307,7 +317,7 @@ class YouTubeAdapter:
                 max_total_bytes=self.settings.max_total_bytes_per_item,
                 auth_profile=used_profile,
             )
-        item = self._item(info, 1, action, auth_profile=used_profile)
+        item = self._item(info, 1, action, auth_profile=used_profile, quality=context.video_quality)
         if item is None:
             raise PermanentJobError("YouTube video is unavailable", "youtube_unavailable")
         return ResolvedContent(

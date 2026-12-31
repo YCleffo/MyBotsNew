@@ -10,6 +10,7 @@ import httpx
 import pytest
 from sqlalchemy import select
 
+from mybots.activity import operations
 from mybots.db.models.delivery import DeliveryRow
 from mybots.db.models.downloads import DownloadRequestItemRow, DownloadRequestRow
 from mybots.db.models.jobs import JobRow
@@ -134,6 +135,11 @@ async def test_mirror_owner_consent_and_copy(bot_pipeline: BotPipelineFactory, c
         assert body["message_ids"] == [item.telegram_message_id for item in items]
         assert body["from_chat_id"] == owner and body["chat_id"] == -100123456789
         assert not body.get("remove_caption")
+        async with app.sessions() as db:
+            mirrors = await operations(db, owner, 5)
+            assert len(mirrors) == 1 and mirrors[0].action == "зеркало"
+            # Never assign one arbitrary link to a multi-source copy.
+            assert not mirrors[0].url
         assert all("Источник:" in (item.caption or "") for item in items)
     else:
         assert saved.status == "cancelled" and fake.count("copyMessages") == 0

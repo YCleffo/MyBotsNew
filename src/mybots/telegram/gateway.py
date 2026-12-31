@@ -10,7 +10,7 @@ from typing import Any, cast
 
 from mybots.telegram.client import TelegramBotApiClient
 from mybots.telegram.commands import private_commands
-from mybots.telegram.errors import TelegramApiError
+from mybots.telegram.errors import TelegramApiError, TelegramTransportError
 from mybots.telegram.models import TelegramUpdate, TelegramUser, parse_update, parse_user
 
 
@@ -77,10 +77,29 @@ class TelegramGateway:
             payload["reply_markup"] = json.dumps(reply_markup)
         return await self._client.call("sendMessage", payload)
 
-    async def send_private_notice(self, telegram_id: int, message: str) -> None:
+    async def send_private_report(
+        self, telegram_id: int, caption: str, filename: str, content: bytes
+    ) -> Any:
         if telegram_id <= 0:
             raise ValueError("A private chat is required")
-        await self._client.call(
+        if not filename:
+            return await self.send_private_notice(telegram_id, caption)
+        mime = "text/csv" if filename.endswith(".csv") else "text/plain"
+        return await self._client.call_multipart(
+            "sendDocument",
+            {
+                "chat_id": telegram_id,
+                "caption": caption,
+                "parse_mode": "HTML",
+                "protect_content": True,
+            },
+            {"document": (filename, content, mime)},
+        )
+
+    async def send_private_notice(self, telegram_id: int, message: str) -> Any:
+        if telegram_id <= 0:
+            raise ValueError("A private chat is required")
+        return await self._client.call(
             "sendMessage",
             {
                 "chat_id": telegram_id,
@@ -110,6 +129,28 @@ class TelegramGateway:
                 )
             },
         )
+
+    async def progress_message(
+        self, chat_id: int, body: str, message_id: int | None, thread_id: int | None
+    ) -> int:
+        if message_id is not None:
+            await self._client.call(
+                "editMessageText",
+                {
+                    "chat_id": chat_id,
+                    "message_id": message_id,
+                    "text": body,
+                },
+            )
+            return message_id
+        payload = self._message_payload(chat_id, body, None, thread_id)
+        payload["disable_notification"] = True
+        result: object = await self._client.call("sendMessage", payload)
+        if isinstance(result, dict):
+            mid = cast(dict[str, object], result).get("message_id")
+            if type(mid) is int and mid > 0:
+                return mid
+        raise TelegramTransportError("Missing progress message ID", outcome_unknown=True)
 
     async def send_chat_action(
         self, chat_id: int, action: str, *, message_thread_id: int | None = None

@@ -15,5 +15,6 @@ if (-not (Test-Path $EnvPath)) {
 
 New-Item -ItemType Directory -Force -Path (Join-Path $Root "data\media") | Out-Null
 New-Item -ItemType Directory -Force -Path (Join-Path $Root "data\tmp") | Out-Null
+New-Item -ItemType Directory -Force -Path (Join-Path $Root "data\logs") | Out-Null
 New-Item -ItemType Directory -Force -Path (Join-Path $Root "runtime") | Out-Null
 Write-Host "Starter initialized. Review .env before starting."

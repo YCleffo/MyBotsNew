@@ -15,6 +15,7 @@ from mybots.core.types import JSONObject
 from mybots.db.repositories.users import UserRepository
 from mybots.delivery.service import DeliveryService
 from mybots.downloads.models import DownloadAction, DownloadRequestCreateInput
+from mybots.downloads.quality import VideoQuality
 from mybots.downloads.service import DownloadRequestService
 from mybots.downloads.url_extractor import extract_urls
 from mybots.jobs.models import JobResourceClass
@@ -106,6 +107,7 @@ class Operations:
         target: Target | None = None,
         *,
         unmirrored: bool = False,
+        quality: VideoQuality = VideoQuality.MEDIUM,
     ) -> Enqueued:
         actor.check()
         await user_lock(db, actor.id)
@@ -126,6 +128,8 @@ class Operations:
             if len(urls) != 1:
                 raise Problem("Для кружочка выберите одну ссылку.")
             options = {"start": item.start, "duration": item.duration}
+        if action not in (DownloadAction.AUDIO, DownloadAction.IMAGE, DownloadAction.METADATA_ONLY):
+            options["video_quality"] = quality.value
         if (
             not self.settings.runtime.telegram_only
             and len(urls) == 1
@@ -238,6 +242,7 @@ class Operations:
                 duration=row.options.get("duration", 60),
             ),
             unmirrored=True,
+            quality=VideoQuality.stored(row.options.get("video_quality")),
         )
 
     async def cancel(self, db: AsyncSession, actor: Actor, rid: UUID) -> Result:

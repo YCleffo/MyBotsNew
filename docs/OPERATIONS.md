@@ -7,12 +7,14 @@ This guide covers setup, Docker containerization, database migrations, cookie mo
 ## 1. Local Environment Setup
 
 ### Prerequisites
+
 - Python 3.12 for the supported runtime and CI. On Windows, the release gate runs PostgreSQL integration tests and benchmarks in the Linux Docker image.
 - PostgreSQL 18
 - FFmpeg and ffprobe binaries on `PATH`
 - Node.js (for yt-dlp JS challenge support)
 
 ### Initialization
+
 ```powershell
 # Run setup script
 .\scripts\init.ps1
@@ -111,7 +113,9 @@ Use `docker compose config --services` to confirm which services are selected. T
 The poller syncs the private command menu on startup and retains extra operator commands. The default and language-specific scopes remain unchanged. Check the bot identity and menu with `.\scripts\sync-telegram-menu.ps1`. If the startup sync failed, run the script with `-Apply` to retry and verify the result.
 
 ### Cookie Directory Mount
+
 Operator cookie files are mounted read-only into the application container:
+
 - Host Path: `./runtime/cookies`
 - Container Path: `/run/mybots/cookies` (read-only: `:ro`)
 - Environment Setting: `SOURCE_AUTH_COOKIE_ROOT=/run/mybots/cookies`
@@ -135,9 +139,9 @@ docker compose --profile maintenance run --rm --no-deps migrate
 
 The Compose maintenance profile requires explicit activation. The runtime exits when the schema revision differs from its expected revision. SIGTERM stops polling and lets the worker drain within the 180-second Compose grace period. Jobs running past the worker grace period are recovered through leases.
 
-### Controlled 0020 release
+### Controlled release and rollback
 
-The current schema is `0020_public_sources`. It registers 14 public sources and enforces one Telegram channel per owner and source. It leaves existing source settings in place. This migration is forward-only. Keep the 0019 database backup together with its application image.
+The current schema is [`0021_miniapp`](../migrations/versions/0021_miniapp.py). See the [current deployment guide](PROJECT.en.md#upgrade) before upgrading. The earlier `0020_public_sources` migration registers 14 public sources and enforces one Telegram channel per owner and source. It leaves existing source settings in place. This migration is forward-only. Keep the 0019 database backup together with its application image.
 
 For local video notes the application reads the Bot API data volume through a read-only mount at the same absolute path. Group 101 is specific to the pinned image. Check the group and directory access again after changing the Bot API image. File paths returned by getFile can contain credentials and must stay out of logs.
 
@@ -154,6 +158,7 @@ Telegram album acknowledgements are committed for the entire batch. When the rem
 ## 4. Backup & Disaster Recovery
 
 ### PostgreSQL Database Backup
+
 ```bash
 # Create timestamped SQL dump
 pg_dump -U mybots_app -d mybots -F c -b -v -f /backup/mybots_$(date +%Y%m%d_%H%M%S).dump
@@ -163,6 +168,7 @@ pg_restore -U mybots_app -d mybots -v /backup/mybots_20261010_120000.dump
 ```
 
 ### Media Storage & Secret Material
+
 - Backup the persistent media directory: `MEDIA_ROOT` (default `/data/media` or `./data/media`).
 - Maintain an encrypted offsite copy of operator cookie files: `./runtime/cookies/`.
 
@@ -173,6 +179,45 @@ pg_restore -U mybots_app -d mybots -v /backup/mybots_20261010_120000.dump
 The application outputs structured JSON logs. Current diagnostic events include `runtime_ready`, `job_worker_started`, `job_succeeded`, `job_retryable_error`, and `callback_answer_failed`. They carry opaque IDs and status fields; profile selection is also visible through persisted `sources.auth_profiles` health metadata.
 
 Sensitive values are handled by the structured log redactor. Operators should still avoid passing secret material in custom log fields or exception text.
+
+## Журналы бота
+
+В Docker Compose рядом с диагностикой JSON выводятся читаемые записи с метками `[commands]`, `[downloads]` и `[errors]`. Откройте терминал в каталоге проекта.
+
+```powershell
+docker compose logs --tail 100 -f mybots-app
+docker compose logs --tail 100 -f mybots-app | Select-String '\[(downloads|commands|errors)\]'
+Get-Content -Encoding UTF8 -Wait -Tail 30 .\data\logs\downloads.log
+```
+
+### Цветной просмотр в PowerShell
+
+Запускайте из корня MyBots. Для выхода нажмите Ctrl+C. Команда показывает только события бота из последних 200 строк Docker и продолжает следить за новыми. Параметр `-Color` включает цвет даже при заданной переменной `NO_COLOR`. Профиль PowerShell менять не нужно.
+
+```powershell
+.\scripts\logs.ps1 -Color
+.\scripts\logs.ps1 -Kind errors -Tail 1000 -Color
+.\scripts\logs.ps1 -Path .\data\logs\downloads.log -Once -Color
+.\scripts\logs.ps1 -Kind downloads -Once -NoColor
+```
+
+Голубой выделяет ссылку и площадку, зелёный — успешную отправку, красный — ошибку, жёлтый — пользователя и метку источника. Команды выделены пурпурным. Нажмите на ссылку, если терминал позволяет её открыть, или скопируйте адрес целиком. Пометка «Источник (сайт)» ведёт на главную страницу, когда точный адрес публикации нельзя вывести без риска раскрыть личные данные. Сами файлы журналов и стандартный вывод Docker остаются текстовыми.
+
+`-Kind` принимает `all`, `commands`, `downloads` и `errors`. Для просмотра архива укажите его путь после `-Path`. При чтении файла после ротации откройте новый файл ещё раз или используйте просмотр через Docker.
+
+| Файл в `./data/logs/` | События                                                                 |
+| --------------------- | ----------------------------------------------------------------------- |
+| `commands.log`        | Принятые команды без аргументов, включая запросы отчётов                |
+| `downloads.log`       | Входящие ссылки, результат выдачи, кружки, аудио и копирование в каналы |
+| `errors.log`          | Ошибки загрузок, выдачи и завершившихся с ошибкой задач                 |
+
+Время в UTC. Каждая строка содержит Telegram ID и доступное имя пользователя, источник, действие и результат. При выдаче файла добавляется количество и известный размер. Для поддерживаемых публичных публикаций сохраняется адрес без параметров доступа, для остальных ссылок только домен. Промежуточные попытки и технические сбои ищите в диагностике Docker. Отдельная команда `/log` управляет уровнем диагностики.
+
+Перед первым запуском на Windows создайте каталог командой `New-Item -ItemType Directory -Force .\data\logs` или запустите `.\scripts\init.ps1`. На Linux при установке с нуля можно выполнить `sudo install -d -m 0700 -o 10001 -g 10001 ./data/logs` из каталога проекта. Приложение работает с UID 10001.
+
+Compose использует `APP_JOURNAL_DIR=/data/logs` внутри тома `./data`. При запуске без Docker для записи на диск задайте `APP_JOURNAL_DIR` самостоятельно. Дайте процессу приложения права на запись в каталог и ограничьте доступ к нему и выводу Docker. При первом событии после полуночи UTC прежний файл получает суффикс даты. По умолчанию хранится до 14 архивов каждой категории плюс текущий файл. Число архивов задаёт `APP_JOURNAL_BACKUPS` от 1 до 365. Настройка не меняет сроки хранения PostgreSQL и журнала Docker. Если путь недоступен, проверьте `journal_file_unavailable` в консоли.
+
+[Команды владельца и выгрузка отчётов](TELEGRAM.md#отчёты-владельца) используют сохранённую историю базы, в том числе после очистки временных медиа.
 
 ## Очереди Telegram
 
@@ -185,4 +230,4 @@ Sensitive values are handled by the structured log redactor. Operators should st
 - При загрузке CPU от 92% или памяти от 80% приём новых задач разбора, скачивания, обычного ввода, CPU и GPU ограничивается половиной слотов с округлением вверх. При памяти от 90% остаётся один слот на обработчик. Запущенные задачи продолжаются. Полный лимит возвращается после трёх замеров ниже 78% CPU и 73% памяти. Переходы записываются как `worker_pressure`.
 - `/queue` показывает порядковый номер активной заявки по времени приёма. Заявки, отложенные на время обслуживания, исключаются. Место не предсказывает время готовности, поскольку объём файлов, лимиты источников и повторные попытки различаются.
 
-После обновления дождитесь готовности всех обработчиков в `python -m mybots.diagnostics`. Для повторной выдачи документации проверьте `/guide` и `/guide_md`. Обе версии поставляются внутри пакета mybots.telegram.
+После обновления дождитесь готовности всех обработчиков в `python -m mybots.diagnostics`. Для повторной выдачи документации проверьте `/guide` и `/guide_md`. Пакет mybots.telegram содержит [четыре гида](TELEGRAM.md) в двух форматах. Проверьте также клиентскую версию через `/guide user`.

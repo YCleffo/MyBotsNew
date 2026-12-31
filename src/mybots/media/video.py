@@ -11,6 +11,7 @@ import structlog
 from pydantic import BaseModel, ConfigDict, Field
 
 from mybots.config import MediaSettings
+from mybots.downloads.quality import ShortEdge
 from mybots.media.ffmpeg import FfmpegError, FfmpegRunner
 from mybots.media.probe import (
     LOCAL_FORMATS,
@@ -33,6 +34,7 @@ class VideoTask(BaseModel):
     start: float = Field(default=0, ge=0, le=86400)
     duration: float = Field(default=60, ge=1 / 30, le=60)
     rate: int = Field(default=1500, ge=128, le=2500)
+    short_edge: ShortEdge | None = None
     limit: int = Field(default=2_000_000_000, gt=0, le=2_000_000_000)
 
     def arguments(self, source: Path, output: Path, mode: Mode) -> list[str]:
@@ -40,6 +42,15 @@ class VideoTask(BaseModel):
             from mybots.media.video_note import note_arguments
 
             return note_arguments(source, output, self.start, self.duration, self.rate, mode)
+        resize: list[str] = []
+        if edge := self.short_edge:
+            # Expressions run after FFmpeg autorotation. -2 preserves the aspect
+            # ratio and rounds the other dimension to an even number for H.264.
+            dims = f"w='if(gte(iw,ih),-2,{edge})':h='if(gte(iw,ih),{edge},-2)'"
+            resize = [
+                "-vf",
+                f"scale_cuda={dims}:format=nv12" if mode == "cuda" else f"scale={dims}",
+            ]
         return [
             "-loglevel",
             "error",
@@ -54,11 +65,12 @@ class VideoTask(BaseModel):
             "0:V:0",
             "-map",
             "0:a?",
-            *h264(mode, quality=19),
+            *resize,
+            *h264(mode, quality=23 if self.short_edge == 360 else 21 if resize else 19),
             "-c:a",
             "aac",
             "-b:a",
-            "192k",
+            "128k" if self.short_edge == 360 else "192k",
             "-ar",
             "48000",
             "-ac",

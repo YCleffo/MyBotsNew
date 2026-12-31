@@ -72,6 +72,7 @@ async def test_opengraph_html_json_ld_and_file_links_share_page_order() -> None:
         <video poster="/poster.jpg">
           <source src="/playlist.m3u8" label="2160p">
           <source src="/low" label="240p">
+          <source src="/medium" label="720p">
           <source src="/high" label="1080p">
         </video>
         <audio src="/listen"></audio>
@@ -89,7 +90,7 @@ async def test_opengraph_html_json_ld_and_file_links_share_page_order() -> None:
         ("audio", "https://example.test/audio?x=2"),
         ("image", "https://example.test/a.jpg"),
         ("image", "https://example.test/b.jpg"),
-        ("video", "https://example.test/high"),
+        ("video", "https://example.test/medium"),
         ("audio", "https://example.test/listen"),
         ("video", "https://example.test/file.MP4?x=1"),
         ("audio", "https://example.test/file.MP3?key=2"),

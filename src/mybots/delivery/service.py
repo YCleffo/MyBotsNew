@@ -122,6 +122,7 @@ class DeliveryService:
         text: str,
         reply_markup: Mapping[str, object] | None = None,
         queue_name: str | None = None,
+        report_update: int | None = None,
         song_update: int | None = None,
         guide: str | None = None,
     ) -> None:
@@ -145,6 +146,7 @@ class DeliveryService:
                 "reply_markup": reply_markup,
                 **({"song_update": song_update} if song_update is not None else {}),
                 **({"guide": guide} if guide else {}),
+                **({"report_update": report_update} if report_update is not None else {}),
             },
             owner_user_id=user_id,
             priority=20,

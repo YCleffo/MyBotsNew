@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from mybots.downloads.models import DownloadAction
+from mybots.downloads.quality import VideoQuality
 
 
 @dataclass(frozen=True, slots=True)
@@ -14,7 +15,10 @@ class ParsedCommand:
     action: DownloadAction | None = None
 
 
-FAST_COMMANDS = frozenset({"/start", "/help", "/me", "/history", "/status", "/sources", "/cancel"})
+REPORT_COMMANDS = frozenset({"/stats", "/logs", "/errors", "/user"})
+FAST_COMMANDS = frozenset(
+    {*REPORT_COMMANDS, "/start", "/help", "/me", "/history", "/status", "/sources", "/cancel"}
+)
 
 _ACTIONS = {
     "/image": DownloadAction.IMAGE,
@@ -52,6 +56,47 @@ _TAGS = {
 }
 
 
+_QUALITY_TAGS = {
+    "s": VideoQuality.SMALL,
+    "small": VideoQuality.SMALL,
+    "fast": VideoQuality.SMALL,
+    "m": VideoQuality.MEDIUM,
+    "medium": VideoQuality.MEDIUM,
+    "h": VideoQuality.HIGH,
+    "high": VideoQuality.HIGH,
+    "max": VideoQuality.MAX,
+}
+
+
+def split_quality(text: str) -> tuple[str, VideoQuality]:
+    """Read standalone @tags, plus bare quality suffixes after a URL."""
+    words = text.split()
+    tail = len(words)
+    while tail and (
+        words[tail - 1].lower() in _TAGS
+        or words[tail - 1].lower().removeprefix("@") in _QUALITY_TAGS
+    ):
+        tail -= 1
+    if not tail or not words[tail - 1].lower().startswith(("https://", "http://")):
+        tail = len(words)
+    chosen: VideoQuality | None = None
+    remaining: list[str] = []
+    for index, word in enumerate(words):
+        tag = word.lower()
+        quality = (
+            _QUALITY_TAGS.get(tag.removeprefix("@"))
+            if tag.startswith("@") or index >= tail
+            else None
+        )
+        if quality is None:
+            remaining.append(word)
+        elif chosen and quality != chosen:
+            raise ValueError("conflicting video quality tags")
+        else:
+            chosen = quality
+    return (" ".join(remaining) if chosen else text, chosen or VideoQuality.MEDIUM)
+
+
 def tagged_action(text: str) -> DownloadAction | None:
     return next((_TAGS[w] for w in text.lower().split() if w in _TAGS), None)
 
@@ -69,8 +114,8 @@ MENU = {
     "settings": "Мои настройки",
     "browser": "Одноразовый вход в браузере",
     "help": "Команды и примеры",
-    "guide": "Руководство для телефона в TXT",
-    "guide_md": "Руководство в Markdown",
+    "guide": "Мой гид в TXT",
+    "guide_md": "Мой гид в Markdown",
     "song": "Поиск трека по названию и исполнителю",
     "sources": "Доступные источники",
     "search": "Найти видео на YouTube",
@@ -133,46 +178,25 @@ def private_commands(current: list[dict[str, str]], *, telegram_only: bool) -> l
     return wanted
 
 
-_LIBRARY_HELP = (
-    "<b>Медиатека</b> · /app · /browser\n"
-    "/save — сохранить вложение, /upload — загрузить с устройства\n"
-    "/files · /music · /playlists · /safe · /shares · /settings\n\n"
-    "<code>/gallery</code> — мои файлы. Можно добавить слово или название сайта.\n\n"
-)
-
-_DOWNLOAD_HELP = (
-    "<code>/search северное сияние</code> — найти видео на YouTube\n\n"
-    "<code>/song Mango Mister Lambo</code> — поиск трека. Можно ответить на своё аудио.\n"
-    "/guide — инструкция TXT · /guide_md — Markdown\n\n"
-    "<b>Выбрать результат</b>\n"
-    "/video · /audio · /image · /cover · /all — команда и ссылка\n"
-    "После ссылки можно написать @video, @img или @audio.\n"
-    "Карусели Instagram — фото и видео вместе, до 10 слайдов в альбоме.\n"
-    "Добавьте @file после ссылки или /file перед ней, чтобы получить альбом файлов.\n"
-    "@media после ссылки — разово получить обычный альбом.\n"
-    "/fileon · /fileoff — включить или выключить режим файлов\n"
-    "Также работают /file__on и /file__off.\n\n"
-    "<b>Кружочки</b>\n"
-    "Пришлите видео с подписью /circle, ответьте на него или выберите кнопку под загрузкой.\n"
-    "<code>/circle 0:15 20</code> — взять 20 секунд с отметки 0:15. Можно дописать ссылку. Максимум 60 секунд.\n\n"
-    "<b>Каналы</b>\n"
-    "<code>/bind yt @channel</code> — привязать YouTube. Для закрытого канала ответьте на пересланный пост командой /bind yt.\n"
-    "/bind_yt · /bind_inst · /bind_th · /bind_vk · /bind_tt · /bind_sp · /bind_ym · /bind_sc\n"
-    "/mirrors · /mirroron yt · /mirroroff yt · /unbind yt\n\n"
-    "/history — история · /queue — место в очереди · /cancel — отмена одной задачи. Если их несколько, выберите номер в /queue."
-)
-
-
 def help_text(*, telegram_only: bool, maximum: int) -> str:
-    settings = "" if telegram_only else " Оставлять ссылки можно в /settings."
-    library = "" if telegram_only else _LIBRARY_HELP
+    library = (
+        ""
+        if telegram_only
+        else (
+            "\n\n<b>Медиатека</b> · /app · /browser · /gallery · /save\n"
+            "/guide library — гид по медиатеке · /settings — сохранять ссылки в чате"
+        )
+    )
     return (
-        "<b>Пришлите ссылку или несколько ссылок</b>\n"
-        f"До {maximum} адресов через пробел, запятую или перенос строки. /sources — список сайтов.\n"
-        f"В личном чате бот убирает команды и принятые ссылки.{settings}\n"
-        "Нажмите название сайта рядом со словом «Источник», чтобы открыть оригинал.\n\n"
-        + library
-        + _DOWNLOAD_HELP
+        f"<b>Пришлите ссылку</b> · лимит адресов в сообщении — {maximum}.\n"
+        "Бот уберёт принятую ссылку из чата. Оригинал — по ссылке рядом с «Источник».\n\n"
+        "<b>Качество</b> · после ссылки @s 360p · @m 720p по умолчанию · @h 1080p · @max максимум. Для скорости — @fast.\n"
+        "<b>Файлы</b> · добавьте @file после ссылки. Для фото и видео вместе пришлите ссылку без пометок.\n"
+        "<b>Кружок</b> · ответьте на видео командой /circle.\n"
+        "<b>Поиск</b> · <code>/search северное сияние</code> или <code>/song Mango Mister Lambo</code>\n"
+        "<b>Канал</b> · <code>/bind inst @channel</code>, затем <code>/mirroron inst</code>\n\n"
+        "/queue — очередь · /cancel — отмена · /history — история\n"
+        "/sources — сайты · /guide — TXT · /guide_md — Markdown" + library
     )
 
 

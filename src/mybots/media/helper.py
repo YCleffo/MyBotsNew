@@ -141,7 +141,7 @@ class PcCoordinator:
         temp = job.output.with_name(f"mybots-pc-{secrets.token_hex(16)}.mp4")
         try:
             async with asyncio.timeout(min(120, self._until - monotonic())):
-                await ws.send_str(task.model_dump_json())
+                await ws.send_str(task.model_dump_json(exclude_none=True))
                 await send_file(ws, job.source, MAX_TRANSFER)
                 await receive_file(ws, temp, min(task.limit, MAX_TRANSFER))
                 info = normalize_ffprobe(await self._probe.probe(temp, local_media=True))
@@ -156,6 +156,8 @@ class PcCoordinator:
                     or not info.height
                 ):
                     raise ValueError("Invalid PC result")
+                if task.short_edge and min(info.width, info.height) > task.short_edge:
+                    raise ValueError("PC result exceeds requested video resolution")
                 if task.kind == "note" and (
                     info.width != 640
                     or info.height != 640
