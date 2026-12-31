@@ -107,7 +107,8 @@ async def channel_command(
         if not rows:
             return "Нет привязанных каналов. " + _BIND_HELP
         lines = [
-            f"{'🟢' if row.enabled else '⏸'} {html.escape(row.source)} ({html.escape(row.key)}) → {html.escape(row.title)}"
+            f"{html.escape(row.source)} ({html.escape(row.key)}) → {html.escape(row.title)}"
+            f" — {'включено' if row.enabled else 'на паузе'}"
             for row in rows
         ]
         return (

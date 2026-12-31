@@ -99,19 +99,29 @@ async def _assert_sent(app: telegram.BotPipeline, delivery_id: UUID, reply_id: i
     return job
 
 
+@pytest.mark.parametrize(
+    ("body", "duration"),
+    [
+        ("/circle 0:00 1 {url}", 1),
+        ("{url} @c", 60),
+        ("{url} @circle 0:00 1 @s", 1),
+        ("{url} кружок", 60),
+        ("{url} /circle", 60),
+    ],
+)
 async def test_circle_link_downloads_once_and_delivers_note(
-    circle_app: telegram.BotPipeline,
+    circle_app: telegram.BotPipeline, body: str, duration: int
 ) -> None:
     app = circle_app
     url = f"https://media.example/{uuid4().hex}.mp4"
-    request_id = await app.accept(f"/circle 0:00 1 {url}")
+    request_id = await app.accept(body.format(url=url))
     await app.download_all(request_id)
     delivery_id = await app.queue_delivery(request_id)
     await app.send_one()
     job = await _assert_sent(app, delivery_id, 42)
     upload = next(body for method, body in app.fake.calls if method == "sendVideoNote")
     assert b'name="reply_markup"' in upload and url.encode() in upload
-    assert job.payload["start"] == 0 and job.payload["duration"] == 1
+    assert job.payload["start"] == 0 and job.payload["duration"] == duration
     _, items, _ = await app.delivery_rows(delivery_id)
     assert len(items) == 1 and items[0].status == "sent"
     assert items[0].telegram_file_id == "sent-note"

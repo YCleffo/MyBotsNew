@@ -47,6 +47,8 @@ _ALIASES = {
     "/file_off": "/fileoff",
 }
 
+_CIRCLE_SUFFIXES = frozenset({"@circle", "@c", "/circle", "circle", "кружок", "@кружок", "c"})
+
 _TAGS = {
     **dict.fromkeys(("@video", "@vid", "@v", "@mp4"), DownloadAction.VIDEO),
     **dict.fromkeys(("@img", "@image", "@photo", "@pic"), DownloadAction.IMAGE),
@@ -192,7 +194,7 @@ def help_text(*, telegram_only: bool, maximum: int) -> str:
         "Бот уберёт принятую ссылку из чата. Оригинал — по ссылке рядом с «Источник».\n\n"
         "<b>Качество</b> · после ссылки @s 360p · @m 720p по умолчанию · @h 1080p · @max максимум. Для скорости — @fast.\n"
         "<b>Файлы</b> · добавьте @file после ссылки. Для фото и видео вместе пришлите ссылку без пометок.\n"
-        "<b>Кружок</b> · ответьте на видео командой /circle.\n"
+        "<b>Кружок</b> · <code>ссылка @c</code> или ответьте на видео командой /circle.\n"
         "<b>Поиск</b> · <code>/search северное сияние</code> или <code>/song Mango Mister Lambo</code>\n"
         "<b>Канал</b> · <code>/bind inst @channel</code>, затем <code>/mirroron inst</code>\n\n"
         "/queue — очередь · /cancel — отмена · /history — история\n"
@@ -206,6 +208,15 @@ HELP = help_text(telegram_only=False, maximum=40)
 def parse_command(text: str) -> ParsedCommand | None:
     stripped = text.strip()
     if not stripped.startswith("/"):
+        # Reuse /circle timing, validation and delivery. Only match whole
+        # words after a URL so paths and query parameters remain untouched.
+        if stripped.lower().startswith(("https://", "http://")):
+            words = stripped.split()
+            for index, word in enumerate(words[1:], 1):
+                tag = word.lower()
+                if tag in _CIRCLE_SUFFIXES and (index == 1 or tag.startswith(("@", "/"))):
+                    words.pop(index)
+                    return ParsedCommand("/circle", " ".join(words), DownloadAction.VIDEO_NOTE)
         return None
     parts = stripped.split(maxsplit=1)
     name = parts[0].split("@", 1)[0].lower()

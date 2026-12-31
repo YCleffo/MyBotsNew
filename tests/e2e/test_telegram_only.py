@@ -627,3 +627,32 @@ async def test_direct_video_quality_and_audio(
         assert asset.audio_codec == "aac"
     (body,) = [body for method, body in fake.calls if method == "sendVideo"]
     assert url.encode() in body and "Источник".encode() in body
+
+
+async def test_circle_suffix_overrides_file_default_in_private_chat(
+    bot_pipeline: telegram.BotPipelineFactory, tmp_path: Path
+) -> None:
+    path = tmp_path / "source.mp4"
+    await create_mp4_fixture(path, "blue")
+    fake = VideoTelegram(path.read_bytes())
+    app = bot_pipeline(
+        lambda _: httpx.Response(200, headers={"content-type": "video/mp4"}, content=fake.video),
+        fake,
+        max_upload_bytes=100_000,
+    )
+    owner = uuid4().int % 10**10 + 10000
+    await message(app, owner, "/fileon")
+    url = f"https://media.example/{uuid4().hex}.mp4"
+    rid = await submitted(app, owner, f"{url} @c")
+    await app.download_all(rid)
+    did = await app.queue_delivery(rid)
+    await app.send_one()
+    delivery, items, _ = await app.delivery_rows(did)
+    assert delivery.status == "sent" and delivery.kind == "video_note"
+    assert len(items) == 1 and items[0].status == "sent"
+    assert fake.count("sendVideo") == fake.count("sendDocument") == 0
+    (body,) = [data for method, data in fake.calls if method == "sendVideoNote"]
+    markup = body.split(b'name="reply_markup"\r\n\r\n', 1)[1].split(b"\r\n", 1)[0]
+    assert json.loads(markup)["inline_keyboard"] == [[{"text": "Источник", "url": url}]]
+    async with app.sessions() as db:
+        assert (await db.get_one(MediaAssetRow, items[0].asset_id)).state == "deleted"

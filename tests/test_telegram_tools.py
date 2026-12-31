@@ -58,6 +58,16 @@ def test_command_preserves_case_of_argument(
     assert parse_command(url) is None
 
 
+@pytest.mark.parametrize("suffix", ["@c", "@CIRCLE", "/circle", "кружок", "circle", "c", "@кружок"])
+def test_circle_suffix_is_a_separate_word_after_a_link(suffix: str) -> None:
+    url = "https://example.test/@circle/video?mode=c"
+    assert parse_command(url) is None
+    assert parse_command(f"{url} @circleon") is None
+    assert parse_command(f"{url}\n{suffix} 0:15 20") == ParsedCommand(
+        "/circle", f"{url} 0:15 20", DownloadAction.VIDEO_NOTE
+    )
+
+
 def test_media_tags_must_be_separate_words() -> None:
     assert tagged_action("https://example.test/@audio/video") is None
     assert tagged_action("https://example.test/1 @Mp4 @photo") == DownloadAction.VIDEO

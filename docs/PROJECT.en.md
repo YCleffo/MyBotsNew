@@ -64,6 +64,7 @@ Send a single post URL to start. Separate multiple URLs with spaces, commas or n
 | `URL @s`, `URL @m`, `URL @h`, `URL @max` | Use one preset per message. Default `@m` up to 720p, `@s` or `@fast` up to 360p, `@h` up to 1080p, `@max` best available within the size limit. |
 | `/fileon`, `/fileoff` | Set the document default. Aliases are `/file_on`, `/file__on`, `/file_off`, `/file__off`. |
 | `@video` · `@img` · `@audio` | Use one tag after the URL for the entire message. Video aliases `@vid @v @mp4`, image aliases `@image @photo @pic`, audio aliases `@mp3 @music`. |
+| `URL @c`, `URL @circle`, `URL кружок` | Send one URL to get a video note with a source button. `URL @c 0:15 20` takes up to 20 seconds starting at 0:15. |
 | `/circle 0:15 20` | Reply to a video, caption an attachment or append one URL. This takes 20 seconds from 0:15. Use seconds, MM:SS or HH:MM:SS. Duration is 1–60 seconds. |
 | `/round`, `/note`, `/video_note`, `/circleon`, `/circleoff` | The first three alias `/circle`. The last two toggle automatic video notes for incoming videos. |
 | `/search aurora`, `/yt aurora` | Return up to five YouTube results. Send the selected URL separately. |
@@ -73,7 +74,7 @@ Send a single post URL to start. Separate multiple URLs with spaces, commas or n
 
 Use `URL s` for a quick preview or `URL @file @h` for a document. The suffixes `s`, `m`, `h`, `max`, `fast`, `small`, `medium` and `high` work with or without `@`. The cap applies to the shorter side. The bot prefers a matching source stream, downscales larger video when needed and never upscales. Speed depends on the source, queue and Telegram.
 
-For a slow request the bot edits one silent status with the current stage, count and request number when available. A carousel counts ready files. A batch counts processed links. Completion or cancellation schedules deletion. File size and retries affect wait time.
+For a slow request the bot edits one silent status with the current stage. Multi-link requests also show a request number. A carousel counts ready files. A batch counts processed links. Completion or cancellation schedules deletion. File size and retries affect wait time.
 
 Result buttons may offer a video note, audio, cover or description. Resubmit the URL when a button expires. A video note uses a 640 × 640 centre crop. Sending a video and a song separately does not start an editing job.
 

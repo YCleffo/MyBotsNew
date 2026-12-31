@@ -109,7 +109,7 @@ async def test_single_silent_status_recovered_on_restart(
     assert method == "editMessageText"
     edit = json.loads(data)
     assert edit["message_id"] == mid and edit["chat_id"] == owner
-    assert "2 из 2" in edit["text"] and "Готовлю к отправке" in edit["text"]
+    assert "2 из 2" in edit["text"] and "Готовим к отправке" in edit["text"]
     await app.send_one()
     saved, _, _ = await app.delivery_rows(did)
     assert saved.status == "sent" and saved.response_metadata["progress_id"] == mid
@@ -126,6 +126,7 @@ async def test_cancel_removes_status(app: telegram.BotPipeline, owner: int) -> N
     live = watcher(app)
     await live.tick()
     assert app.fake.count("sendMessage") == 1
+    assert json.loads(app.fake.calls[-1][1])["text"] == "В очереди"
     mid = app.fake.next_message_id
     await message(app, owner, "/cancel")
     await live.tick()
@@ -179,7 +180,7 @@ async def test_album_counts_ready_files_and_keeps_sending_on_edit_error(
     method, data = fake.calls[-1]
     assert method == "sendMessage"
     body = json.loads(data)["text"]
-    assert "Готово 1 из 3" in body and "Instagram" in body
+    assert body.startswith("Загружаем… Готово 1 из 3") and "Instagram" in body
     mid = fake.next_message_id
     await app.run_one_asset()
     fake.failures["editMessageText"] = [403]
@@ -198,7 +199,7 @@ async def test_album_counts_ready_files_and_keeps_sending_on_edit_error(
 
 @pytest.mark.parametrize(
     ("command", "expected"),
-    [("/help", None), ("/circle", "Готовлю кружок"), ("/song test", "Ищу трек")],
+    [("/help", None), ("/circle", "Готовим кружок…"), ("/song test", "Ищем трек…")],
 )
 async def test_only_slow_media_commands(
     app: telegram.BotPipeline, owner: int, command: str, expected: str | None
@@ -233,7 +234,7 @@ async def test_only_slow_media_commands(
         assert app.fake.count("sendMessage") == 0
     else:
         assert app.fake.count("sendMessage") == 1
-        assert expected in json.loads(app.fake.calls[-1][1])["text"]
+        assert expected == json.loads(app.fake.calls[-1][1])["text"]
 
 
 async def test_running_loop_edits_same_message_during_upload(
@@ -253,7 +254,7 @@ async def test_running_loop_edits_same_message_during_upload(
             elif posted.is_set():
                 cleared.set()
             if any(
-                m == "editMessageText" and "Отправляю в Telegram" in json.loads(b)["text"]
+                m == "editMessageText" and "Отправляем в Telegram" in json.loads(b)["text"]
                 for m, b in app.fake.calls
             ):
                 uploading.set()

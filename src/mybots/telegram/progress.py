@@ -69,14 +69,14 @@ ORDER BY d.created_at,d.id
 
 
 _PHASES = {
-    "queued": "⏳ В очереди · /queue",
-    "resolving": "🔎 Проверяю ссылку…",
-    "downloading": "⬇️ Скачиваю файлы…",
-    "preparing": "📦 Готовлю к отправке…",
-    "sending": "📤 Отправляю в Telegram…",
-    "circle": "🎥 Готовлю кружок…",
-    "song": "🔎 Ищу трек…",
-    "retry": "⏳ Повторю попытку чуть позже…",
+    "queued": "В очереди",
+    "resolving": "Проверяем ссылку…",
+    "downloading": "Загружаем…",
+    "preparing": "Готовим к отправке…",
+    "sending": "Отправляем в Telegram…",
+    "circle": "Готовим кружок…",
+    "song": "Ищем трек…",
+    "retry": "Повторим чуть позже…",
 }
 
 
@@ -101,14 +101,13 @@ class Notice:
         line = _PHASES[self.phase]
         if not self.request_id:
             return line
-        if self.phase == "downloading" and self.item_count == 1 and self.file_count > 1:
-            line = f"⬇️ Скачиваю файлы… Готово {self.files_ready} из {self.file_count}"
-        label = (
-            (self.site or "Загрузка")
-            if self.item_count == 1
-            else f"Обработано ссылок — {self.done} из {self.item_count}"
-        )
-        return f"{line}\n{label} · №{str(self.request_id)[-8:]}"
+        if self.item_count == 1:
+            if self.phase == "downloading" and self.file_count > 1:
+                line += f" Готово {self.files_ready} из {self.file_count}"
+                if self.site:
+                    return f"{line}\n{self.site}"
+            return line
+        return f"{line}\nОбработано ссылок — {self.done} из {self.item_count} · №{str(self.request_id)[-8:]}"
 
 
 class TelegramProgress:
