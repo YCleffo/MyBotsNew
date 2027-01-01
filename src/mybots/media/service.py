@@ -58,7 +58,9 @@ class MediaService:
                 title=item.title,
                 description=content.description if content.content_type == "single" else None,
                 author=content.author,
-                metadata=item.metadata,
+                metadata={**item.metadata, "source_item_id": item.external_id}
+                if transient and item.external_id and item.media_kind == "video"
+                else item.metadata,
                 original=content.canonical_url,
                 normalized=content.canonical_url,
                 duration_ms=item.duration_ms,

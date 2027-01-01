@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 from uuid import UUID
 
+import structlog
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -19,8 +20,11 @@ from mybots.db.models.delivery import DeliveryItemRow, DeliveryRow
 from mybots.db.models.media import MediaAssetRow
 from mybots.db.models.telegram import TelegramUpdateRow
 from mybots.delivery.models import Delivery
+from mybots.downloads.handler import DownloadJobHandler
+from mybots.downloads.recovery import recover_video
 from mybots.media.video_note import MAX_DURATION_SECONDS, VideoNoteEncoder, VideoNoteError
 from mybots.storage.service import StorageService
+from mybots.telegram.errors import TelegramApiError
 from mybots.telegram.gateway import TelegramGateway
 from mybots.telegram.models import parse_update
 
@@ -109,12 +113,15 @@ async def delivered_video(
     chat_id: int | None,
     original_id: UUID,
     asset_id: UUID,
+    downloads: DownloadJobHandler | None = None,
 ) -> AsyncGenerator[Path]:
     """Use the original owner's confirmed Telegram send for a later button press."""
     async with sessions() as session:
         row = (
             await session.execute(
-                select(MediaAssetRow, DeliveryItemRow.telegram_file_id)
+                select(
+                    MediaAssetRow, DeliveryItemRow.telegram_file_id, DeliveryRow.download_request_id
+                )
                 .join(DeliveryItemRow, DeliveryItemRow.asset_id == MediaAssetRow.id)
                 .join(DeliveryRow, DeliveryRow.id == DeliveryItemRow.delivery_id)
                 .where(
@@ -129,22 +136,45 @@ async def delivered_video(
         ).one_or_none()
     if not row:
         raise VideoNoteError(_ERROR)
-    asset, file_id = row
+    asset, file_id, request_id = row
     if not storage.telegram_only and not asset.storage_key.startswith("transient/"):
-        if asset.state != "available":
-            raise VideoNoteError(_ERROR)
-        yield storage.resolve_path(asset.storage_key)
-        return
-    if not file_id:
-        raise VideoNoteError(_ERROR)
-    staging = storage.temporary_path(".video")
-    try:
-        await receive_attachment(
-            gateway, file_id, staging, max(asset.size_bytes or 0, _MAX_INPUT), video_only=True
+        path = storage.resolve_path(asset.storage_key)
+        if asset.state == "available" and path.is_file():
+            yield path
+            return
+
+    limit = max(asset.size_bytes or 0, _MAX_INPUT)
+    async with AsyncExitStack() as files:
+        if file_id:
+            staging = storage.temporary_path(".video")
+            files.callback(staging.unlink, missing_ok=True)
+            try:
+                await receive_attachment(gateway, file_id, staging, limit, video_only=True)
+                if not staging.stat().st_size:
+                    raise VideoNoteError(_ERROR)
+            except TelegramApiError as exc:
+                if exc.status_code not in {400, 404}:
+                    raise
+            except (VideoNoteError, FileNotFoundError):
+                pass
+            else:
+                yield staging
+                return
+            staging.unlink(missing_ok=True)
+        if downloads and request_id and chat_id and chat_id > 0:
+            try:
+                recovered = await recover_video(downloads, files, owner, request_id, asset, limit)
+            except Exception as exc:
+                structlog.get_logger(__name__).warning(
+                    "video_recovery_failed", kind=type(exc).__name__
+                )
+            else:
+                if recovered:
+                    yield recovered
+                    return
+        raise VideoNoteError(
+            "Не удалось получить видео из Telegram и по исходной ссылке. Попробуйте позже."
         )
-        yield staging
-    finally:
-        staging.unlink(missing_ok=True)
 
 
 class NoteRenderer:
@@ -154,7 +184,9 @@ class NoteRenderer:
         storage: StorageService,
         gateway: TelegramGateway,
         encoder: VideoNoteEncoder,
+        downloads: DownloadJobHandler | None = None,
     ) -> None:
+        self.downloads = downloads
         self.sessions, self.storage, self.gateway, self.encoder = (
             sessions,
             storage,
@@ -216,6 +248,7 @@ class NoteRenderer:
                         delivery.telegram_chat_id,
                         UUID(str(payload["original_id"])),
                         UUID(str(payload["asset_id"])),
+                        self.downloads,
                     )
                 )
             elif "asset_id" in payload:

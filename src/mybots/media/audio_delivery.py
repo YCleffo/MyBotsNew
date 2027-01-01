@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from mybots.core.errors import PermanentJobError, RetryableJobError
 from mybots.db.models.delivery import TelegramFileCacheRow
 from mybots.db.models.media import MediaAssetRow, MediaItemRow
+from mybots.downloads.handler import DownloadJobHandler
 from mybots.jobs.models import JobExecutionContext, JobResult
 from mybots.media.ffmpeg import FfmpegError, FfmpegRunner
 from mybots.media.probe import LOCAL_FORMATS
@@ -34,8 +35,11 @@ class AudioDeliveryJobHandler:
         gateway: TelegramGateway,
         storage: StorageService,
         ffmpeg_bin: str = "ffmpeg",
+        *,
+        downloads: DownloadJobHandler | None = None,
     ) -> None:
         self.sessions = session_factory
+        self.downloads = downloads
         self.gateway = gateway
         self.storage = storage
         self.ffmpeg = FfmpegRunner(ffmpeg_bin, timeout_seconds=900)
@@ -57,7 +61,14 @@ class AudioDeliveryJobHandler:
         output = self.storage.temporary_path(".m4a")
         try:
             async with delivered_video(
-                self.sessions, self.storage, self.gateway, owner, chat_id, original_id, asset_id
+                self.sessions,
+                self.storage,
+                self.gateway,
+                owner,
+                chat_id,
+                original_id,
+                asset_id,
+                self.downloads,
             ) as video:
                 await self.ffmpeg.run(
                     [
@@ -88,7 +99,10 @@ class AudioDeliveryJobHandler:
                 performer=item.author_name,
                 duration=max(1, (item.duration_ms + 500) // 1000) if item.duration_ms else None,
             )
-        except (VideoNoteError, FfmpegError):
+        except VideoNoteError as exc:
+            await self.gateway.send_message(chat_id, f"{exc}\n{caption}")
+            raise PermanentJobError("Video unavailable", "source_asset_missing") from None
+        except FfmpegError:
             await self.gateway.send_message(chat_id, f"Не удалось извлечь аудио.\n{caption}")
             raise PermanentJobError("Audio extraction failed", "ffmpeg_extraction_failed") from None
         except (TelegramApiError, TelegramTransportError) as exc:

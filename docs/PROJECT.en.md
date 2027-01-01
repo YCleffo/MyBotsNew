@@ -76,7 +76,7 @@ Use `URL s` for a quick preview or `URL @file @h` for a document. The suffixes `
 
 For a slow request the bot edits one silent status with the current stage. Multi-link requests also show a request number. A carousel counts ready files. A batch counts processed links. Completion or cancellation schedules deletion. File size and retries affect wait time.
 
-Result buttons may offer a video note, audio, cover or description. Resubmit the URL when a button expires. A video note uses a 640 × 640 centre crop. Sending a video and a song separately does not start an editing job.
+Result buttons may offer a video note, audio, cover or description. After a successful audio or video note delivery, only the selected button disappears. Other buttons remain usable on older messages. If both local storage and Telegram lack the video, the bot tries the original source again. Failed actions can be retried. A video note uses a 640 × 640 centre crop. Sending a video and a song separately does not start an editing job.
 
 <a id="sources"></a>
 

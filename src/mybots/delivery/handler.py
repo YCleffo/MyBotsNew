@@ -20,6 +20,7 @@ from mybots.db.models.telegram import TelegramUpdateRow
 from mybots.db.repositories.delivery import DeliveryRepositoryImpl
 from mybots.delivery.models import Delivery, DeliveryTargetKind
 from mybots.delivery.service import DeliveryService
+from mybots.downloads.handler import DownloadJobHandler
 from mybots.jobs.models import JobExecutionContext, JobResult
 from mybots.jobs.service import JobService
 from mybots.media.video_note import VideoNoteEncoder, VideoNoteError
@@ -28,6 +29,7 @@ from mybots.storage.http import SafeHttpClient
 from mybots.storage.service import StorageService
 from mybots.storage.transient import release_transient
 from mybots.telegram.attribution import asset_links, failure_text
+from mybots.telegram.buttons import actions_markup
 from mybots.telegram.channels import enqueue_copies, index_links, still_bound
 from mybots.telegram.commands import parse_command
 from mybots.telegram.delivery import (
@@ -85,26 +87,6 @@ def _video_fields(asset: MediaAssetRow) -> dict[str, int]:
     return fields
 
 
-def _extract_actions_markup(payload: Mapping[str, object]) -> dict[str, object] | None:
-    raw = payload.get("actions")
-    if not isinstance(raw, list):
-        return None
-    raw_list = cast(list[object], raw)
-    buttons: list[dict[str, str]] = []
-    for elem in raw_list:
-        if isinstance(elem, dict):
-            elem_map = cast(dict[str, object], elem)
-            token = elem_map.get("token")
-            text = elem_map.get("text")
-            if token is not None:
-                token_str = str(token)
-                text_str = str(text) if text is not None else ""
-                buttons.append({"text": text_str, "callback_data": f"act:{token_str}"})
-    if buttons:
-        return {"inline_keyboard": [buttons[i : i + 2] for i in range(0, len(buttons), 2)]}
-    return None
-
-
 class DeliveryJobHandler:
     job_type = "delivery"
 
@@ -118,11 +100,14 @@ class DeliveryJobHandler:
         jobs: JobService,
         *,
         encoder: VideoNoteEncoder | None = None,
+        downloads: DownloadJobHandler | None = None,
         catalog: SongCatalog | None = None,
     ) -> None:
         self.jobs = jobs
         self.catalog = catalog or SongCatalog(SafeHttpClient())
-        self.notes = NoteRenderer(sessions, storage, gateway, encoder or VideoNoteEncoder())
+        self.notes = NoteRenderer(
+            sessions, storage, gateway, encoder or VideoNoteEncoder(), downloads
+        )
         self.deliveries = DeliveryService(repository)
         self.sessions, self.repository, self.gateway, self.storage, self.planner = (
             sessions,
@@ -223,7 +208,7 @@ class DeliveryJobHandler:
                 context.raise_if_cancelled()
                 is_anchor = selected[0][0].position == rows[0][0].position
                 reply = delivery.reply_to_message_id if is_anchor else None
-                reply_markup = _extract_actions_markup(payload) if is_anchor else None
+                reply_markup = actions_markup(payload) if is_anchor else None
                 asset_ids = [di.asset_id for di, _, _ in selected]
                 async with self.sessions.begin() as session:
                     if not await self.repository.begin_media_send(session, delivery_id, asset_ids):
@@ -361,6 +346,7 @@ class DeliveryJobHandler:
         # Encode and check channel permissions before persisting the send boundary.
         path: Path | None = None
         note_url: str | None = None
+        note_caption: str | None = None
         guide = payload.get("guide")
         report = None
         if isinstance(report_id := payload.get("report_update"), int):
@@ -426,11 +412,14 @@ class DeliveryJobHandler:
                             )
                         if aid in links:
                             note_url = links[aid].url
+                            note_caption = links[aid].caption
                     path = await stack.enter_async_context(self.notes.render(delivery, payload))
                     outcome.update(files=1, size_bytes=path.stat().st_size)
             except VideoNoteError as exc:
                 text = str(exc)
-                if delivery.download_request_id:
+                if note_caption:
+                    text += "\n" + note_caption
+                elif delivery.download_request_id:
                     async with self.sessions() as session:
                         text = await failure_text(session, delivery.download_request_id, text)
             except (TelegramApiError, TelegramTransportError) as exc:

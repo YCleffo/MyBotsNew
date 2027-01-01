@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import secrets
 import uuid
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from uuid import UUID
 
 from sqlalchemy import Nullable, select
@@ -317,7 +317,7 @@ class DeliveryReconciler:
             telegram_user_id = identity_id or delivery.telegram_chat_id or 0
 
             now = datetime.now(UTC)
-            token_expires_at = now + timedelta(days=7)
+            token_expires_at = datetime.max.replace(tzinfo=UTC)
             actions_payload: list[dict[str, str]] = []
 
             audio_result = next((asset for asset in result_assets if asset.supports_audio), None)

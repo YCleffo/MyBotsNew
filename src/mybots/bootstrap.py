@@ -73,6 +73,7 @@ from mybots.sources.youtube.adapter import YouTubeAdapter
 from mybots.sources.youtube.classifier import classify_youtube_error
 from mybots.storage.http import SafeHttpClient
 from mybots.storage.service import StorageService
+from mybots.telegram.buttons import ButtonUpdateHandler
 from mybots.telegram.cleanup import TelegramCleanupJobHandler
 from mybots.telegram.client import TelegramBotApiClient
 from mybots.telegram.delivery import TelegramDeliveryPlanner
@@ -287,7 +288,9 @@ class Runtime:
                 delivery_repo,
                 video_resource=JobResourceClass.GPU if video.nvenc else JobResourceClass.CPU,
             )
-            terminal_reconciler = JobTerminalReconciler(download_service, delivery_repo)
+            terminal_reconciler = JobTerminalReconciler(
+                download_service, delivery_repo, job_service
+            )
 
             job_handler_registry = JobHandlerRegistry()
             download_handler = DownloadJobHandler(
@@ -354,11 +357,15 @@ class Runtime:
                 )
                 job_handler_registry.register(TelegramCleanupJobHandler(telegram_gateway))
                 job_handler_registry.register(
+                    ButtonUpdateHandler(session_factory, telegram_gateway)
+                )
+                job_handler_registry.register(
                     AudioDeliveryJobHandler(
                         session_factory,
                         telegram_gateway,
                         storage_service,
                         settings.media.ffmpeg_bin,
+                        downloads=download_handler,
                     )
                 )
                 job_handler_registry.register(
@@ -372,6 +379,7 @@ class Runtime:
                         ),
                         job_service,
                         catalog=SongCatalog(safe_http_client),
+                        downloads=download_handler,
                         encoder=VideoNoteEncoder(
                             settings.media.ffmpeg_bin, settings.media.ffprobe_bin, video=video
                         ),

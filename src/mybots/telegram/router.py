@@ -36,6 +36,7 @@ from mybots.journal import received
 from mybots.media.video_note import VideoNoteError
 from mybots.sources.songs import song_query
 from mybots.telegram.attribution import asset_links
+from mybots.telegram.buttons import available_button, keyboard_message
 from mybots.telegram.channels import CHANNEL_COMMANDS, channel_command
 from mybots.telegram.cleanup import enqueue_cleanup
 from mybots.telegram.commands import (
@@ -284,11 +285,20 @@ class TelegramUpdateRouter:
                     await s.execute(
                         select(TelegramActionTokenRow).where(
                             TelegramActionTokenRow.token == token,
-                            TelegramActionTokenRow.expires_at > now,
+                            (TelegramActionTokenRow.expires_at > now)
+                            | TelegramActionTokenRow.delivery_id.is_not(None),
                         )
                     )
                 ).scalar_one_or_none()
                 if tok is None:
+                    return None, None, None, None, 0, None
+                # Legacy seven-day buttons can still resolve their original sent message.
+                if tok.delivery_id and (
+                    not tok.user_id
+                    or not msg_id
+                    or msg_id
+                    != await keyboard_message(s, tok.delivery_id, tok.user_id, tok.chat_id)
+                ):
                     return None, None, None, None, 0, None
                 if tok.user_id:
                     try:
@@ -411,6 +421,8 @@ class TelegramUpdateRouter:
         elif action_token.action_kind == "video_note" and token_owner_id and action_token.asset_id:
 
             async def enqueue_note(s: AsyncSession) -> None:
+                if not await available_button(s, action_token.id):
+                    return
                 owner = await self._users.get_by_id(s, token_owner_id)
                 if owner is None or owner.status != UserStatus.ACTIVE:
                     return
@@ -427,6 +439,7 @@ class TelegramUpdateRouter:
                     key=f"note:callback:{callback_query.id}",
                     request_id=action_token.request_id,
                     source={
+                        "button_id": str(action_token.id),
                         "asset_id": str(action_token.asset_id),
                         "original_id": str(action_token.delivery_id),
                     },
@@ -465,12 +478,24 @@ class TelegramUpdateRouter:
         elif action_token.action_kind == "audio" and token_owner_id and media_item_id:
 
             async def _enqueue_job(s: AsyncSession) -> None:
+                if action_token.delivery_id and not await available_button(s, action_token.id):
+                    return
                 source = (
                     await s.get(MediaAssetRow, action_token.asset_id)
                     if action_token.asset_id
                     else None
                 )
-                if self._telegram_only or (source and source.storage_key.startswith("transient/")):
+                if self._telegram_only or (
+                    source
+                    and (
+                        source.storage_key.startswith("transient/")
+                        or source.state != "available"
+                        or (
+                            self._ws
+                            and not self._ws.storage.resolve_path(source.storage_key).is_file()
+                        )
+                    )
+                ):
                     if not source or not action_token.delivery_id:
                         return
                     await self._jobs.enqueue(
@@ -482,11 +507,12 @@ class TelegramUpdateRouter:
                             "media_item_id": str(media_item_id),
                             "chat_id": chat_id,
                             "asset_id": str(source.id),
+                            "button_id": str(action_token.id),
                             "original_id": str(action_token.delivery_id),
                         },
                         owner_user_id=token_owner_id,
                         request_id=action_token.request_id,
-                        dedupe_key=f"audio_send:{source.id}:{chat_id}:temporary",
+                        dedupe_key=f"button:{action_token.id}",
                         priority=40,
                         max_attempts=3,
                         timeout_seconds=1200,
@@ -501,6 +527,7 @@ class TelegramUpdateRouter:
                     callback_query.id,
                     action_token.request_id,
                     cached=audio_asset_id is not None,
+                    button_id=action_token.id if action_token.delivery_id else None,
                 )
 
             if session is not None:

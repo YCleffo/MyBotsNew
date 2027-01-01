@@ -72,6 +72,7 @@ async def test_runtime_registries_are_frozen_and_capability_filtered(
                     "delivery",
                     "telegram_update",
                     "telegram_cleanup",
+                    "telegram_buttons",
                     "audio_send",
                     "media_edit",
                     "telegram_import",

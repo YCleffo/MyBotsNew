@@ -99,6 +99,7 @@ class DeliveryService:
             self.video_resource,
             key,
             {**source, "delivery_id": str(delivery_id), "video_note": True},
+            dedupe_key=f"button:{source['button_id']}" if "button_id" in source else None,
             owner_user_id=user_id,
             request_id=request_id,
             priority=30,

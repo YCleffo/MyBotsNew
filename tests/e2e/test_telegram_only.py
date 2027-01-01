@@ -342,13 +342,54 @@ async def test_retry_keeps_only_its_own_file(bot_pipeline: telegram.BotPipelineF
 
 
 class VideoTelegram(NoteTelegram):
+    unchanged = False
+
+    def respond(self, request: httpx.Request) -> httpx.Response:
+        response = super().respond(request)
+        if self.unchanged and request.url.path.endswith("/editMessageReplyMarkup"):
+            return httpx.Response(
+                400,
+                json={
+                    "ok": False,
+                    "description": "Bad Request: message is not modified: already applied",
+                },
+            )
+        return response
+
     def _message(self) -> dict[str, object]:
         self.next_message_id += 1
         return {"message_id": self.next_message_id, "video": {"file_id": "source-video"}}
 
 
+async def tap(app: telegram.BotPipeline, owner: int, mid: int, token: str) -> str:
+    callback = uuid4().hex
+    await app.router.handle(
+        parse_update(
+            {
+                "update_id": uuid4().int % 10**12,
+                "callback_query": {
+                    "id": callback,
+                    "from": {"id": owner, "first_name": "Test"},
+                    "message": {"message_id": mid, "chat": {"id": owner, "type": "private"}},
+                    "data": f"act:{token}",
+                },
+            }
+        )
+    )
+    return callback
+
+
+async def queue_button_job(app: telegram.BotPipeline, key: str) -> JobRow:
+    async with app.sessions.begin() as db:
+        job = await db.scalar(select(JobRow).where(JobRow.idempotency_key == key))
+        assert job
+        job.queue_name = app.queue
+        return job
+
+
+@pytest.mark.parametrize("mode", ["telegram", "expired", "offline"])
 async def test_buttons_after_cleanup(
-    bot_pipeline: telegram.BotPipelineFactory, tmp_path: Path
+    bot_pipeline: telegram.BotPipelineFactory, tmp_path: Path, mode: str
 ) -> None:
     video = tmp_path / "test.mp4"
     proc = await asyncio.create_subprocess_exec(
@@ -373,11 +414,14 @@ async def test_buttons_after_cleanup(
     )
     assert await proc.wait() == 0
     fake = VideoTelegram(video.read_bytes())
-    app = bot_pipeline(
-        lambda _: httpx.Response(200, headers={"content-type": "video/mp4"}, content=fake.video),
-        fake,
-        max_upload_bytes=100000,
-    )
+    unavailable = False
+
+    def source(_: httpx.Request) -> httpx.Response:
+        if unavailable:
+            return httpx.Response(404)
+        return httpx.Response(200, headers={"content-type": "video/mp4"}, content=fake.video)
+
+    app = bot_pipeline(source, fake, max_upload_bytes=100000)
     owner = uuid4().int % 10**10 + 10000
     url = f"https://media.example/{uuid4().hex}.mp4"
     request = await submitted(app, owner, url)
@@ -386,44 +430,77 @@ async def test_buttons_after_cleanup(
     await app.send_one()
     result, items, _ = await app.delivery_rows(delivery)
     assert result.status == "sent" and len(items) == 1
-    for action in ("video_note", "audio"):
+    mid = items[0].telegram_message_id
+    assert mid
+    if mode != "telegram":
+        fake.failures["getFile"] = [400, 404]
+        async with app.sessions.begin() as db:
+            await db.execute(
+                text("""
+                UPDATE telegram.action_tokens
+                SET created_at=now()-interval '400 days', expires_at=now()-interval '393 days'
+                WHERE delivery_id=:did
+            """),
+                {"did": delivery},
+            )
+    unavailable = mode == "offline"
+    order = ("audio", "video_note") if mode == "expired" else ("video_note", "audio")
+    for index, action in enumerate(order):
         async with app.sessions() as db:
             assert (await db.get_one(MediaAssetRow, items[0].asset_id)).state == "deleted"
-            token = await db.scalar(
-                select(TelegramActionTokenRow.token).where(
+            button = await db.scalar(
+                select(TelegramActionTokenRow).where(
                     TelegramActionTokenRow.delivery_id == delivery,
                     TelegramActionTokenRow.action_kind == action,
                 )
             )
-            assert token
-        callback = uuid4().hex
-        await app.router.handle(
-            parse_update(
-                {
-                    "update_id": uuid4().int % 10**12,
-                    "callback_query": {
-                        "id": callback,
-                        "from": {"id": owner, "first_name": "Test"},
-                        "message": {
-                            "message_id": items[0].telegram_message_id,
-                            "chat": {"id": owner, "type": "private"},
-                        },
-                        "data": f"act:{token}",
-                    },
-                }
-            )
-        )
+            assert button
         key = "note:callback:" if action == "video_note" else "audio_send:"
-        async with app.sessions.begin() as db:
-            job = await db.scalar(select(JobRow).where(JobRow.idempotency_key == key + callback))
-            assert job and job.resource_class == "cpu"
-            job.queue_name = app.queue
+        wrong = await tap(app, owner, mid + 99, button.token)
+        callback = await tap(app, owner, mid, button.token)
+        duplicate = await tap(app, owner, mid, button.token)
+        job = await queue_button_job(app, key + callback)
+        assert job.resource_class == "cpu"
+        async with app.sessions() as db:
+            assert not await db.scalar(
+                select(JobRow.id).where(JobRow.idempotency_key.in_([key + duplicate, key + wrong]))
+            )
+            assert await db.get(TelegramActionTokenRow, button.id)
         await app.run_telegram_job(job.type)
         method = "sendVideoNote" if action == "video_note" else "sendAudio"
+        assert not any(p.is_file() for p in app.storage.transient_root.rglob("*"))
+        async with app.sessions() as db:
+            current = await db.get(TelegramActionTokenRow, button.id)
+        if unavailable:
+            assert current and not fake.count(method)
+            assert not fake.count("editMessageReplyMarkup")
+            assert url in json.loads(fake.calls[-1][1])["text"]
+            continue
+        assert current is None
         assert fake.count(method) == 1
         assert url.encode() in next(body for name, body in fake.calls if name == method)
-        assert not any(p.is_file() for p in app.storage.transient_root.rglob("*"))
+        edit = await queue_button_job(app, f"buttons:{button.id}")
+        if mode == "expired" and index == 0:
+            fake.failures["editMessageReplyMarkup"] = [429]
+            await app.run_telegram_job(edit.type)
+            await app.retry_now(edit.id)
+        if mode == "telegram" and index == 1:
+            fake.unchanged = True
+        await app.run_telegram_job(edit.type)
+        async with app.sessions() as db:
+            assert (await db.get_one(JobRow, edit.id)).status == "succeeded"
+        name, raw = fake.calls[-1]
+        assert name == "editMessageReplyMarkup"
+        data = json.loads(raw)
+        assert data["chat_id"] == owner and data["message_id"] == mid
+        labels = [b["text"] for row in data["reply_markup"]["inline_keyboard"] for b in row]
+        assert labels == ([] if index else ["Кружочек" if action == "audio" else "Аудио"])
+        assert fake.count(method) == 1
     assert fake.count("getFile") == 2 and not app.storage.root.exists()
+    if mode == "expired":
+        assert app.calls == [url] * 6
+    if mode == "telegram":
+        assert app.calls == [url] * 2
 
 
 async def test_command_queues_and_positions(bot_pipeline: telegram.BotPipelineFactory) -> None:
@@ -656,3 +733,69 @@ async def test_circle_suffix_overrides_file_default_in_private_chat(
     assert json.loads(markup)["inline_keyboard"] == [[{"text": "Источник", "url": url}]]
     async with app.sessions() as db:
         assert (await db.get_one(MediaAssetRow, items[0].asset_id)).state == "deleted"
+
+
+async def test_old_album_button_recovers_same_slide_after_reorder(
+    bot_pipeline: telegram.BotPipelineFactory, tmp_path: Path
+) -> None:
+    path = tmp_path / "movie.mp4"
+    await create_mp4_fixture(path, "red")
+    fake = VideoTelegram(path.read_bytes())
+    code = uuid4().hex[:12]
+    url = f"https://www.instagram.com/p/{code}/"
+    left, right = video("left", acodec="none"), video("right", acodec="none")
+    for name, row in (("left", left), ("right", right)):
+        row["formats"][1]["url"] = f"https://scontent.cdninstagram.com/{name}.mp4"
+    old = {"id": code, "_type": "playlist", "entries": [left, right]}
+    updated = {**old, "entries": [right, left]}
+    runner = FixtureRunner(old, old, updated, updated)
+    app = bot_pipeline(
+        lambda _: httpx.Response(200, headers={"content-type": "video/mp4"}, content=fake.video),
+        fake,
+        max_upload_bytes=100_000,
+        instagram_runner=runner,
+    )
+    owner = uuid4().int % 10**10 + 10000
+    rid = await submitted(app, owner, url)
+    await app.download_all(rid)
+    await app.run_one_asset()
+    await app.run_one_asset()
+    did = await app.queue_delivery(rid)
+    await app.send_one()
+    _, items, _ = await app.delivery_rows(did)
+    assert len(items) == 2
+    await app.send_one()
+    async with app.sessions.begin() as db:
+        mid = await db.scalar(
+            select(DeliveryRow.telegram_message_id).where(
+                DeliveryRow.idempotency_key == f"telegram_album_actions:{did}"
+            )
+        )
+        assert mid and mid != items[0].telegram_message_id
+        button = await db.scalar(
+            select(TelegramActionTokenRow).where(
+                TelegramActionTokenRow.delivery_id == did,
+                TelegramActionTokenRow.action_kind == "video_note",
+                TelegramActionTokenRow.asset_id == items[1].asset_id,
+            )
+        )
+        assert button
+        # Before stable slide IDs were saved on transient items, only the fetch job had one.
+        await db.execute(
+            text("UPDATE media.media_items SET metadata='{}' WHERE id=:id"),
+            {"id": button.media_item_id},
+        )
+    fake.failures["getFile"] = [400]
+    cb = await tap(app, owner, mid, button.token)
+    await queue_button_job(app, "note:callback:" + cb)
+    await app.send_one()
+    assert fake.count("sendVideoNote") == 1 and app.calls[-1].endswith("/right.mp4")
+    await queue_button_job(app, f"buttons:{button.id}")
+    await app.run_telegram_job("telegram_buttons")
+    name, raw = fake.calls[-1]
+    assert name == "editMessageReplyMarkup"
+    data = json.loads(raw)
+    assert data["message_id"] == mid
+    assert [b["text"] for row in data["reply_markup"]["inline_keyboard"] for b in row] == [
+        "Кружочек 1"
+    ]

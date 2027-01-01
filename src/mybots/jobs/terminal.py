@@ -13,6 +13,8 @@ from mybots.db.models.downloads import DownloadRequestItemRow
 from mybots.db.models.jobs import JobRow
 from mybots.db.models.media import MediaAssetRow
 from mybots.downloads.models import DownloadItemStatus
+from mybots.jobs.service import JobService
+from mybots.telegram.buttons import finish_button
 
 if TYPE_CHECKING:
     from mybots.db.repositories.delivery import DeliveryRepositoryImpl
@@ -69,14 +71,18 @@ class JobTerminalReconciler:
         self,
         download_service: DownloadRequestService,
         delivery_repository: DeliveryRepositoryImpl,
+        jobs: JobService | None = None,
     ) -> None:
         self.download_service = download_service
         self.delivery_repository = delivery_repository
+        self.jobs = jobs
 
     async def reconcile_job(self, session: AsyncSession, job_id: UUID) -> None:
         job = await session.get(JobRow, job_id)
         if job is None or job.status not in {"succeeded", "failed", "cancelled"}:
             return
+        if self.jobs and job.status == "succeeded" and job.type in {"audio_send", "delivery"}:
+            await finish_button(session, self.jobs, job)
         if job.type == "asset_acquisition" and job.request_item_id is not None:
             if job.status == "failed":
                 raw_asset_id = job.payload.get("asset_id")

@@ -61,7 +61,8 @@ graph TD
 - Source labels are derived dynamically from `Source.title` (avoiding static closed maps).
 - Captions format the source label as a clickable HTML link pointing to the user's original URL.
 - Descriptions are normalized into a clean single line; long descriptions trigger the interactive "Описание" action.
-- Action tokens are persisted in `telegram.action_tokens` with opaque random tokens, enforcing user ownership and expiration.
+- Telegram stores opaque button identifiers in messages. The bot checks `telegram.action_tokens` against the owner, chat and original delivery. Completion of an audio or video note job consumes the selected token and queues a `telegram_buttons` edit in one transaction. Edits serialize by original delivery and rebuild the keyboard from the remaining tokens on every retry.
+- If the file is missing locally and Telegram cannot return it, the bot resolves the original publication again and stages only the selected video for processing. Recovery does not mirror or archive a new copy.
 
 ---
 

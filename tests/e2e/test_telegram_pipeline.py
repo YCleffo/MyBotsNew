@@ -35,6 +35,7 @@ from mybots.jobs.worker import JobWorker
 from mybots.journal import record_job
 from mybots.media.audio_delivery import AudioDeliveryJobHandler
 from mybots.sources.backends.yt_dlp import YtDlpRunner
+from mybots.telegram.buttons import ButtonUpdateHandler
 from mybots.telegram.cleanup import TelegramCleanupJobHandler
 from mybots.telegram.client import TelegramBotApiClient
 from mybots.telegram.delivery import TelegramDeliveryPlanner
@@ -148,8 +149,11 @@ class BotPipeline(Pipeline):
             self.delivery_repository, self.job_service, telegram_only=only
         )
         registry = JobHandlerRegistry()
-        registry.register(AudioDeliveryJobHandler(sessions, self.gateway, self.storage))
+        registry.register(
+            AudioDeliveryJobHandler(sessions, self.gateway, self.storage, downloads=self.handler)
+        )
         registry.register(TelegramCleanupJobHandler(self.gateway))
+        registry.register(ButtonUpdateHandler(sessions, self.gateway))
         registry.register(
             DeliveryJobHandler(
                 sessions,
@@ -158,6 +162,7 @@ class BotPipeline(Pipeline):
                 self.storage,
                 TelegramDeliveryPlanner(max_upload_bytes=max_upload_bytes),
                 self.job_service,
+                downloads=self.handler,
             )
         )
         registry.freeze()
@@ -165,7 +170,9 @@ class BotPipeline(Pipeline):
             sessions,
             self.jobs,
             registry,
-            terminal_observer=JobTerminalReconciler(self.downloads, self.delivery_repository),
+            terminal_observer=JobTerminalReconciler(
+                self.downloads, self.delivery_repository, self.job_service
+            ),
             record_job=record_job,
         )
 

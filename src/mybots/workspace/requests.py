@@ -351,6 +351,7 @@ async def send_audio(
     request_id: UUID | None = None,
     *,
     cached: bool = False,
+    button_id: UUID | None = None,
 ) -> UUID:
     dependencies: list[UUID] = []
     if not cached:
@@ -371,8 +372,13 @@ async def send_audio(
         "audio_send",
         JobResourceClass.TELEGRAM,
         f"audio_send:{key}",
-        {"media_item_id": str(media_id), "chat_id": chat, "quality_profile": "standard"},
-        dedupe_key=f"audio_send:{media_id}:{chat}:standard",
+        {
+            "media_item_id": str(media_id),
+            "chat_id": chat,
+            "quality_profile": "standard",
+            **({"button_id": str(button_id)} if button_id else {}),
+        },
+        dedupe_key=f"button:{button_id}" if button_id else f"audio_send:{media_id}:{chat}:standard",
         priority=20,
         owner_user_id=uid,
         request_id=request_id,
